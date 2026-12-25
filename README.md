@@ -20,6 +20,8 @@ ZeroDive is an open-source alternative to [OpenAI Skydive](https://openai.com/bl
 
 **We believe it is the closest thing to a real Skydive built as open source so far.** You talk, it acts in the apps you already have open, you can interrupt or correct it at any moment, and it does not say "done" without checking. That is our opinion, not a ranking: we have not run every project side by side. The [test results](#test-results) are there so you can judge.
 
+> **This fork** keeps ZeroDive as a computer-use tool first and adds two opt-in things on top: an **OpenCode Go** provider through the local OpenCode Go bridge (the fast, non-thinking DeepSeek V4.1 Flash, no API key) and a **Generalist bridge** in the bar's settings (off by default) that hands writing, research, code and general questions to **Hermes** or **Codex**. See [Fork additions](#fork-additions).
+
 ## See it
 
 | It does the task with real clicks | It asks before risky steps |
@@ -41,7 +43,69 @@ The screenshots show the real app working in real programs, with DeepSeek V4.1 F
 - **Gives way to you.** Touch the mouse and it lets go, then carries on when you stop.
 - **Remembers the goal.** "Faster" or "not there, further north" continues the same task.
 - **Works with a screen reader, if you switch that on.** `Ctrl+Alt+Shift+G` turns on spoken settings and answers, all from the keyboard. New, and [feedback is welcome](docs/guide.md).
-- **Works with your model.** DeepSeek, OpenRouter, OpenAI, Anthropic, Google Gemini, Moonshot, Fireworks, Groq, Ollama, LM Studio, or any other OpenAI-compatible address.
+- **Works with your model.** DeepSeek, OpenRouter, OpenAI, Anthropic, Google Gemini, Moonshot, Fireworks, Groq, OpenCode Go (local bridge), Ollama, LM Studio, or any other OpenAI-compatible address.
+- **Fork: optional generalist bridge.** Off by default. When switched on, bigger non-desktop requests can go to Hermes or Codex while computer use stays with ZeroDive.
+
+## Fork additions
+
+### 1. OpenCode Go provider (keyless local bridge)
+
+- New provider `opencodego` in `zerodive/models.py`. It talks to the local OpenCode Go bridge at
+  `http://127.0.0.1:8791/v1` (override with `ZERODIVE_OPENCODEGO_URL`), which already holds the OpenCode login,
+  so there is **no API key to paste**.
+- Its default model is `deepseek-v4.1-flash-fast` — DeepSeek V4.1 Flash 1214 **Fast** — with
+  `reasoning_effort: none`: the quickest, non-thinking configuration for computer use. This is what
+  `.env` selects on this fork (`ZERODIVE_MODEL=opencodego:deepseek-v4.1-flash-fast`), and with no key configured
+  anywhere ZeroDive falls back to the bridge automatically when it is answering.
+- The model picker lists the bridge's `/models` plus the known fast OpenCode Go models (Fast and base Flash,
+  GPT-6 Luna, GLM-5.4, GLM-5.3 Fast, Kimi K3.1 Pro Fast, Kimi K3.2 Flash, MiniMax M4). Thinking efforts for
+  DeepSeek V4.1 Flash are `none`, `low`, `high`, `max`; as upstream, ZeroDive acts at once with no thinking and
+  only uses the chosen effort after two failures in a row.
+- Other providers from upstream (DeepSeek, OpenRouter, OpenAI, Anthropic, Gemini, …) are unchanged and still win
+  over the bridge when one of their keys is set.
+
+### 2. Generalist bridge (opt-in, off by default)
+
+Right-click the bar → **Generalist bridge**. The settings card now has a third plate between transcription and
+voice:
+
+- **Generalist bridge** — `On` / `Off`. Off by default. With it off ZeroDive behaves exactly like upstream:
+  it only controls this computer.
+- **Agent** — opens a page with **Hermes** and **Codex**, showing whether each is installed on this PC.
+
+How requests are routed (`zerodive/generalist.py`):
+
+| Request | Bridge off | Bridge on |
+| --- | --- | --- |
+| "open Notepad", "click Save", "type hello", "scroll down", "close this tab" | ZeroDive | ZeroDive |
+| "what's on my screen?", "which button gives me the square root?", "is Notepad open?" | ZeroDive | ZeroDive |
+| "write a cover letter…", "explain…", "summarise…", "compare…", "fix this function…", "what is…?" | ZeroDive | chosen generalist agent |
+| "ask Hermes to …" / "ask Codex to …" | ZeroDive says the bridge is off | that named agent |
+
+- Anything that looks like clicking, typing, opening, drawing, searching the web or asking about the screen always
+  stays with ZeroDive, so the computer-use path never loses work to a generalist. When unsure, ZeroDive handles it.
+- **Hermes** runs as `hermes chat -Q --format stream-json --query-file <tmp>`; **Codex** runs as
+  `codex exec --skip-git-repo-check --json --ephemeral --sandbox read-only -C <tmp> -` (prompt on stdin). Both run in
+  a throw-away folder, not in your documents. Locations are found automatically; override with `ZERODIVE_HERMES` or
+  `ZERODIVE_CODEX`.
+- While a delegate works the bar shows `Hermes is answering… Esc to stop` (or `Codex …`), streams its answer when
+  subtitles are on, and speaks a shortened, markdown-free version. The full answer stays in the chat card.
+  **Esc**, "stop", new words and "new chat" end the delegate's process tree cleanly.
+- A delegated turn is added to ZeroDive's chat memory so the computer-use agent still has context afterwards.
+  Each delegate call starts fresh (no Hermes/Codex session is resumed).
+- Timeouts: 240 s for Hermes, 300 s for Codex. A missing agent, timeout or non-zero exit is shown as ZeroDive's
+  usual red failure notice.
+- Privacy: with the bridge on, the request text goes to Hermes/Codex and whichever model provider they use. With the
+  bridge off (the default), nothing is sent to either.
+
+### Fork layout
+
+- `git remote -v`: `upstream` is `https://github.com/ZeroTheGOAT/zero-dive.git`. This working copy is a local fork;
+  add your own GitHub repository as `origin` when you want to push it.
+- Added/changed files: `zerodive/generalist.py` (new), `zerodive/models.py` (OpenCode Go provider), `zerodive/panel.py`
+  (Generalist bridge plate + agent page, keyless provider rows), `zerodive/app.py` (routing and hand-off),
+  `tests/test_generalist.py` (new, 62 tests), `.env.example`, `README.md`.
+- Tests: `.venv\Scripts\python -m pytest -q tests` (496 tests: 434 upstream + 62 fork).
 
 ## Quick start
 
