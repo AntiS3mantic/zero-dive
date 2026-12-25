@@ -5,9 +5,9 @@ import threading
 import tkinter as tk
 from tkinter import font as tkfont
 
-from . import models, natural
+from . import generalist, models, natural
 from .look import BACK, KEY, NEXT, TICK, font, on_canvas
-from .models import CONFIG, EARS, PC_EARS, PROVIDERS, SPEECH, TITLES, ModelError, Offer, provider_of
+from .models import CONFIG, EARS, KEYLESS, PC_EARS, PROVIDERS, SPEECH, TITLES, ModelError, Offer, provider_of
 from .system import MAC, PC, desktop
 
 BG, PLATE, OVER, INK, DIM, FAINT = "#585858", "#484848", "#6b6b6b", "#ffffff", "#d2d2d2", "#b0b0b0"
@@ -149,7 +149,7 @@ class Panel:
     def back(self) -> None:
         if self.page == "main":
             self.close()
-        elif self.page in ("providers", "voices", "mic"):
+        elif self.page in ("providers", "voices", "mic", "agents"):
             self.main()
         else:
             self.providers(self.ears)
@@ -337,6 +337,7 @@ class Panel:
         c.coords(words, px(14), y)
         c.tag_raise(words)
         y = self._hearing(group + px(6)) + px(6)
+        y = self._bridge(y) + px(6)
 
         def after(action):
             return lambda: (self.close(), action())
@@ -368,6 +369,46 @@ class Panel:
         c.coords(words, px(14), y)
         c.tag_raise(words)
         return top + high
+
+    def _bridge(self, top: int) -> int:
+        """The opt-in generalist bridge: off by default. While on, writing, research and code go to Hermes or Codex."""
+        c, px, app = self.body, self.px, self.app
+        on, name = app.generalist_on, app.generalist_agent
+        found = generalist.available(name)
+        title = generalist.TITLES[name]
+        if not on:
+            note, bad = f"Off. Only controls this {PC}. Turn on to send writing, research and code to a bigger agent.", False
+        elif found:
+            note, bad = f"On. Writing, research and code go to {title}. Desktop actions stay with ZeroDive.", False
+        else:
+            note, bad = f"{title} was not found on this {PC}. Choose the other agent or turn this off.", True
+        words = c.create_text(px(14), 0, anchor="nw", width=self.wide - px(28), text=note, font=self.fonts["small"], fill=BAD if bad else FAINT)
+        tall = c.bbox(words)[3] - c.bbox(words)[1]
+        high = px(4) + 2 * px(34) + tall + px(10)
+        self._plate(c, 0, top, self.wide, high, px(11), PLATE)
+        y = self._row(c, top + px(4), "generalist", "Generalist bridge", lambda: (app.toggle_generalist(), self.main()),
+                      "On" if on else "Off", on=PLATE)
+        y = self._row(c, y, "generalist-agent", "Agent", self.agents, title, mark=NEXT, on=PLATE)
+        c.coords(words, px(14), y)
+        c.tag_raise(words)
+        return top + high
+
+    def agents(self) -> None:
+        """Which generalist agent the bridge hands bigger requests to."""
+        self._begin("agents")
+        self.ears = False
+        head, c, px, y = self._title("Generalist agent"), self.body, self.px, 0
+        for name in generalist.AGENTS:
+            here = "Installed" if generalist.available(name) else "Not found"
+            y = self._row(c, y, f"agent-{name}", generalist.TITLES[name], lambda n=name: self._choose_agent(n), here,
+                          under=generalist.ABOUT[name], mark=TICK if name == self.app.generalist_agent else "")
+        item = c.create_text(px(14), y + px(6), anchor="nw", width=self.wide - px(28), font=self.fonts["small"], fill=FAINT,
+                             text="Used only while the generalist bridge is on. Clicking, typing and anything on the screen stay with ZeroDive.")
+        self._end(head, c.bbox(item)[3] + px(8), 420)
+
+    def _choose_agent(self, name: str) -> None:
+        self.app.set_generalist_agent(name)
+        self.main()
 
     @staticmethod
     def _minutes(n: int) -> str:
@@ -418,7 +459,7 @@ class Panel:
         self.app.try_voice(name, say, done)
 
     def _has_key(self, name: str) -> bool:
-        return name not in LOCAL and bool(CONFIG.get(provider_of(name).key))
+        return name not in LOCAL and (name in KEYLESS or bool(CONFIG.get(provider_of(name).key)))
 
     def _spec(self) -> str:
         """What is in use now, as provider:model."""
@@ -430,10 +471,12 @@ class Panel:
         head, y = self._title("Transcription provider" if ears else "Provider"), 0
         current, ready = self._spec().partition(":")[0], self._has_key
         for name in sorted(SPEECH if ears else PROVIDERS, key=lambda n: (n != current, not ready(n), n in LOCAL, n == "custom")):
-            state = "No key needed" if name == "pc" else f"On this {PC}" if name in LOCAL else "Key saved" if ready(name) else "Add an address" if name == "custom" else "Add a key"
+            state = ("No key needed" if name == "pc" else f"On this {PC}" if name in LOCAL else
+                     "Local bridge" if name == "opencodego" else "Key saved" if ready(name) else
+                     "Add an address" if name == "custom" else "Add a key")
             if name == "custom" and CONFIG.get("ZERODIVE_BASE_URL"):
                 state = "Address saved"
-            has = name in LOCAL or state.endswith("saved")
+            has = name in LOCAL or name in KEYLESS or state.endswith("saved")
             y = self._row(self.body, y, f"p-{name}", TITLES[name], lambda n=name, h=has: self._try_ears(PC_EARS, models.speech_title(PC_EARS)) if n == "pc" else self.models(n) if h else self.key(n), state,
                           mark=TICK if name == current else NEXT)
         self._end(head, y)
@@ -463,7 +506,7 @@ class Panel:
         self.provider = provider
         self.ears = self.ears if ears is None else ears
         self._begin("models")
-        head = self._title(TITLES[provider], key=provider not in LOCAL)
+        head = self._title(TITLES[provider], key=provider not in LOCAL and provider not in KEYLESS)
         self.head_high = self._input(head, "Search models") + self.px(6)
         if len(self.offers.get((self.ears, provider), [])) > 1:      # a single one may be a limit of the key, lifted meanwhile
             self._list()
@@ -497,7 +540,7 @@ class Panel:
                 if not problem:
                     then(found)
                 elif self.page == "models":
-                    self.key(provider, f"{problem}.") if problem.status == 401 else self._say(f"{problem}. You can still type a model\u2019s exact name above and press Enter.", True)
+                    self.key(provider, f"{problem}.") if problem.status == 401 and provider not in KEYLESS else self._say(f"{problem}. You can still type a model\u2019s exact name above and press Enter.", True)
                 elif self.page == "main":
                     self.note, self.bad = f"{problem}.", True
                     self.main()

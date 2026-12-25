@@ -14,8 +14,8 @@ import tkinter as tk
 
 from PIL import Image, ImageDraw, ImageTk
 
-from . import ink, models
-from .agent import NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, wants_answer
+from . import generalist, ink, models
+from .agent import NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, Outcome, Turn, wants_answer
 from .allow import ALWAYS
 from .eyes import Eyes
 from .hands import Hands
@@ -68,6 +68,8 @@ class App:
         self.words = self.hint = ""                # what is being said right now; what a button does
         self.over = False                          # the mouse is on the bar
         self.last_over = 0.0
+        self.generalist_on, self.generalist_agent = generalist.setting(self.settings)   # opt-in bridge, off by default
+        self.general = ""                          # "Hermes is answering" while the generalist bridge works
         self.pondering = False                     # the model is thinking before it writes
         self.permit_lasts = False                  # this may be allowed for the whole task
         self.paused = False                        # the user has the mouse, so ZeroDive waits
@@ -742,6 +744,26 @@ class App:
             self.hint = self.button_sound.hint
             self._show_status()
 
+    def toggle_generalist(self) -> None:
+        """Turn the opt-in generalist bridge on or off. Off by default: ZeroDive only controls this PC."""
+        self.generalist_on = not self.generalist_on
+        self._save(generalist=self.generalist_on, generalist_agent=self.generalist_agent)
+        title = generalist.TITLES[self.generalist_agent]
+        if not self.generalist_on:
+            self._announce("The generalist bridge is off.")
+        elif generalist.available(self.generalist_agent):
+            self._announce(f"The generalist bridge is on. Writing, research and code go to {title}.")
+        else:
+            self._announce(f"The generalist bridge is on, but {title} was not found on this {PC}.")
+        self._show_status()
+
+    def set_generalist_agent(self, name: str) -> None:
+        if name not in generalist.AGENTS:
+            return
+        self.generalist_agent = name
+        self._save(generalist=self.generalist_on, generalist_agent=name)
+        self._announce(f"Generalist agent: {generalist.TITLES[name]}.")
+
     def _type_here(self, _event=None) -> None:
         self.root.focus_force()
         if MAC or self.typing:
@@ -766,6 +788,8 @@ class App:
             words, colour = "Paused for the settings", HOT
         elif self.paused:
             words, colour = "Paused, the mouse is yours", HOT
+        elif self.busy and getattr(self, "general", ""):
+            words, colour = f"{self.general}\u2026 Esc to stop", BLUE
         elif self.busy:
             words, colour = 'Thinking\u2026 Esc to stop' if self.pondering else 'Working\u2026 Esc to stop', BLUE
         elif self.want_voice and not self.ear:
@@ -1170,17 +1194,39 @@ class App:
             behind = self.behind if desktop.exists(self.behind) else next((x.hwnd for x in desktop.windows()), 0)
             if behind:
                 desktop.activate(behind)
+        enabled = getattr(self, "generalist_on", False)
+        agent = getattr(self, "generalist_agent", generalist.DEFAULT_AGENT)
+        route = generalist.plan(task, enabled, agent)
         try:
-            out = self.agent.run(task, during, (lambda: self._exact(sentence)) if sentence else None, spoken)
-        except Exception as e:  # noqa: BLE001 - keep the window alive, and say what went wrong
-            from .agent import Outcome
+            if route and route.kind == "off":
+                # The user named a generalist while the bridge is off: say so, never call it silently.
+                title = generalist.TITLES[route.agent]
+                out = Outcome("failed", f"The generalist bridge is off. Turn it on in ZeroDive\u2019s settings (Generalist bridge) to send requests to {title}.")
+            elif route and route.kind == "delegate":
+                out = self._delegate(route, task, during, sentence, spoken)
+            else:
+                try:
+                    out = self.agent.run(task, during, (lambda: self._exact(sentence)) if sentence else None, spoken)
+                except Exception as e:  # noqa: BLE001 - keep the window alive, and say what went wrong
+                    self.agent.hands.disarm()
+                    out = Outcome("failed", f"Something broke inside ZeroDive: {type(e).__name__}: {e}")
+        except Exception as e:  # noqa: BLE001 - the worker thread must never die
             self.agent.hands.disarm()
             out = Outcome("failed", f"Something broke inside ZeroDive: {type(e).__name__}: {e}")
         self.results.append(out)
         marks = [m.rect for m in self.agent.runner.marks if m.rect]
+        # A generalist answer is text from a bigger agent: show it like an answer, and read a shortened version aloud.
+        delegated = out.status == "done" and getattr(out, "delegated", False)
+        self._finish(out, task, during, sentence, marks,
+                     speech=generalist.speakable(out.answer) if delegated else None,
+                     show_result=bool(self.subtitles) if delegated else None)
 
+    def _finish(self, out, task: str, during: str, sentence, marks: list, speech: str | None = None, show_result: bool | None = None) -> None:
+        """Put a finished task (computer use or generalist) on the bar, and say what became of it."""
         def end():
             self.busy = False
+            self.general = ""
+            self._partial("")
             self._reachable()
             replaced = out.answer in (NEW_WORDS, NEW_CHAT_ASKED, NO_REQUEST, NOT_MEANT)
             good = out.status == "done"
@@ -1189,15 +1235,72 @@ class App:
                 words = {"stopped": "Stopped: ", "denied": "Not done: ", "failed": "I could not do it: "}[out.status] + words
             if not replaced:
                 # A command that worked needs no words. One that did not must say so, unless the user stopped it on purpose.
-                show = self._subtitled(self.doing if sentence else task, during) if good else out.status != "stopped" or "clicked" in out.answer
+                if show_result is not None:
+                    show = show_result
+                else:
+                    show = self._subtitled(self.doing if sentence else task, during) if good else out.status != "stopped" or "clicked" in out.answer
                 self._add("zerodive" if good else "bad", words, show, aloud=False)
                 if out.status != "stopped":
-                    self._speak(words)
+                    self._speak(speech if speech is not None else words)
                 else:
                     self._announce("Stopped.")
             self._make_room(marks or [])
             self._show_status()
         self.ui.put(end)
+
+    def _stopped_reason(self) -> str:
+        hands = self.agent.hands
+        return (hands._reason or "stopped by the user") if hands.stopped else ""
+
+    def _delegate(self, route, task: str, during: str = "", sentence=None, spoken: bool = False) -> Outcome:
+        """Run a generalist request through Hermes or Codex on the worker thread, with the bar live.
+        Voice drafts wait for their exact words first, and the exact words have the final say on routing."""
+        title = generalist.TITLES[route.agent]
+        text = route.task
+        if sentence is not None:
+            exact = self._exact(sentence)             # waits for the final transcription; shows the "you" line
+            if not exact:
+                return Outcome("stopped", NO_REQUEST)
+            again = generalist.plan(exact, True, route.agent)
+            if not (again and again.kind == "delegate"):
+                # The draft looked like a generalist request, but the exact words are a desktop action: ZeroDive does it.
+                return self.agent.run(exact, during, None, spoken)
+            route, text = again, again.task
+        self.doing = text
+
+        def progress(label: str):
+            def show():
+                self.general = label
+                self._show_status()
+            self.ui.put(show)
+
+        def on_status(status: str):
+            status = str(status or "").strip()
+            if status:
+                progress(status.rstrip("\u2026. "))
+
+        def on_text(partial: str):
+            self.ui.put(lambda: self._partial(partial))
+
+        progress(f"{title} is answering")
+        hands = self.agent.hands
+        hands.arm()
+        try:
+            reply = generalist.run(route.agent, route.task, on_text=on_text, on_status=on_status, should_stop=self._stopped_reason)
+        finally:
+            hands.disarm()
+        if reply.status == "done" and reply.text.strip():
+            outcome = Outcome("done", reply.text.strip(), seconds=reply.seconds, history=[f"answered by {title}"])
+            outcome.delegated = True
+            try:
+                self.agent.chat.append(Turn(route.task, "done", outcome.answer, [f"answered by {title}"]))
+                self.agent.chat = self.agent.chat[-400:]
+            except Exception:  # noqa: BLE001 - the answer matters more than the memory
+                pass
+            return outcome
+        if reply.status == "stopped":
+            return Outcome("stopped", reply.error or "stopped by the user", seconds=reply.seconds)
+        return Outcome("failed", reply.error or f"{title} could not answer that.", seconds=reply.seconds)
 
     def _make_room(self, marks: list) -> None:
         """Never sit on top of the thing we are pointing at."""

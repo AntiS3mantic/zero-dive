@@ -44,8 +44,26 @@ PROVIDERS = {
     "groq": Provider("https://api.groq.com/openai/v1", "GROQ_API_KEY"),
     "ollama": Provider("http://127.0.0.1:11434/v1", ""),
     "lmstudio": Provider("http://127.0.0.1:1234/v1", ""),
+    # OpenCode Go through the local OpenCode Go bridge (no API key: the bridge holds the OpenCode login).
+    # The fast, non-thinking Flash variant is the default computer-use brain.
+    "opencodego": Provider("http://127.0.0.1:8791/v1", "", "deepseek-v4.1-flash-fast", {"reasoning_effort": "none"}),
     "custom": Provider("", "ZERODIVE_API_KEY"),     # address in ZERODIVE_BASE_URL
 }
+
+# OpenCode Go models known to work through the bridge. The bridge's own /models list is merged in;
+# this keeps the fast Flash variant and friends visible even though /models only lists a subset.
+OPENCODEGO_MODEL = "deepseek-v4.1-flash-fast"
+OPENCODEGO_MODELS = [
+    ("deepseek-v4.1-flash-fast", "DeepSeek V4.1 Flash Fast"),
+    ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
+    ("gpt-6-luna", "GPT-6 Luna"),
+    ("glm-5.4", "GLM-5.4"),
+    ("glm-5.3-fast", "GLM-5.3 Fast"),
+    ("kimi-k3.1-pro-fast", "Kimi K3.1 Pro Fast"),
+    ("kimi-k3.2-flash", "Kimi K3.2 Flash"),
+    ("minimax-m4", "MiniMax M4"),
+]
+KEYLESS = {"opencodego"}         # needs no API key; nothing to paste on its key page
 
 
 SPEECH_ONLY = {"mistral": Provider("https://api.mistral.ai/v1", "MISTRAL_API_KEY"), "pc": Provider("", "")}
@@ -58,7 +76,7 @@ FREE_BACKUPS = ["google/gemma-4-31b-it:free", "google/gemma-4-26b-a4b-it:free"]
 
 TITLES = {"deepseek": "DeepSeek", "openrouter": "OpenRouter", "openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Google Gemini",
           "moonshot": "Moonshot (Kimi)", "fireworks": "Fireworks", "groq": "Groq", "ollama": "Ollama", "lmstudio": "LM Studio",
-          "custom": "Other address", "mistral": "Mistral", "pc": "This Mac" if sys.platform == "darwin" else "This PC"}
+          "opencodego": "OpenCode Go", "custom": "Other address", "mistral": "Mistral", "pc": "This Mac" if sys.platform == "darwin" else "This PC"}
 LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 # Thinking counts against the length of the reply, so it gets room of its own.
 ROOM = {"none": 0, "minimal": 2000, "low": 4000, "medium": 8000, "high": 12000, "xhigh": 24000, "max": 24000}
@@ -69,6 +87,9 @@ def levels_of(provider: str, model: str) -> list[str]:
     """Thinking efforts a provider's own documentation lists. OpenRouter says it per model instead, see `list_models`."""
     if provider == "deepseek":
         return ["none", "low", "high", "max"]
+    if provider == "opencodego":
+        # The OpenCode Go bridge passes reasoning_effort through. DeepSeek V4.1 Flash takes none/low/high/max.
+        return ["none", "low", "high", "max"] if "deepseek-v4.1-flash" in model.lower() else ["none", "low", "medium", "high"]
     if provider == "openai":
         return ["none", "low", "medium", "high", "xhigh"]
     if provider == "gemini":
@@ -144,8 +165,17 @@ def load_env(path: Path = ENV) -> None:
     load_choice()
 
 
+def bridge_up(timeout: float = 0.6) -> bool:
+    """Is the local OpenCode Go bridge answering? It needs no API key (the bridge holds the OpenCode login)."""
+    url = (CONFIG.get("ZERODIVE_OPENCODEGO_URL") or PROVIDERS["opencodego"].url).rstrip("/")
+    try:
+        return httpx.get(url + "/models", timeout=timeout).status_code == 200
+    except Exception:  # noqa: BLE001 - unreachable simply means it cannot be used
+        return False
+
+
 def pick(spec: str = "") -> tuple[str, str]:
-    """'deepseek', 'openrouter:qwen/qwen4-35b-a3b', or nothing: the first provider with a key."""
+    """'deepseek', 'openrouter:qwen/qwen4-35b-a3b', or nothing: the first provider with a key, else the local OpenCode Go bridge."""
     spec = spec or CHOICE.get("model", "") or CONFIG.get("ZERODIVE_MODEL", "")
     if spec:
         name, _, model = spec.partition(":")
@@ -158,7 +188,10 @@ def pick(spec: str = "") -> tuple[str, str]:
     for name, p in PROVIDERS.items():
         if p.key and p.model and CONFIG.get(p.key):
             return name, p.model
-    raise ModelError("no API key found. Put one in the .env file (see .env.example)")
+    # No key anywhere: the local OpenCode Go bridge needs none. Use its fast default when it is running.
+    if bridge_up():
+        return "opencodego", PROVIDERS["opencodego"].model
+    raise ModelError("no API key found. Put one in the .env file (see .env.example), or run the OpenCode Go bridge")
 
 
 @dataclass
@@ -177,7 +210,13 @@ def provider_of(name: str) -> Provider:
 def address(provider: str) -> tuple[str, dict]:
     """Where a provider is, and the headers it wants."""
     p = provider_of(provider)
-    url = (CONFIG.get("ZERODIVE_BASE_URL", "") if provider == "custom" else p.url).rstrip("/")
+    if provider == "custom":
+        url = CONFIG.get("ZERODIVE_BASE_URL", "")
+    elif provider == "opencodego":
+        url = CONFIG.get("ZERODIVE_OPENCODEGO_URL") or p.url
+    else:
+        url = p.url
+    url = url.rstrip("/")
     if not url:
         raise ModelError("the address (ZERODIVE_BASE_URL) is not set")
     key = CONFIG.get(p.key, "") if p.key else ""
@@ -235,6 +274,13 @@ def listens_live(spec: str) -> bool:
     return spec.startswith("openrouter:inworld/") and "realtime" in spec
 
 
+def model_title(provider: str, name: str) -> str:
+    """A friendly name for a model, where this fork knows one."""
+    if provider == "opencodego":
+        return dict(OPENCODEGO_MODELS).get(name, name)
+    return name.rpartition("/")[2]
+
+
 def speech_title(spec: str) -> str:
     """'openrouter:mistralai/voxtral-small-transcribe-3-1' -> 'Voxtral Small Transcribe 3.1'"""
     name = re.sub(r"(?<=\b\d)-(?=\d\b)", ".", re.split(r"[/:]", spec.partition(":")[2].removesuffix(":free"))[-1])
@@ -267,7 +313,25 @@ def list_transcribers(provider: str) -> list[Offer]:
     return sorted(found.values(), key=lambda o: (-float(o.created) if isinstance(o.created, (int, float)) else 0, o.title.lower()))
 
 
+def _opencodego_models() -> list[Offer]:
+    """Models offered through the OpenCode Go bridge: its /models list plus the fast ones known to work."""
+    by_id: dict[str, Offer] = {}
+    for m in _rows("opencodego"):
+        name = str(m.get("id") or "").removeprefix("models/")
+        if name:
+            by_id[name] = Offer(name, name)
+    for name, title in OPENCODEGO_MODELS:
+        offer = by_id.get(name) or Offer(name, title)
+        if offer.title == offer.id:
+            offer.title = title
+        by_id[name] = offer
+    order = {name: i for i, (name, _) in enumerate(OPENCODEGO_MODELS)}
+    return sorted(by_id.values(), key=lambda o: (order.get(o.id, len(order)), o.title.lower()))
+
+
 def list_models(provider: str) -> list[Offer]:
+    if provider == "opencodego":
+        return _opencodego_models()
     found = []
     for m in _rows(provider):
         name = str(m.get("id", "")).removeprefix("models/")
@@ -315,7 +379,7 @@ class Model:
         known = known or {}
         p = PROVIDERS[self.provider]
         self.url, headers = address(self.provider)
-        self.title = known.get("title") or self.name.rpartition("/")[2]
+        self.title = known.get("title") or model_title(self.provider, self.name)
         self.levels = known["levels"] if known.get("levels") is not None else None if self.provider == "openrouter" else levels_of(self.provider, self.name)
         self.most = known.get("most") or 0
         self.effort, self.refused = effort, False
