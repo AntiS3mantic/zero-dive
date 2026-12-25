@@ -31,7 +31,7 @@ from .system import MAC, PC
 
 AGENTS = ("hermes", "codex")
 TITLES = {"hermes": "Hermes", "codex": "Codex"}
-ABOUT = {"hermes": "Generalist agent with tools and memory", "codex": "Codex agent, read-only sandbox"}
+ABOUT = {"hermes": "Generalist agent with tools", "codex": "Codex agent, read-only"}
 DEFAULT_AGENT = "hermes"
 TIMEOUTS = {"hermes": 240, "codex": 300}
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
