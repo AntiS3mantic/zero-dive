@@ -789,7 +789,13 @@ class App:
         elif self.paused:
             words, colour = "Paused, the mouse is yours", HOT
         elif self.busy and getattr(self, "general", ""):
-            words, colour = f"{self.general}\u2026 Esc to stop", BLUE
+            room = max(20, round(self.entry_box.winfo_width() / self.unit / 7.4))
+            label = f"{self.general}\u2026 Esc to stop"
+            if len(label) > room:                      # the hint is the first thing to go; then trim from the left
+                label = self.general if self.general.endswith("\u2026") else self.general + "\u2026"
+            if len(label) > room:
+                label = "\u2026" + label[-room:]
+            words, colour = label, BLUE
         elif self.busy:
             words, colour = 'Thinking\u2026 Esc to stop' if self.pondering else 'Working\u2026 Esc to stop', BLUE
         elif self.want_voice and not self.ear:

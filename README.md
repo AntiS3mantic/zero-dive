@@ -104,8 +104,8 @@ How requests are routed (`zerodive/generalist.py`):
   add your own GitHub repository as `origin` when you want to push it.
 - Added/changed files: `zerodive/generalist.py` (new), `zerodive/models.py` (OpenCode Go provider), `zerodive/panel.py`
   (Generalist bridge plate + agent page, keyless provider rows), `zerodive/app.py` (routing and hand-off),
-  `tests/test_generalist.py` (new, 62 tests), `.env.example`, `README.md`.
-- Tests: `.venv\Scripts\python -m pytest -q tests` (496 tests: 434 upstream + 62 fork).
+  `tests/test_generalist.py` (new, 63 tests), `.env.example`, `README.md`.
+- Tests: `.venv\Scripts\python -m pytest -q tests` (497 tests: 434 upstream + 63 fork).
 
 ## Quick start
 
