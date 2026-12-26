@@ -443,14 +443,27 @@ def test_watch_waits_while_a_speech_clip_is_playing_and_when_core_audio_is_missi
     assert ear.watch() == "" and ear.on is False
 
 
-# --- the floating close button ----------------------------------------------------------------------
-def test_the_close_button_floats_above_the_bar_and_inside_the_painted_margin():
+# --- the close bubble fused to the bar --------------------------------------------------------------
+def test_the_close_button_is_a_bulge_fused_into_the_bars_top_right_corner_with_a_red_cross():
     app = App.__new__(App)
-    app.unit, app.x, app.y, app.wide = 2.25, 1000, 300, 676
+    app.unit, app.x, app.y, app.wide, app.high = 2.25, 1000, 300, 676, 81
     px = lambda n: round(n * app.unit)
     cx, cy = App._close_at(app)
-    assert app.x < cx < app.x + app.wide
-    assert cx + px(10) <= app.x + app.wide              # the whole disc is inside the bar's right edge
-    assert cy + px(10) <= app.y                         # ... and above the bar body, not on top of it
-    assert cy - px(10) >= app.y - px(22)                # ... and inside the top margin of the painted backdrop
-    assert px(9) > px(11) * 0.7071                      # the dark disc hides the square corners of its window
+    r = px(App.CLOSE_R)
+    # the bubble overlaps the top-right corner of the bar body: the two shapes share one silhouette
+    right, bottom = app.x + app.wide, app.y + app.high
+    assert app.x + px(180) < cx < right and app.y < cy < app.y + px(14)
+    assert cx - r < right - px(12)                       # reaches well into the bar, not a separate island
+    assert cy + r > app.y + px(8) and cy - r < app.y + px(8)       # the bar's top edge crosses the bubble
+    # ... and it protrudes just a little past the top and the right edge, inside the painted top margin
+    assert px(2) <= app.y - (cy - r) <= px(12)           # above the bar
+    assert 0 < (cx + r) - right <= px(6)                 # and a little past its right end
+    assert cy - r >= app.y - px(22)                      # still inside the room the home position leaves above the bar
+    # a square X window fits inside the round bubble
+    assert (px(11) / 2) * 2 ** 0.5 < r
+    # the cross is red; the bubble is the bar's own colour, so only the X shows
+    from zerodive import app as app_module
+    red = app_module.CLOSE_RED.lstrip("#")
+    rr, gg, bb = (int(red[i:i + 2], 16) for i in (0, 2, 4))
+    assert len(red) == 6 and rr >= 220 and rr > gg * 1.8 and rr > bb * 1.8
+    assert App.CLOSE_EDGE > 0x585858                     # the rim lightens on hover without changing the fill colour

@@ -16,7 +16,7 @@ from tkinter import font as tkfont
 
 from PIL import Image, ImageDraw, ImageTk
 
-from . import benchmark, codex_bridge, generalist, ink, models, shortcuts
+from . import benchmark, codex_bridge, generalist, ink, models, shortcuts, taskbubble
 from .agent import (NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, Outcome, Turn, beside, early_motion, opens_first,
                     steering, system_prompt, wants_answer)
 from .allow import ALWAYS
@@ -33,7 +33,7 @@ from .timer import spell
 from .voice import means_stop, permission, plain, voice_wish
 
 BG, CARD, INK, DIM, HOT, BLUE = "#585858", "#6a6a6a", "#ffffff", "#d2d2d2", "#ffb27a", "#92c7f9"
-CLOSE_BG, CLOSE_RING = "#3c3c3c", 0x2B2B2B       # the round close button floating above the bar: dark disc, white X
+CLOSE_RED = "#ff5a50"                    # the red X inside the close bubble fused to the bar's top-right corner
 SETTINGS = ROOT / "window.json"          # the speaker button, subtitles, the chosen model, and where the bar was left
 BENCHMARK = ROOT / "logs" / "benchmark.json"   # the last finished first-action benchmark
 NEW_CHAT = {"new chat", "start a new chat", "clear the chat", "clear chat"}
@@ -75,6 +75,10 @@ class App:
     asides = 0                                     # counts up when what is being answered on the side is no longer wanted
 
     MIC_MINUTES = (3, 5, 10, 30, 0)     # quiet minutes before the microphone turns itself off; 0 is never
+    IDLE_SHRINK = 60.0                  # seconds without any use before the bar shrinks into its compact pill
+    SHRINK_UNITS = 116                  # width of the compact pill, in Tk units (the full bar is 300)
+    CLOSE_R, CLOSE_DX, CLOSE_DY = 13.0, 10.0, 4.5     # close bubble: radius, and centre offset from the bar's right edge / top (units)
+    CLOSE_EDGE = 0xA0A0A0               # lighter rim of the close bubble while the close button is shown
 
     def __init__(self, model: Model | None, problem: str = "", voice: bool = True, listen: bool = True):
         self.model, self.want_voice, self.want_listen = model, voice, listen
@@ -115,6 +119,7 @@ class App:
         self.bench_running = False                # a benchmark run is in progress in its own thread
         self.bench_profile = "model"              # "model": built-in test screens; "desktop": read this PC's front window
         self._mic_watch = 0.0                     # when the plugged-in microphones were last checked
+        self.task_since = time.perf_counter()      # when the ongoing task began (the bottom bubble's clock)
         self.pondering = False                     # the model is thinking before it writes
         self.permit_lasts = False                  # this may be allowed for the whole task
         self.paused = False                        # the user has the mouse, so ZeroDive waits
@@ -157,6 +162,8 @@ class App:
         u = self.unit = 1.0 if MAC else r.winfo_fpixels("1i") / 96
         px = lambda n: round(n * u)
         self.wide, self.high, self.card_wide, self.card_high = px(300), px(36), px(330), 0
+        self.full_wide, self.small_wide = self.wide, px(self.SHRINK_UNITS)   # the bar's width now, and as a compact pill
+        self.shrink, self.last_used, self._compact_now = 0.0, time.perf_counter(), False
         # The round shapes and their shadow are painted in a window of their own; the parts you use lie on top of it.
         self.margin = px(22)
         self.low = self.high                       # with a single line of text
@@ -191,14 +198,15 @@ class App:
             self.entry.bind(key, lambda _e: self.screen_reader and (self.panel.open(keys=True) or "break"))
 
         self.card = tk.Toplevel(r, bg=BG)          # the last answer, or the whole chat
-        self.closer = tk.Toplevel(r, bg=CLOSE_BG)  # the round close button, floating above the bar's right end
+        self.closer = tk.Toplevel(r, bg=BG)        # the red X in the bubble fused to the bar's top-right corner
         self.card.title("ZeroDive card")           # a Mac finds the windows by these names
         self.closer.title("ZeroDive close")
-        x = tk.Label(self.closer, bg=CLOSE_BG, cursor="hand2", bd=0, padx=0, pady=0)
-        on_label(x, CLOSE, px(11), "#ffffff")
+        x = tk.Label(self.closer, bg=BG, cursor="hand2", bd=0, padx=0, pady=0)
+        on_label(x, CLOSE, px(12), CLOSE_RED)
         x.pack(fill="both", expand=True)
         x.hint = "Close ZeroDive"
         self._hints(x, self.quit)
+        self.compact_label = tk.Label(r, text="ZeroDive", bg=BG, fg=DIM, font=font(px(12)), anchor="w", bd=0, padx=0, pady=0)
         for part in (self.card, self.closer):
             part.withdraw()
             part.protocol("WM_DELETE_WINDOW", self.quit)
@@ -265,6 +273,7 @@ class App:
         r.update()
         self._stack()
         self._show_status()
+        self.tasks = taskbubble.TaskBubble(self)   # the glass bubble at the bottom that shows the ongoing task
         self._animate()
 
     def _stack(self) -> None:
@@ -272,20 +281,20 @@ class App:
         desktop.stack([self.back.hwnd, *self.parts])
 
     def _close_at(self) -> tuple[int, int]:
-        """Centre of the close button: just above the right end of the bar, clear of its body."""
+        """Centre of the close bubble: a bulge fused into the bar's top-right corner, protruding a little to the top right."""
         px = lambda n: round(n * self.unit)
-        return self.x + self.wide - px(11), self.y - px(11.5)
+        return self.x + self.wide - px(self.CLOSE_DX), self.y + px(self.CLOSE_DY)
 
     def _hover(self) -> None:
-        """The close and stop buttons are there only while the mouse is on the bar or on the close button above it."""
+        """The close and stop buttons are there only while the mouse is on the bar or on the close bubble at its corner."""
         x, y = desktop.cursor()
         near = round(12 * self.unit) if self.over else 0
         cx, cy = self._close_at()
-        slack = round(15 * self.unit)
+        reach = round((self.CLOSE_R + 2) * self.unit)
         over = (self.x - near <= x < self.x + self.wide + near and self.y - near <= y < self.y + self.high + near) \
-            or (abs(x - cx) <= slack and abs(y - cy) <= slack)      # reaching up to the close button keeps it open
+            or ((x - cx) ** 2 + (y - cy) ** 2 <= reach * reach)      # the protruding part of the close bubble keeps it open
         if over:
-            self.last_over = time.perf_counter()
+            self.last_over = self.last_used = time.perf_counter()
         elif self.busy and time.perf_counter() - self.last_over < 0.5:
             return                                 # the pointer may only be away for a click of our own
         if over != self.over:
@@ -320,13 +329,15 @@ class App:
 
     # --- where the bar is -------------------------------------------------------------------
     def _go_home(self, place: tuple[int, int] | None = None) -> None:
-        """The top centre of the screen, or where the user dragged it."""
+        """The top centre of the screen, or where the user dragged it. The home is always the full-width bar's place."""
         l, t, r, _ = desktop.monitor_rect(*desktop.cursor())
-        edge, top_edge = round(8 * self.unit), round(24 * self.unit)      # room above for the round close button
-        place = place or ((l + r - self.wide) // 2, t + top_edge)
-        l, t, r, b = desktop.monitor_rect(place[0] + self.wide // 2, place[1] + self.high // 2)
-        self.x, self.y = min(max(place[0], l + edge), r - self.wide - edge), min(max(place[1], t + top_edge), b - self.high - edge)
-        self.home, self.away = (self.x, self.y), False
+        edge, top_edge = round(8 * self.unit), round(24 * self.unit)      # room above for the close bubble at the corner
+        full = getattr(self, "full_wide", self.wide)
+        place = place or ((l + r - full) // 2, t + top_edge)
+        l, t, r, b = desktop.monitor_rect(place[0] + full // 2, place[1] + self.high // 2)
+        hx, hy = min(max(place[0], l + edge), r - full - edge), min(max(place[1], t + top_edge), b - self.high - edge)
+        self.home, self.away = (hx, hy), False
+        self.x, self.y = hx + (full - self.wide) // 2, hy
         self._fit()
 
     def _grab(self, event) -> str:
@@ -343,7 +354,7 @@ class App:
 
     def _dropped(self, _event) -> str:
         if self.dragged:
-            self._go_home((self.x, self.y))
+            self._go_home((self.x + (self.wide - self.full_wide) // 2, self.y))     # the full-width bar's corner
             self._save(place=list(self.home))
         elif not self.busy or self.waiting:
             self._type_here()
@@ -378,31 +389,96 @@ class App:
         px = lambda n: round(n * u)
         x, y, w, h = self.x, self.y, self.wide, self.high
         self.root.geometry(f"{w - 2 * px(7)}x{h - 2 * px(4)}+{x + px(7)}+{y + px(4)}")
-        cx, cy = self._close_at()                             # the round close button floats above the bar, not on it
-        side = px(11)
+        cx, cy = self._close_at()
+        side = px(11)                                         # the X window sits well inside the bubble
         self.closer.geometry(f"{side}x{side}+{cx - side // 2}+{cy - side // 2}")
         left, top = x + (w - self.card_wide) // 2, y + h + px(8)
         screen = desktop.monitor_rect(x + w // 2, y + h // 2)
         if self.card_high and top + self.card_high > screen[3] and y - px(8) - self.card_high >= screen[1]:
             top = y - px(8) - self.card_high                  # the bar is low on the screen, so the card goes above it
         self.card_top = top
-        shapes = [((x, y, x + w, y + h), min(h, self.low) / 2)]
+        shapes = [((x, y, x + w, y + h), min(h, self.low) / 2, 0x3E3E3E)]
+        if self.over:
+            # The close bubble shares the bar's own colour and overlaps its top-right corner: when both rims are drawn
+            # before both bodies, the two fills merge into one silhouette that bulges out to the top right.
+            r = px(self.CLOSE_R)
+            shapes.append(((cx - r, cy - r, cx + r, cy + r), r, self.CLOSE_EDGE))
         if self.card_high:
             self.card.geometry(f"{self.card_wide - 2 * px(7)}x{self.card_high - 2 * px(7)}+{left + px(7)}+{top + px(7)}")
-            shapes.append(((left, top, left + self.card_wide, top + self.card_high), 17 * u))
+            shapes.append(((left, top, left + self.card_wide, top + self.card_high), 17 * u, 0x3E3E3E))
         c.x, c.y = left - m, min(y, top) - m
         c.clear()
-        for (l, t, r, b), radius in shapes:
+        for (l, t, r, b), radius, _ in shapes:
             for n in range(9):                                # a soft shadow
                 k = px(n * 1.5)
                 c.fill((l - k, t - k + px(4), r + k, b + k + px(4)), 0, 7, radius + k)
-        for (l, t, r, b), radius in shapes:
-            c.fill((l - 1, t - 1, r + 1, b + 1), 0x3E3E3E, 255, radius + 1)
+        for (l, t, r, b), radius, edge in shapes:             # rims first ...
+            c.fill((l - 1, t - 1, r + 1, b + 1), edge, 255, radius + 1)
+        for (l, t, r, b), radius, _ in shapes:                # ... then the bodies hide every inner rim line
             c.fill((l, t, r, b), 0x585858, 255, radius)
-        # A dark disc with a brighter X, floating just above the bar: the square window sits inside the disc.
-        for grow, colour in () if not self.over else ((px(10), CLOSE_RING), (px(9), int(CLOSE_BG[1:], 16))):
-            c.fill((cx - grow, cy - grow, cx + grow, cy + grow), colour, 255, grow)
         c.show()
+
+    # --- the bar shrinks after a quiet minute, and opens again under the mouse --------------------------------
+    def _compact_layout(self, compact: bool) -> None:
+        """The compact pill shows the name and the mic wave; the full bar shows the typing field and its buttons."""
+        if getattr(self, "_compact_now", False) == compact:
+            return
+        self._compact_now = compact
+        px = lambda n: round(n * self.unit)
+        if compact:
+            self.entry_box.pack_forget()
+            self.button_sound.pack_forget()
+            self.button_mic.pack_forget()
+            self.compact_label.pack(side="left", fill="y", expand=True, padx=(px(13), 0))
+            self.button_mic.pack(side="right", padx=(px(2), px(11)))
+        else:
+            self.compact_label.pack_forget()
+            self.button_mic.pack_forget()
+            self.button_sound.pack(side="right", padx=(0, px(4)))
+            self.button_mic.pack(side="right", padx=(px(2), px(2)))
+            self.entry_box.pack(side="left", fill="both", expand=True, padx=(px(11), 0))
+            if self.over:
+                self.button_stop.pack(side="right", fill="y", after=self.button_mic)
+
+    def _shrink_wanted(self, now: float) -> float:
+        """0.0 for the full bar, 1.0 for the compact pill: it shrinks after a minute without any use."""
+        active = (getattr(self, "over", False) or getattr(self, "busy", False) or getattr(self, "waiting", "")
+                  or getattr(getattr(self, "panel", None), "shown", False) or getattr(self, "typing", 0.0)
+                  or getattr(self, "draft", False) or bool(getattr(self, "card_high", 0))
+                  or bool(getattr(self, "words", "")) or bool(getattr(self, "hint", "")))
+        if active:
+            self.last_used = now
+            return 0.0
+        return 1.0 if now - self.last_used >= self.IDLE_SHRINK else 0.0
+
+    def _shrink_tick(self, now: float | None = None) -> None:
+        """Step the bar's width towards full or compact (a short, smooth fold instead of a jump)."""
+        now = time.perf_counter() if now is None else now
+        target = self._shrink_wanted(now)
+        shrink = getattr(self, "shrink", 0.0)
+        if shrink == target:
+            return
+        step = 0.045 / 0.18                               # one _animate tick (45 ms) over a ~180 ms fold
+        self.shrink = min(target, shrink + step) if target > shrink else max(target, shrink - step)
+        self._apply_shrink()
+
+    def _apply_shrink(self) -> None:
+        """Resize the bar around its centre for the current shrink progress, and switch its contents at the end."""
+        p = max(0.0, min(1.0, getattr(self, "shrink", 0.0)))
+        full, small = self.full_wide, self.small_wide
+        wide = round(full + (small - full) * p)
+        compact = p >= 1.0
+        if wide != self.wide:
+            if self.away or getattr(self, "dragged", False):
+                centre = self.x + self.wide / 2
+                self.x = round(centre - wide / 2)
+            else:
+                self.x = self.home[0] + (full - wide) // 2
+            self.wide = wide
+            self._compact_layout(compact)
+            self._place()
+        else:
+            self._compact_layout(compact)
 
     def _save(self, **changes) -> None:
         self.settings.update(changes)
@@ -949,6 +1025,9 @@ class App:
         self._announce(f"Generalist agent: {generalist.TITLES[name]}.")
 
     def _type_here(self, _event=None) -> None:
+        if getattr(self, "shrink", 0.0) > 0.0:       # waking a compact pill: open it now so the typing field is there
+            self.shrink = 0.0
+            self._apply_shrink()
         self.root.focus_force()
         if MAC or self.typing:
             desktop.take_keyboard(self.hwnd)
@@ -1001,6 +1080,7 @@ class App:
         if self.closing:
             return
         self._hover()
+        self._shrink_tick()
         pondering = bool(self.busy and self.model and self.model.thinking)
         if pondering != self.pondering:
             self.pondering = pondering
@@ -1080,11 +1160,18 @@ class App:
             self.ear.close()
             self._add("step", f"The microphone turned itself off after {self.mic_minutes} quiet minutes.")
             self._show_status()
+        self._update_tasks()
         self.root.after(30, self._poll)
 
     def _mic_is_idle(self) -> bool:
         ear = self.ear
         return bool(ear and ear.on and not self.busy and self.mic_minutes) and time.perf_counter() - ear.last_voice > 60 * self.mic_minutes
+
+    def _update_tasks(self) -> None:
+        """Refresh the glass bubble at the bottom: the ongoing task, its status and subtasks (hidden when idle)."""
+        tasks = getattr(self, "tasks", None)
+        if tasks is not None:
+            tasks.update(taskbubble.snapshot(self, time.perf_counter()))
 
     def _watch_front(self) -> None:
         """Remember which window the user was in, by handle only. Nothing is read from it."""
@@ -1495,12 +1582,15 @@ class App:
         return self.x - edge <= x < self.x + self.wide + edge and self.y - edge <= y < self.y + self.high + edge
 
     def _covered(self) -> list[tuple[int, int, int, int]]:
-        """The bar and its card, with their shadows, for ZeroDive's own pictures of the screen to leave out."""
+        """The bar, its card and the task bubble, with their shadows, for ZeroDive's own pictures of the screen to leave out."""
         edge = round(16 * self.unit)
         parts = [(self.x, self.y, self.x + self.wide, self.y + self.high)]
         if self.card_high:
             left = self.x + (self.wide - self.card_wide) // 2
             parts.append((left, self.card_top, left + self.card_wide, self.card_top + self.card_high))
+        bubble = getattr(getattr(self, "tasks", None), "rect", None)
+        if bubble:
+            parts.append(bubble)
         return [(l - edge, t - edge, r + edge, b + edge) for l, t, r, b in parts]
 
     @contextlib.contextmanager
@@ -1592,6 +1682,7 @@ class App:
         self.doing = f"{during} ... {task}"[-6000:] if during and not Instructions.read(task).replace else task
         def begin():
             self.busy, self.timer = True, ""
+            self.task_since = time.perf_counter()
             if self.draft:                         # the user is still writing the next request: they keep the keyboard
                 self.typing = self.last_key = time.perf_counter()
             self._reachable()
@@ -1952,6 +2043,8 @@ class App:
             self.mouth.hush()
         self.jobs.put(QUIT)
         self.back.visible(False)
+        if getattr(self, "tasks", None):
+            self.tasks.close()
         for part in (self.root, self.card, self.closer):
             part.withdraw()
         self.root.after(20, self._last_poll)

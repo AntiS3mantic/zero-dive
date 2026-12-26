@@ -12,7 +12,7 @@ from .models import CONFIG, EARS, KEYLESS, PC_EARS, PROVIDERS, SPEECH, TITLES, M
 from .system import MAC, PC, desktop
 
 BG, PLATE, OVER, INK, DIM, FAINT = "#585858", "#484848", "#6b6b6b", "#ffffff", "#d2d2d2", "#b0b0b0"
-BLUE, DARK, BAD = "#92c7f9", "#13202c", "#ffb4b4"
+BLUE, DARK, BAD, ON = "#92c7f9", "#13202c", "#ffb4b4", "#8fe3a0"      # ON: status words such as "On" are green
 NAMES = {"none": "Off", "minimal": "Minimal", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "X-high", "max": "Max"}
 SHORT = {**NAMES, "minimal": "Min", "medium": "Med"}
 LOCAL = ("ollama", "lmstudio", "pc")
@@ -214,6 +214,11 @@ class Panel:
         c.tag_bind(tag, "<Leave>", lambda _e: look(False))
         c.tag_bind(tag, "<ButtonRelease-1>", lambda _e: (c.configure(cursor=""), action()))
 
+    @staticmethod
+    def _value_colour(value: str) -> str:
+        """Status colour of a row's value: a setting that is on is green, everything else stays grey."""
+        return ON if value == "On" or value.startswith("On \u00b7") else DIM
+
     def _row(self, c: tk.Canvas, y: int, tag: str, title: str, action, value: str = "", under: str = "", mark: str = "", on: str = BG) -> int:
         """A line to click: what it is on the left, its value or a sign on the right, and maybe a smaller line under it."""
         px, h = self.px, self.px(46 if under else 34)
@@ -226,7 +231,7 @@ class Panel:
         room = right - px(14)
         if value:
             shown = self._short(value, room - self.fonts["text"].measure(title) - px(14))
-            c.create_text(right, y + h / 2, anchor="e", text=shown, fill=DIM, font=self.fonts["text"], tags=tag)
+            c.create_text(right, y + h / 2, anchor="e", text=shown, fill=self._value_colour(value), font=self.fonts["text"], tags=tag)
             room -= self.fonts["text"].measure(shown) + px(10)
         c.create_text(px(14), y + (px(15) if under else h / 2), anchor="w", text=self._short(title, room), fill=INK, font=self.fonts["text"], tags=tag)
         if under:
@@ -382,7 +387,6 @@ class Panel:
         y = self._row(c, y, "chat", "Hide the chat" if app.opened else "Show the chat", after(app.toggle_chat))
         y = self._row(c, y, "new", "New chat", after(app.new_chat))
         y = self._row(c, y, "home", "Move back to the top centre", after(app.move_home))
-        y = self._row(c, y, "quit", "Close ZeroDive", app.quit)
         self._end(0, y, 660)                # the whole main page fits without scrolling on a normal screen
 
     def _hearing(self, top: int) -> int:

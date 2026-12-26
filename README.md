@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/Windows-0078D4" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-new-000000?logo=apple&logoColor=white" alt="macOS, new">
   <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white" alt="Python 3.13">
-  <img src="https://img.shields.io/badge/unit_tests-908%2F908-2ea44f" alt="908 of 908 unit tests pass">
+  <img src="https://img.shields.io/badge/unit_tests-936%2F936-2ea44f" alt="936 of 936 unit tests pass">
   <img src="https://img.shields.io/badge/OpenDive_tasks-56%2F56-2ea44f" alt="56 of 56 OpenDive tasks in the latest run">
 </p>
 
@@ -276,33 +276,68 @@ own checks stay in charge.
   listening made `watch()` unmute it without reopening the stream. Code: `zerodive/microphone.py` (new),
   `Ear.open` / `Ear.watch` in `zerodive/voice.py`, `_poll` / `toggle_mic` in `zerodive/app.py`,
   `tests/test_microphone.py` (25 tests).
-- **The close button floats above the bar, not on it.** The round X now sits just above the bar's right end as a
-  dark disc (`#3c3c3c` with a `#2b2b2b` rim) with a larger white X (11 px), clear of the bar body; the hover area
-  was widened so moving from the bar up to the X keeps it visible, the bar keeps 24 px of room above it (also at
-  its home position, so the button is never cut off by the top of the screen), and the bar's hover hint still
-  reads "Close ZeroDive".
+- **The close bubble is fused into the bar's top-right corner.** On hover the close button is no longer a dark disc
+  floating above the bar: a round bubble in the bar's own colour (`#585858`) overlaps the top-right corner and
+  protrudes slightly above and past it, as if it deformed the bar's silhouette. It is painted as rims first and
+  bodies second, so the two fills merge with only an outer edge (the bubble's rim is a little lighter, `#A0A0A0`,
+  while shown); the X window shares the bar's background, so only a red X (`#ff5a50`, 12 px) is visible. The hover
+  area is a circle around the bubble, the bar keeps 24 px of room above it at home and when dragged, and the hint
+  still reads "Close ZeroDive". Verified with real mouse input: the X stays visible on the way from the bar to the
+  bubble and a real click closes the app.
+
+### 9. Ongoing-task bubble, a bar that shrinks when idle, and settings polish
+
+- **Ongoing-task bubble (glass, bottom centre of the screen).** While a task runs (`busy`, waiting for an answer, or a
+  generalist answering), `zerodive/taskbubble.py` paints a translucent rounded bubble at the bottom of the monitor
+  the bar is on. It shows a blue dot and `ONGOING TASK`, the live status on the right with elapsed time (for example
+  `Working… · 0:12`, `Thinking…`, `Waiting for your permission`, `Waiting for your answer`, `Paused …`, the wait
+  timer, or `Hermes is answering`), the request text, up to four of the model's subtasks (`agent.todo`) with green
+  ticks for finished ones and open translucent boxes for the rest, `+N more` when there are more, and how many
+  requests are waiting behind the current one. The bubble is drawn on its own click-through ink canvas (never takes
+  a click or the focus), hidden when no task runs, and added to `_covered()` so ZeroDive's own screen reads leave
+  its area out. Verified in a GUI scene: visible at the bottom with a task and four subtasks (two ticked), hidden
+  again when the task ended. Code: `zerodive/taskbubble.py` (new), `App._update_tasks`, `App._covered` and
+  `App.quit` in `zerodive/app.py`, `Canvas.move` in `zerodive/ink.py` and `zerodive/mac_ink.py`.
+- **The bar shrinks into a compact pill after a quiet minute.** With `App.IDLE_SHRINK = 60 s`: when the mouse is
+  not over the bar, no task or question is running, no settings or chat card is open, nothing is being typed and no
+  words are being heard, the bar folds in about 0.18 s around its centre into a small pill (`SHRINK_UNITS = 116`
+  against the full 300; it shows "ZeroDive" and the mic wave, which keeps moving with your voice), and unfolds again
+  the moment the pointer touches it. Any use counts as activity and restarts the minute: hovering, a task, waiting
+  for an answer, the settings or a card, typing or a draft, partial speech, a button hint. The saved `place` in
+  `window.json` stays the full-width bar's corner, so dragging, home and multiple monitors behave as before; the
+  compact pill is centred on it. Verified live: after faking a minute of quiet the bar was 261 px wide
+  (`_compact_now = True`) and hovering restored its full 676 px in about 0.2 s.
+- **Settings polish.** The "Close ZeroDive" row is gone from the expanded settings page (the red X on the bar closes
+  it); the main page fits without scrolling with room to spare. Row values that are `On` (including the Generalist
+  bridge's `On · Hermes` / `On · Codex`) are now shown in soft green (`#8fe3a0`) instead of grey; `Off` and every
+  other value stay grey. Verified live from the Tk canvas items: no "Close ZeroDive" row, and the three `On` values
+  rendered in green. Code: `zerodive/panel.py`, `zerodive/app.py`, `zerodive/ink.py` + `zerodive/mac_ink.py`
+  (`Canvas.move` for the bubble), `tests/test_ui_polish.py` (28 tests), `tests/test_microphone.py`
+  (close-bubble geometry and colour test).
 
 ### Fork layout
 
 - `git remote -v`: `upstream` is `https://github.com/ZeroTheGOAT/zero-dive.git`. This working copy is a local fork;
   add your own GitHub repository as `origin` when you want to push it.
 - Added/changed files: `zerodive/generalist.py`, `zerodive/shortcuts.py`, `zerodive/benchmark.py`, `zerodive/live.py`,
-  `zerodive/codex_bridge.py`, `zerodive/microphone.py` (new), `zerodive/models.py` (OpenCode Go + Codex subscription providers,
+  `zerodive/codex_bridge.py`, `zerodive/microphone.py`, `zerodive/taskbubble.py` (new), `zerodive/models.py` (OpenCode Go + Codex subscription providers,
   `_system_message`, `prime`, cached-token parsing, `_drop_unsupported` fallback), `zerodive/agent.py`
   (`system_prompt`, `describe(..., others=)`, live observer session, prompt speed rules), `zerodive/runner.py`
   (proof-scene reuse, `is_news` scene), `zerodive/eyes.py` (`Eyes(screen=False)`), `zerodive/panel.py` (single-row
   bridge entry + bridge page, shortcut page, Benchmark row + page + profile pill, Codex bridge page + Quick bridge,
-  keyless provider rows), `zerodive/app.py` (routing/hand-off, summon shortcut, hotkey re-registration,
-  `start_benchmark`, `_prime_prompt`, Codex bridge auto-start/stop, `live=` agent flag), `zerodive/win32.py` +
-  `zerodive/mac.py` (configurable, stoppable hotkey listener), `tests/test_generalist.py` (63 tests),
-  `tests/test_shortcuts.py` (74 tests), `tests/test_benchmark.py` (17 tests), `tests/test_prompt_cache.py`
-  (14 tests), `tests/test_live.py` (18 tests), `tests/test_codex_bridge.py` (14 tests),
-  `tests/test_codex_provider.py` (10 tests), `tests/test_microphone.py` (25 tests), `.env.example`, `README.md`, `docs/guide.md`. From upstream's main line (merged):
+  keyless provider rows, green "On" status values, no "Close ZeroDive" row), `zerodive/app.py` (routing/hand-off,
+  summon shortcut, hotkey re-registration, `start_benchmark`, `_prime_prompt`, Codex bridge auto-start/stop, `live=`
+  agent flag, close bubble fused to the bar, quiet-minute shrink, task bubble), `zerodive/ink.py` + `zerodive/mac_ink.py`
+  (`Canvas.move`), `zerodive/win32.py` + `zerodive/mac.py` (configurable, stoppable hotkey listener),
+  `tests/test_generalist.py` (63 tests), `tests/test_shortcuts.py` (74 tests), `tests/test_benchmark.py` (17 tests),
+  `tests/test_prompt_cache.py` (14 tests), `tests/test_live.py` (18 tests), `tests/test_codex_bridge.py` (14 tests),
+  `tests/test_codex_provider.py` (10 tests), `tests/test_microphone.py` (25 tests), `tests/test_ui_polish.py` (28 tests),
+  `.env.example`, `README.md`, `docs/guide.md`. From upstream's main line (merged):
   `zerodive/instructions.py`, `reflex.py`, `result.py`, `shapes.py`, `rhythm.py`, `timer.py`, `files.py`, the updated
   launcher (`ZeroDive.exe`) and all upstream tests and docs (benchmarks, games, safety).
-- Tests: `.venv\Scripts\python -m pytest -q tests` (908 tests: 673 shared with upstream, including 239 that upstream added,
-  plus 235 fork-only: generalist 63, shortcuts 74, benchmark 17, prompt cache 14, live observer 18, Codex bridge 14,
-  Codex provider 10, microphone/close button 25).
+- Tests: `.venv\Scripts\python -m pytest -q tests` (936 tests: 673 shared with upstream, including 239 that upstream added,
+  plus 263 fork-only: generalist 63, shortcuts 74, benchmark 17, prompt cache 14, live observer 18, Codex bridge 14,
+  Codex provider 10, microphone/close button 25, UI polish 28).
 
 
 ## See it
@@ -482,7 +517,7 @@ We measured the desktop tasks below on one Windows PC on 24 December 2026 and re
 
 | Test | Result |
 |---|---|
-| Unit tests on Windows | 908/908 on this fork (673 shared with upstream, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py), plus 235 fork tests for the benchmark, cache, live observer, Codex bridge, microphone choice and shortcuts) |
+| Unit tests on Windows | 936/936 on this fork (673 shared with upstream, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py), plus 263 fork tests for the benchmark, cache, live observer, Codex bridge, microphone choice, shortcuts and UI polish) |
 | Earlier runs on [OpenDive](https://github.com/elreco/opendive)'s desktop tasks | 55/56, then 56/56 with a median of 4.8 s |
 | [Opensky](https://github.com/saadkamal/opensky/blob/main/docs/desktop-benchmarks.md)'s 23 everyday tasks, real model | 17/22, then after fixes 20/23 and 19/23 |
 | Clicking 100 web buttons by name | 100/100 |
