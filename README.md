@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/Windows-0078D4" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-new-000000?logo=apple&logoColor=white" alt="macOS, new">
   <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white" alt="Python 3.13">
-  <img src="https://img.shields.io/badge/unit_tests-936%2F936-2ea44f" alt="936 of 936 unit tests pass">
+  <img src="https://img.shields.io/badge/unit_tests-944%2F944-2ea44f" alt="944 of 944 unit tests pass">
   <img src="https://img.shields.io/badge/OpenDive_tasks-56%2F56-2ea44f" alt="56 of 56 OpenDive tasks in the latest run">
 </p>
 
@@ -294,9 +294,17 @@ own checks stay in charge.
   timer, or `Hermes is answering`), the request text, up to four of the model's subtasks (`agent.todo`) with green
   ticks for finished ones and open translucent boxes for the rest, `+N more` when there are more, and how many
   requests are waiting behind the current one. The bubble is drawn on its own click-through ink canvas (never takes
-  a click or the focus), hidden when no task runs, and added to `_covered()` so ZeroDive's own screen reads leave
-  its area out. Verified in a GUI scene: visible at the bottom with a task and four subtasks (two ticked), hidden
-  again when the task ended. Code: `zerodive/taskbubble.py` (new), `App._update_tasks`, `App._covered` and
+  a click or the focus), hidden when no task is running, and added to `_covered()` so ZeroDive's own screen reads
+  leave its area out. Verified in a GUI scene: visible at the bottom with a task and four subtasks (two ticked).
+- **A smooth completion transition.** `App._finish` tells the bubble the outcome (`TaskBubble.finished(status)`), and
+  the animation tick (`App._animate` → `TaskBubble.tick`) drives the ending: for a successful task the glass picks up
+  a green rim and body tint, the running card fades out while the bubble folds in 0.42 s into a compact
+  "Task completed" card — a green tick disc that pops in, the elapsed time on the right and the task text beneath —
+  holds for 1.35 s, then fades while sliding down 12 units (0.38 s) and hides. Tasks that were stopped, denied,
+  failed or replaced (`new chat`, new words, ignored speech) only fade and slide away the same way, without claiming
+  completion; a new task starting during the transition takes the bubble back at once. Verified in GUI scenes (frame
+  captures at ~0.2 s, 0.8 s and 1.96 s after completion, plus the real `_finish` path for done, replaced and failed
+  outcomes). Code: `zerodive/taskbubble.py` (new), `App._update_tasks` / `_finish` / `_animate`, `App._covered` and
   `App.quit` in `zerodive/app.py`, `Canvas.move` in `zerodive/ink.py` and `zerodive/mac_ink.py`.
 - **The bar shrinks into a compact pill after a quiet minute.** With `App.IDLE_SHRINK = 60 s`: when the mouse is
   not over the bar, no task or question is running, no settings or chat card is open, nothing is being typed and no
@@ -312,7 +320,7 @@ own checks stay in charge.
   bridge's `On · Hermes` / `On · Codex`) are now shown in soft green (`#8fe3a0`) instead of grey; `Off` and every
   other value stay grey. Verified live from the Tk canvas items: no "Close ZeroDive" row, and the three `On` values
   rendered in green. Code: `zerodive/panel.py`, `zerodive/app.py`, `zerodive/ink.py` + `zerodive/mac_ink.py`
-  (`Canvas.move` for the bubble), `tests/test_ui_polish.py` (28 tests), `tests/test_microphone.py`
+  (`Canvas.move` for the bubble), `tests/test_ui_polish.py` (36 tests), `tests/test_microphone.py`
   (close-bubble geometry and colour test).
 
 ### Fork layout
@@ -331,13 +339,13 @@ own checks stay in charge.
   (`Canvas.move`), `zerodive/win32.py` + `zerodive/mac.py` (configurable, stoppable hotkey listener),
   `tests/test_generalist.py` (63 tests), `tests/test_shortcuts.py` (74 tests), `tests/test_benchmark.py` (17 tests),
   `tests/test_prompt_cache.py` (14 tests), `tests/test_live.py` (18 tests), `tests/test_codex_bridge.py` (14 tests),
-  `tests/test_codex_provider.py` (10 tests), `tests/test_microphone.py` (25 tests), `tests/test_ui_polish.py` (28 tests),
+  `tests/test_codex_provider.py` (10 tests), `tests/test_microphone.py` (25 tests), `tests/test_ui_polish.py` (36 tests),
   `.env.example`, `README.md`, `docs/guide.md`. From upstream's main line (merged):
   `zerodive/instructions.py`, `reflex.py`, `result.py`, `shapes.py`, `rhythm.py`, `timer.py`, `files.py`, the updated
   launcher (`ZeroDive.exe`) and all upstream tests and docs (benchmarks, games, safety).
-- Tests: `.venv\Scripts\python -m pytest -q tests` (936 tests: 673 shared with upstream, including 239 that upstream added,
-  plus 263 fork-only: generalist 63, shortcuts 74, benchmark 17, prompt cache 14, live observer 18, Codex bridge 14,
-  Codex provider 10, microphone/close button 25, UI polish 28).
+- Tests: `.venv\Scripts\python -m pytest -q tests` (944 tests: 673 shared with upstream, including 239 that upstream added,
+  plus 271 fork-only: generalist 63, shortcuts 74, benchmark 17, prompt cache 14, live observer 18, Codex bridge 14,
+  Codex provider 10, microphone/close button 25, UI polish 36).
 
 
 ## See it
@@ -517,7 +525,7 @@ We measured the desktop tasks below on one Windows PC on 24 December 2026 and re
 
 | Test | Result |
 |---|---|
-| Unit tests on Windows | 936/936 on this fork (673 shared with upstream, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py), plus 263 fork tests for the benchmark, cache, live observer, Codex bridge, microphone choice, shortcuts and UI polish) |
+| Unit tests on Windows | 944/944 on this fork (673 shared with upstream, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py), plus 271 fork tests for the benchmark, cache, live observer, Codex bridge, microphone choice, shortcuts and UI polish) |
 | Earlier runs on [OpenDive](https://github.com/elreco/opendive)'s desktop tasks | 55/56, then 56/56 with a median of 4.8 s |
 | [Opensky](https://github.com/saadkamal/opensky/blob/main/docs/desktop-benchmarks.md)'s 23 everyday tasks, real model | 17/22, then after fixes 20/23 and 19/23 |
 | Clicking 100 web buttons by name | 100/100 |

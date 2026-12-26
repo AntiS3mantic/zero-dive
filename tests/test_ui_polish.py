@@ -164,6 +164,88 @@ def test_the_bubble_hides_safely_before_it_was_ever_drawn():
     assert bubble.visible is False and bubble.rect is None
 
 
+# --- the completion transition ----------------------------------------------------------------------
+class PaintBubble(taskbubble.TaskBubble):
+    """A TaskBubble without a real ink canvas: records every frame it would paint as (fade, dy, morph)."""
+
+    def __init__(self):
+        super().__init__(SimpleNamespace(unit=1.0, x=0, y=0, wide=600, high=80))
+        self.paints = []
+
+    def _paint(self, snap, fade=1.0, dy=0.0, morph=None, now=None):
+        self.paints.append((round(fade, 4), round(dy, 2), None if morph is None else round(morph, 4)))
+        self.visible = True
+        self.rect = (0, 100 - int(dy), 320, 100)
+
+
+def task_snap(**changes):
+    return taskbubble.snapshot(busy_app(**changes), 112.0)
+
+
+def test_a_completed_task_folds_into_a_tick_card_holds_then_fades_and_slides_away():
+    b = PaintBubble()
+    b.update(task_snap(agent=SimpleNamespace(todo=[("Open Notepad", True), ("Save", False)])), 100.0)
+    assert b.state == "task" and b.visible and b.paints == [(1.0, 0.0, None)]
+
+    b.finished("done")
+    b.update(None, 101.0)                            # the task ended successfully: the transition starts
+    assert b.state == "done" and b.visible and b.paints[-1] == (1.0, 0.0, 0.0)
+
+    b.tick(101.0 + b.MORPH / 2)                      # mid-fold: running card fades out, completed card appears
+    fade, dy, morph = b.paints[-1]
+    assert fade == 1.0 and dy == 0.0 and 0.4 < morph < 0.6
+
+    b.tick(101.0 + b.MORPH + 0.05)                   # the compact "Task completed" card is fully there
+    assert b.paints[-1] == (1.0, 0.0, 1.0) and b._settled is True
+    painted = len(b.paints)
+    b.tick(101.0 + b.MORPH + b.HOLD - 0.01)          # held: still visible, no repaint
+    assert len(b.paints) == painted and b.visible
+
+    b.tick(101.0 + b.MORPH + b.HOLD + b.FADE / 2)    # fading out and sliding down
+    fade, dy, morph = b.paints[-1]
+    assert abs(fade - 0.5) < 0.02 and dy > 0 and morph == 1.0 and b.visible
+
+    b.tick(101.0 + b.MORPH + b.HOLD + b.FADE + 0.01)
+    assert b.state == "hidden" and b.visible is False and b.rect is None and b.last is None
+
+
+@pytest.mark.parametrize("outcome", ["stopped", "failed", "denied", "cancelled", ""])
+def test_a_stopped_or_failed_task_just_fades_away_without_claiming_completion(outcome):
+    b = PaintBubble()
+    b.update(task_snap(), 200.0)
+    b.finished(outcome)
+    b.update(None, 201.0)
+    assert b.state == "closing" and b.visible and b.paints[-1] == (1.0, 0.0, None)
+    b.tick(201.0 + b.FADE / 2)
+    fade, dy, morph = b.paints[-1]
+    assert 0.4 < fade < 0.6 and dy > 0 and morph is None        # no "Task completed" card for these
+    b.tick(201.0 + b.FADE + 0.01)
+    assert b.state == "hidden" and not b.visible and b.rect is None
+
+
+def test_a_new_task_during_the_completion_transition_takes_over_the_bubble_again():
+    b = PaintBubble()
+    b.update(task_snap(), 300.0)
+    b.finished("done")
+    b.update(None, 301.0)
+    b.tick(301.0 + b.MORPH + 0.1)
+    assert b.state == "done" and b.visible
+    b.update(task_snap(doing="Another task", task_since=302.0), 302.0)
+    assert b.state == "task" and b.visible and b.paints[-1] == (1.0, 0.0, None) and b.outcome == ""
+    b.tick(305.0)                                    # no transition is left over from the old task
+    assert b.state == "task" and b.visible
+
+
+def test_an_old_finish_flag_does_not_leak_into_the_next_task():
+    b = PaintBubble()
+    b.update(task_snap(), 400.0)
+    b.finished("done")
+    b.update(task_snap(doing="Something else", task_since=401.0), 401.0)     # same task goes on: the flag is cleared
+    assert b.outcome == ""
+    b.update(None, 402.0)
+    assert b.state == "closing" and b.visible                 # fades, but does not claim "Task completed"
+
+
 def test_a_long_line_is_cut_with_an_ellipsis():
     bubble = taskbubble.TaskBubble.__new__(taskbubble.TaskBubble)
     bubble.canvas = SimpleNamespace(measure=lambda text, size, wide: (len(text) * size, size))

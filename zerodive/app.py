@@ -1081,6 +1081,8 @@ class App:
             return
         self._hover()
         self._shrink_tick()
+        if getattr(self, "tasks", None):
+            self.tasks.tick()                    # the completed-task card folds, holds, then fades away
         pondering = bool(self.busy and self.model and self.model.thinking)
         if pondering != self.pondering:
             self.pondering = pondering
@@ -1729,6 +1731,9 @@ class App:
             self._reachable()
             replaced = out.answer in (NEW_WORDS, NEW_CHAT_ASKED, NO_REQUEST, NOT_MEANT)
             good = out.status == "done"
+            if getattr(self, "tasks", None):
+                # finish() lets the bottom bubble turn green and say "Task completed" only for a real success.
+                self.tasks.finished("cancelled" if replaced else out.status)
             words = out.answer or ("Done." if good else out.status)
             if not good:
                 words = {"stopped": "Stopped: ", "denied": "Not done: ", "failed": "I could not do it: "}[out.status] + words
