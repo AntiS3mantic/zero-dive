@@ -114,6 +114,7 @@ class App:
         self.bench = benchmark.load(BENCHMARK)     # last finished benchmark (shown on the page and the settings row)
         self.bench_running = False                # a benchmark run is in progress in its own thread
         self.bench_profile = "model"              # "model": built-in test screens; "desktop": read this PC's front window
+        self._mic_watch = 0.0                     # when the plugged-in microphones were last checked
         self.pondering = False                     # the model is thinking before it writes
         self.permit_lasts = False                  # this may be allowed for the whole task
         self.paused = False                        # the user has the mouse, so ZeroDive waits
@@ -1057,6 +1058,24 @@ class App:
         if MAC and self.busy and time.perf_counter() - self.gave_back > 0.5:
             self.gave_back = time.perf_counter()   # a click on our own buttons takes the keyboard there
             self._give_back()
+        if self.ear and self.ear.on and time.perf_counter() - self._mic_watch > 1.0:
+            self._mic_watch = time.perf_counter()
+            if getattr(self.ear, "unmuted", False):   # Windows had this microphone muted when it was opened
+                self.ear.unmuted = False
+                self._add("step", f"{self.ear.device} was muted in Windows; ZeroDive turned it back on.")
+                self._show_status()
+            try:
+                changed = self.ear.watch()            # a headset plugged in or removed is picked up without toggling
+            except Exception as e:  # noqa: BLE001 - the microphone stays off until the user turns it on again
+                changed = ""
+                self._add("bad", f"The microphone changed and did not open: {e}")
+                self._show_status()
+            if changed:
+                self.ear.last_voice = time.perf_counter()
+            if getattr(self.ear, "unmuted", False):   # it was muted while listening; watch() turned it back on
+                self.ear.unmuted = False
+                self._add("step", f"{self.ear.device} was muted in Windows; ZeroDive turned it back on.")
+                self._show_status()
         if self._mic_is_idle():
             self.ear.close()
             self._add("step", f"The microphone turned itself off after {self.mic_minutes} quiet minutes.")
@@ -1364,6 +1383,9 @@ class App:
             self.ear.close() if self.ear.on else self.ear.open()
         except Exception as e:  # noqa: BLE001 - no microphone, or the privacy settings block it
             self._add("bad", f"The microphone did not open: {e}")
+        if self.ear.on and self.ear.unmuted:
+            self.ear.unmuted = False
+            self._add("step", f"{self.ear.device} was muted in Windows; ZeroDive turned it back on.")
         self.words = ""
         self._announce("Listening." if self.ear.on else "The microphone is off.")
         self._show_status()

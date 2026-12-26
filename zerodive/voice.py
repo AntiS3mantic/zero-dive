@@ -729,6 +729,8 @@ class Ear:
         self._blocks: queue.Queue = queue.Queue()
         self._stream = None
         self.device = ""                 # which microphone was opened (its device name, "default", or "")
+        self._mic_sig = None             # the Windows capture endpoints seen when it was opened (for hot-plug switching)
+        self.unmuted = False             # Windows had the chosen microphone muted, and it was turned back on
         self._jobs: queue.Queue = queue.Queue()
         self._reset()
         threading.Thread(target=self._listen, daemon=True).start()
@@ -743,12 +745,37 @@ class Ear:
         if not self._stream:
             import sounddevice as sd
             self.last_voice = time.perf_counter()
+            self.unmuted = False
             callback = lambda data, *_: self._blocks.put(data[:, 0].copy())
             # A plugged-in headset microphone wins over the built-in one; each open looks at the devices again.
             self._stream, self.device = microphone.open_input(sd, callback, RATE, BLOCK, prefer=CONFIG.get("ZERODIVE_MIC", ""),
                                                               refresh=not _PLAYING)
+            self._mic_sig = microphone.capture_signature()
+            # A microphone Windows holds muted opens fine but records only silence: turn it back on.
+            self.unmuted = microphone.unmute(self.device)
             if self.live:
                 self.live.want(True)
+
+    def watch(self) -> str:
+        """Called now and then while listening: did Windows' microphones change (a headset plugged in or removed)?
+        If so the microphone is chosen again, so a newly plugged headset takes over by itself. A microphone that was
+        muted meanwhile is unmuted. Returns the new device name when it changed, else ''. Does nothing while a
+        speech clip is playing."""
+        if not self._stream or _PLAYING:
+            return ""
+        sig = microphone.capture_signature()          # Windows Core Audio only: cheap, does not touch PortAudio
+        if sig is None:
+            return ""
+        if self._mic_sig is None:
+            self._mic_sig = sig
+            return ""
+        if sig == self._mic_sig:
+            self.unmuted = microphone.unmute(self.device)     # the headset's mute switch, or Sound settings
+            return ""
+        before = self.device
+        self.close()
+        self.open()                                   # refreshes the device list and ranks again (headset first)
+        return self.device if self.device != before else ""
 
     def close(self) -> None:
         stream, self._stream = self._stream, None
