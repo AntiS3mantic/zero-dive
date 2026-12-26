@@ -65,7 +65,7 @@ hold #5 2.5          keeps the mouse button down on it for 2.5 seconds, then let
 set #5 37            brings a slider to 37. Also: set "Town" "Oslo" chooses from a list, set #3 on ticks a checkbox
 watch 20             writes down for up to 20 seconds what lights up, appears or changes, and in which order, and then tells you. For a sequence to remember
 read                 all the words of the window, also those further down that one would have to scroll to, such as a long table
-rhythm rings z x     plays a whole song of a rhythm game like osu!, where a ring closes in on every circle: this PC watches the rings, moves the mouse, follows sliders and turns spinners, much quicker than you could. z x are the keys that the game uses; without keys it clicks. Start the song first, then write this at once as the next line. It ends by itself when no more notes come
+rhythm rings z x     plays a whole song of a rhythm game like osu!, where a ring closes in on every circle: this PC watches the rings, moves the mouse, follows sliders and turns spinners, much quicker than you could. z x are the keys that the game uses; without keys it clicks. Write it right behind the click that starts the song, in the same reply: click "Retry", and rhythm rings z x as the next line. It waits while the song loads, so never click on a loading screen, and do not look first. It ends by itself when no more notes come
 rhythm lanes d f j k   the same for games where notes fall in columns onto a line, like osu!mania, piano tiles or Guitar Hero: the key of every column, from left to right
 steer green -> red 5   plays snake with the arrow keys: leads the green one to the red thing, 5 times
 arrange #9 #7 #12 #8   drags things that stand in one row or column into this order; name all of them, the one that belongs on top (or at the left) first
@@ -127,7 +127,7 @@ look
 - "Press it" means exactly one click on the thing the chat is about, then done. Nothing before it.
 - A #number is only a place in the list below. It has nothing to do with numbers in the task or in names: for "item 17" write click "Item 17".
 - After something opens or the page changes, use names.
-- A click by sight, at x,y or on something painted, ends your reply: the place is checked right before the click, and you are shown how it looks right after it. Lines behind it are not done. When speed counts and you know all the places, write them in one line, which is done without looking in between: click 120,80 300,80 480,80.
+- A click by sight, at x,y or on something painted, ends your reply: the place is checked right before the click, and you are shown how it looks right after it. Lines behind it are not done, except a rhythm line right behind it. When speed counts and you know all the places, write them in one line, which is done without looking in between: click 120,80 300,80 480,80.
 - (showed "falcon") behind a button: that is what it turned into when you clicked it before, such as a card that lies face down again. For a game of finding pairs do not click the cards yourself: use pairs with all the cards.
 - To put cards or list entries in order, use arrange, and never single drags. For a sliding puzzle use slide with the order wanted in the end.
 - "painted red" behind a text is the colour of its letters, whatever the word says.
@@ -309,6 +309,30 @@ def prompt_for(chat: str, task: str, done: str, note: str, screen: str, image: b
              " The chat above only helps to understand it: do what these words ask, and nothing else from earlier. \"Continue\" and \"again\" do ask for the last thing." if chat else "")
     parts.append(f'(end of screen)\nThe user\'s task, as heard: "{task}".{go_on} Your actions:')
     return "\n\n".join(parts)
+
+
+ASIDE = """You are ZeroDive, an assistant that operates a PC for its user. You are in the middle of a task, and it goes on by itself while you answer here. The user has just said something. Here you cannot see the screen, click or type. Reply ONLY with these lines, no other text:
+
+task                 the words change, correct, end or replace the task, add something to do on the PC, complain about how it goes, need the mouse, the keyboard, an app or a look at the screen, or ask for a drawing around or at some place. Then write only this line. Also when you are not sure
+continue             they only tell you to go on with what you are doing. Then write only this line
+ignore               they were not meant for you: talk with someone else, a video, music. Then write only this line
+write "words" blue big   words straight on the screen, on top of everything, short, with \\n between lines. Colour and size are optional. When they want to see something on the screen
+show "text"          a longer text to read: a list, an explanation
+done "short answer"  one short sentence that is read aloud: the answer to a question, or that it is written. Always the last line after write or show
+
+"Keep playing, and write on the screen how you play this fast" wants write with your own answer to that, then done. You write what they ask about yourself; never write their words back to them. How you play a rhythm game: a program on this PC watches the picture, works out when each ring closes, and moves the mouse and presses the keys at that moment; the AI model only starts it. Never invent facts about the screen."""
+_BESIDE = re.compile(r"\b(?:keep|continue|carry on|go on|don'?t (?:stop|pause|quit)|without (?:stopping|pausing)|while|mean ?while|same time|write|show|display|tell|say|explain|answer|"
+                     r"what|what's|how|why|when|who)\b", re.I)
+
+# A complaint, something to do with the mouse or the keyboard, or something that is there on the screen: that always interrupts, whatever else is said.
+_NOT_BESIDE = re.compile(r"\bwhy\b.*(?:\bnot\b|n't\b|\bstop|\bclos|\bwait|\bpaus|\bcoming back)|\b(?:open|close|click|press|type|scroll|switch|use|select|minimi[sz]e|maximi[sz]e|"
+                         r"restart|retry|reset|wrong|instead|settings)\b|\bshow (?:me )?(?:the|my|this|that|where)\b", re.I)
+
+
+def beside(words: str) -> bool:
+    """Could this be done while the task goes on? Then it is worth asking the model. Everything else ends the task's step at once."""
+    words = words.replace("\u2019", "'")
+    return bool(_BESIDE.search(words)) and not _NOT_BESIDE.search(words)
 
 
 def spoken(answer: str) -> str:
@@ -614,6 +638,49 @@ class Agent:
         self.drawing = bool(_DRAWS.search(self.runner.task))
         return True
 
+    def aside(self, words: str, doing: str, still=lambda: True) -> bool:
+        """Something said while a task runs, answered without stopping it. It runs on a thread of its own, and it can only write and speak, never
+        click. False if the words concern the task itself, so that they must interrupt it. `still()` turns false when the user has said stop."""
+        model = copy.copy(self.model)            # the same connection, but its own clock
+        model.tick, model.sleep = (lambda: None), time.sleep
+        steps = "\n".join(self.out.history[-12:])
+        text = (f"The chat so far:\n{remember(self.chat, 12_000, 6_000)}\n\n" if self.chat else "") + (
+            f'The task that is running: "{doing}"\n' + (f"The goal: {self.goal}\n" if self._pursuing else "") + (f"Its latest steps:\n{steps}\n" if steps else "") +
+            f'\nThe user has just said: "{words}"')
+        did, goes_on = [], False
+        try:
+            for line in whole(lines(model.stream(ASIDE, text, max_tokens=700, tries=2, think=False))):
+                if not still():
+                    return True
+                word = line.strip().lower().rstrip(".")
+                if word in ("continue", "ignore"):       # a list may still follow
+                    goes_on = True
+                    continue
+                if re.match(r"task\b", word) and not did:       # it likes to add which one
+                    goes_on = False
+                    break
+                try:
+                    action = parse(line)
+                except BadLine:
+                    continue
+                if action is None or not action.text:
+                    continue
+                if action.verb == "draw" and action.shape == "text":
+                    self.runner.note(action.text, action.colour, action.size)
+                    did.append(f'wrote on the screen "{action.text[:1000]}"')
+                elif action.verb == "show":
+                    self.write_out(action.text)
+                    did.append(f'showed the user in writing "{action.text[:3000]}"')
+                elif action.verb in ("done", "say"):
+                    self.say(spoken(action.text))
+                    did.append(f'told the user "{action.text[:1000]}"')
+        except ModelError as e:
+            self._write(aside=words, problem=str(e)[:200])
+        if did:
+            self.out.history.append(f'(meanwhile the user said "{words}". That is already seen to: {"; ".join(did)})')
+        self._write(aside=words, reply=did or ("goes on" if goes_on else "task"))
+        return bool(did) or goes_on
+
     def _window_at_work(self) -> int:
         """The window the model saw last, or 0 when it is closed or minimized. A browser keeps a closed window for a while, but hidden."""
         window = self.runner.seen.window if self.runner.seen else None
@@ -650,7 +717,7 @@ class Agent:
             self.goal_state = state
 
     def _write(self, **entry) -> None:
-        if self.log:
+        if self.log and not self.log.closed:
             self.log.write(json.dumps({"t": round(time.perf_counter() - self.start, 3), **entry}, ensure_ascii=False) + "\n")
             self.log.flush()
 
@@ -767,6 +834,7 @@ class Agent:
             extra, deep = {"deep": True} if deep else {}, False
             proven = True     # the model is looking at the current screen, so it may judge it
             acted = failed = other = False
+            started = False   # a click by sight may have started a song, and only a rhythm line may follow without a look
             blind = 0         # lines in a row that an app without controls has not answered
             wrote: list[str] = []
             stream = self.model.stream(system, text, image, earlier=earlier, think=think, **extra)
@@ -781,11 +849,15 @@ class Agent:
                     try:
                         action = parse(line)
                     except BadLine as e:
+                        if started:
+                            break
                         note, failed = f"not understood: {line.strip()[:120]} ({e})", True
                         told = before if not acted else ""       # it still needs what it was given to read
                         break
                     if action is None:
                         continue
+                    if started and action.verb != "rhythm":
+                        break
                     wrote.append(action.raw)
                     if action.verb == "ignore":
                         if acted:
@@ -816,7 +888,9 @@ class Agent:
                     if action.verb == "goal":
                         self.goal, self.goal_state = action.text[:2000], "not finished"
                         continue
-                    if action.verb in ACTING or action.verb == "done" and self.out.actions:
+                    if started:                  # the picture has changed, but that was the click
+                        note, settle, want_image = "", False, False
+                    elif action.verb in ACTING or action.verb == "done" and self.out.actions:
                         up = self.runner.watch.check(action, not self._pursuing)
                         if up:
                             settle, want_image = True, hides(scene)      # the next list has the new window; a painted one needs a picture
@@ -913,6 +987,9 @@ class Agent:
                         told, settle, want_image = result.tell, True, result.after == "picture" and self.model.vision
                         if not told:
                             note = "This is how it looks right after that" + (". Lines after it were not done" if result.after == "picture" else "")
+                        if action.verb == "click" and result.after == "picture" and not told:
+                            started = True       # looking takes seconds, and a song does not wait
+                            continue
                         break
                     blind = blind + 1 if result.status == "weak" and self.model.vision and hides(scene) else 0
                     if blind >= 12 or blind >= 6 and _FINISHES.match(action.raw):

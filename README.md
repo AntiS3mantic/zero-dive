@@ -70,7 +70,7 @@ copy .env.example .env
 1. Put one key in `.env`. DeepSeek or OpenRouter is the cheapest start. Voice works without a key: a small free model then writes down your speech on your PC (32 MB, downloaded once). A transcription service, chosen by right-clicking the bar, hears names and accents better.
 2. Check everything: `.venv\Scripts\python -m zerodive doctor`
 3. Only for a model set in `.env`: `.venv\Scripts\python -m zerodive calibrate`. Models chosen in the window are checked by themselves.
-4. Double-click `ZeroDive.exe`. Keep it in this folder; for the desktop or taskbar, make a shortcut to it or pin it. `launcher\build.cmd` builds it again from [its source](launcher/ZeroDive.cs).
+4. Double-click `ZeroDive.exe`. Keep it in this folder; for the desktop or taskbar, make a shortcut to it or pin it. It shows up as ZeroDive in Task Manager. `launcher\build.cmd` builds it again from [its source](launcher/ZeroDive.cs).
 
 > [!WARNING]
 > Close ZeroDive before playing Valorant or any other game with anti-cheat.

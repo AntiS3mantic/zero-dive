@@ -180,6 +180,7 @@ class Mark:
     points: tuple = ()
     first: desktop.Rect | None = None      # where it was drawn
     id: int = 0
+    aside: bool = False                    # written while a task went on
 
 
 class Runner(Reflex):
@@ -842,6 +843,20 @@ class Runner(Reflex):
         if a.verb == "mark":
             return Result("ok", f'marked {control.role} "{control.name[:50]}"' if control else f"marked the spot {rect[0] + 26},{rect[1] + 26}")
         return Result("ok", f"drew {a.shape}" + (f' on {control.role} "{control.name[:50]}"' if control else ""))
+
+    def note(self, text: str, colour: str = "", size: float = 1.0) -> None:
+        """Words on the screen while a task goes on. It touches nothing that the task is using, so any thread may call it."""
+        front = desktop.foreground()
+        corner = desktop.frame_rect(front)[:2] if front else (0, 0)
+        l, t, r, b = desktop.monitor_rect(*(corner if front else desktop.cursor()))
+        x, y = (l + r) // 2, round(t + (b - t) * 0.3)
+        spot = (x, y, x + 1, y + 1)
+        self._drawn += 1
+        # A new list, because the other thread may be going through the old one. Only the last note stays, so that they do not lie on each other.
+        self.marks[:] = [m for m in self.marks if not m.aside] + [
+            Mark(text, front, None, spot, corner, "text", colour or "orange", size, ((x, y),), spot, self._drawn, aside=True)]
+        self._marked_at = time.perf_counter()
+        self._draw_marks()
 
     def do_erase(self, a: Action) -> Result:
         self.clear_marks()

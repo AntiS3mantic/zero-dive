@@ -51,6 +51,36 @@ _STOP = re.compile(r"(?:(?:(?:ok|okay|no|hey|wait|so|please|just|now|zero ?dive|
                    r"(?: (?:now|right now|please|already|zero ?dive))*(?: |$))+")
 
 
+_FILLER = r"(?:please|ok|okay|hey|zero ?dive|can you|could you|will you|would you|just|now|i said|i told you to|and|to me|for now|so loud(?:ly)?|out loud|aloud|anymore|any more|again|then|thanks|thank you)"
+_MUTE = re.compile(rf"(?:{_FILLER} )*(?:mute (?:yourself|your ?self|your voice|your speaker)|be (?:quiet|silent)|stay (?:quiet|silent)|keep quiet|shut up|(?:stop|quit) (?:talking|speaking)|"
+                   rf"(?:don't|do not) (?:talk|speak|say anything)|turn off your (?:voice|speaker)|turn your (?:voice|speaker) off)(?: {_FILLER})*")
+_UNMUTE = re.compile(rf"(?:{_FILLER} )*(?:un ?mute(?: (?:yourself|your ?self|your voice|your speaker))?|you (?:can|may) (?:talk|speak)|(?:start|begin) (?:talking|speaking)|(?:talk|speak)(?= (?:again|to me))|"
+                     rf"turn on your (?:voice|speaker)|turn your (?:voice|speaker) on)(?: {_FILLER})*")
+
+
+def voice_wish(text: str) -> tuple[bool | None, str]:
+    """"Mute yourself": False, "you can talk again": True, neither: None. With it, whatever else was said and is still to be done.
+    Only a whole part of a sentence counts, so "don't talk to the bank yet" and "mute the video" are left alone."""
+    parts = [p for p in re.split(r"(?<=[.,!?;])\s+|\s+(?=and\b)", text.strip()) if p]
+    wish, rest = None, []
+    for part in parts:
+        bare = re.sub(r"[^\w' ]+", " ", part.replace("\u2019", "'").lower())
+        bare = " ".join(bare.split())
+        if _MUTE.fullmatch(bare):
+            wish = False
+        elif _UNMUTE.fullmatch(bare):
+            wish = True
+        else:
+            rest.append(part)
+    if wish is None:
+        return None, text
+    left = " ".join(rest)
+    bare = " ".join(re.sub(r"[^\w' ]+", " ", left.lower()).split())
+    if re.fullmatch(rf"(?:{_FILLER}(?: |$))*", bare):
+        return wish, ""
+    return wish, re.sub(r"^and\s+", "", left).strip()
+
+
 def means_stop(text: str) -> bool:
     """"Okay, stop it. You can stop." is a stop too, but "stop the music" and "don't stop" are not."""
     words = plain(text)

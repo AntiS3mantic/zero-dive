@@ -16,18 +16,18 @@ from tkinter import font as tkfont
 from PIL import Image, ImageDraw, ImageTk
 
 from . import ink, models
-from .agent import NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, wants_answer
+from .agent import NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, beside, wants_answer
 from .allow import ALWAYS
 from .eyes import Eyes
 from .hands import Hands
 from .look import CLOSE, MIC, SHIELD, SOUND, SOUND_OFF, font, on_canvas, on_label
 from . import natural
 from .models import CHOICE, EARS, ROOT, TITLES, Model, ModelError, calibrate
-from .overlay import Overlay, hide_from_capture
+from .overlay import Overlay
 from .panel import Panel
 from .system import MAC, PC, SYSTEM, desktop
 from .timer import spell
-from .voice import means_stop, permission, plain
+from .voice import means_stop, permission, plain, voice_wish
 
 BG, CARD, INK, DIM, HOT, BLUE = "#585858", "#6a6a6a", "#ffffff", "#d2d2d2", "#ffb27a", "#92c7f9"
 SETTINGS = ROOT / "window.json"          # the speaker button, subtitles, the chosen model, and where the bar was left
@@ -54,6 +54,8 @@ class Field(tk.Text):
 
 
 class App:
+    asides = 0                                     # counts up when what is being answered on the side is no longer wanted
+
     MIC_MINUTES = (3, 5, 10, 30, 0)     # quiet minutes before the microphone turns itself off; 0 is never
 
     def __init__(self, model: Model | None, problem: str = "", voice: bool = True, listen: bool = True):
@@ -229,8 +231,6 @@ class App:
         r.deiconify()
         r.update()
         self._stack()
-        for part in (*self.parts, self.back.hwnd):
-            hide_from_capture(part)
         self._show_status()
         self._animate()
 
@@ -781,14 +781,17 @@ class App:
         self._show_status()
 
     def toggle_speaker(self) -> None:
-        self.speaker = not self.speaker
+        self.set_speaker(not self.speaker)
+        self._announce(f"My voice is {'on' if self.speaker else 'off'}.")
+
+    def set_speaker(self, on: bool) -> None:
+        self.speaker = on
         if self.mouth:
             self.mouth.enabled = self.speaker
             if not self.speaker:
                 self.mouth.hush()
             self.mouth.prepare()
         self._save(speaker=self.speaker)
-        self._announce(f"My voice is {'on' if self.speaker else 'off'}.")
         self._show_status()
         if self.hint:
             self.hint = self.button_sound.hint
@@ -947,7 +950,7 @@ class App:
         """For the agent: the exact words of the request it is getting ready for, or "" when they are no request."""
         text = sentence.take()
         words = plain(text)
-        if not words or means_stop(words) or words in NEW_CHAT:
+        if not words or means_stop(words) or words in NEW_CHAT or voice_wish(text)[0] is not None:
             self.ui.put(lambda: self.submit(text, spoken=True))
             return ""
         self.doing = text
@@ -962,6 +965,14 @@ class App:
             return
         if words in NEW_CHAT:                      # also in the middle of a task or a question
             return self.new_chat()
+        wish, rest = voice_wish(text)
+        if wish is not None:                       # done right here and without a word: a task that runs goes on
+            self._add("you", text, None)
+            self.set_speaker(wish)
+            self._add("step", "My voice is on." if wish else "My voice is off. Say \u201cunmute yourself\u201d or click the speaker to turn it on.")
+            if not rest:
+                return
+            text, words = rest, plain(rest)
         if self.waiting == "confirm":
             answer = permission(text, self.permit_question, over)
             if answer is None:
@@ -979,6 +990,7 @@ class App:
         if self.mouth:
             self.mouth.hush()
         if means_stop(words):
+            self.asides += 1                       # what is being answered on the side is over too
             waiting = []
             while not self.jobs.empty():           # also what was still to come
                 waiting.append(self.jobs.get_nowait())
@@ -996,13 +1008,33 @@ class App:
         if not self.agent:                         # still starting
             self._add("you", text, self._subtitled(text))
             return self.jobs.put((text, "", None, spoken))
-        # Nothing waits in a line: the running task ends at once, and the new one knows about it and finishes both if they belong together.
+        if self.busy and self.doing and self.agent.model and self.jobs.empty() and beside(text):
+            self._add("you", text, self._subtitled(text))
+            return self._aside_of(text, spoken)
+        self._add("you", text, self._subtitled(text, self._interrupt(text, spoken)))
+
+    def _aside_of(self, text: str, spoken: bool) -> None:
+        """"Keep playing, and write on the screen how you do it": the task goes on while that is done."""
+        turn, doing = self.asides, self.doing
+
+        def answer():
+            try:
+                done = self.agent.aside(text, doing, lambda: turn == self.asides)
+            except Exception:  # noqa: BLE001 - then it is done the usual way
+                done = False
+            if not done:
+                self.ui.put(lambda: turn == self.asides and self._interrupt(text, spoken))
+        threading.Thread(target=answer, daemon=True).start()
+
+    def _interrupt(self, text: str, spoken: bool) -> str:
+        """Nothing waits in a line: the running task ends at once, and the new one knows about it and finishes both if they belong together."""
+        self.asides += 1                           # newer words replace what is still being thought about on the side
         with self.agent.turning:
             during = self._unfinished()
             if self.busy:
                 self.agent.hands.stop(NEW_WORDS)
             self.jobs.put((text, during, None, spoken))
-        self._add("you", text, self._subtitled(text, during))
+        return during
 
     def _unfinished(self) -> str:
         """What is running, and what was said but has not begun yet. The latter is taken out of the line."""
@@ -1043,6 +1075,7 @@ class App:
         for job in waiting:
             if isinstance(job, Model):
                 self.jobs.put(job)
+        self.asides += 1
         if self.agent and (self.busy or self.waiting):
             self.agent.hands.stop(NEW_CHAT_ASKED)
             if self.waiting:
@@ -1169,6 +1202,15 @@ class App:
         edge = round(12 * self.unit)
         return self.x - edge <= x < self.x + self.wide + edge and self.y - edge <= y < self.y + self.high + edge
 
+    def _covered(self) -> list[tuple[int, int, int, int]]:
+        """The bar and its card, with their shadows, for ZeroDive's own pictures of the screen to leave out."""
+        edge = round(16 * self.unit)
+        parts = [(self.x, self.y, self.x + self.wide, self.y + self.high)]
+        if self.card_high:
+            left = self.x + (self.wide - self.card_wide) // 2
+            parts.append((left, self.card_top, left + self.card_wide, self.card_top + self.card_high))
+        return [(l - edge, t - edge, r + edge, b + edge) for l, t, r, b in parts]
+
     @contextlib.contextmanager
     def _aside(self, *points):
         """Let a click of our own reach what lies under the bar."""
@@ -1195,6 +1237,7 @@ class App:
         overlay = Overlay()
         overlay.ready()
         eyes = Eyes()
+        eyes.screen.covered = self._covered
         self.agent = Agent(self.model, eyes, Hands(), confirm=self._confirm, ask=self._ask, overlay=overlay,
                            show=lambda s: self.ui.put(lambda: self._add("step", s, None)), say=self._tell)
         self.agent.hands.aside, self.agent.hands.on_bar = self._aside, self._on_bar

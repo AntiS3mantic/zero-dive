@@ -8,6 +8,8 @@ Times are in seconds, on the clock of the frames that are fed in. reflex.py move
 """
 from __future__ import annotations
 
+import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -136,7 +138,10 @@ class Rings:
     """Feed it frames, and it keeps the list of notes that are coming."""
     FAR = 4.4                    # the ring is looked for up to so many radii away
 
-    def __init__(self):
+    def __init__(self, apart: bool = False):
+        self.apart = apart       # learn on a thread of its own, so that no frame is lost meanwhile
+        self.pupil: Rings | None = None      # the one that learns there
+        self.queue: deque = deque(maxlen=90)         # frames it has not looked at yet
         self.radius = 0.0        # of a circle, in pixels of the small picture. 0 until the first note has shown it
         self.speed = 0.0         # how fast a ring closes, in the same pixels per second
         self.step = 0
@@ -149,31 +154,77 @@ class Rings:
         self.path: list[tuple[float, float, float]] = []             # where the ball of the slider was: time, x, y
         self.fresh = 0.0                     # when a note was last on the screen
         self.old: deque = deque()            # frames of the last second or two
+        self.own = False                     # size and speed come from these notes, not from an earlier run
+        self.turn = 0                        # which sizes of circles it looks for in this frame
+        self.patience = 1.5                  # without a note for so long, size and speed were wrong
 
     # --- one frame --------------------------------------------------------------------------
     def feed(self, t: float, img: np.ndarray) -> list[Note]:
         self.step = self.step or max(1, round(min(img.shape[0], img.shape[1]) / 500))
         g = grey(img, self.step)
-        # What was not there a moment ago: every note that is coming, but not the scenery.
+        new = self._fresh(t, g)
+        self.now = g
+        self._wheel(t, g)
+        if self.apart and not self.speed:
+            self._teach(t, g)
+        elif self.speed:
+            self._watch(t, g, new)
+            if self.coming():
+                self.fresh = t
+            elif t - self.fresh > self.patience and len(self.sizes) < 5:         # nothing came of it: perhaps that was no note
+                self.speed, self.trail, self.patience = 0.0, [], 1.5
+        else:
+            self.fresh = t
+            self._learn(t, g, new)
+        self.notes = [n for n in self.notes if n.due > t - 0.5 and (n.sure or n.seen[-1][0] > t - 0.25)]
+        return self.coming()
+
+    def _teach(self, t: float, g: np.ndarray) -> None:
+        """Hand the frame to the thread that learns, and take over what it has found out. It may find it out after the song has ended."""
+        self.fresh = t
+        p = self.pupil
+        if p and p.speed and not p.thread.is_alive():
+            self.radius, self.speed, self.notes, self.pupil = p.radius, p.speed, p.notes, None
+            self.own = True
+            self.queue.clear()
+            return
+        self.queue.append((t, g))
+        if p is None or not p.thread.is_alive():
+            p = self.pupil = Rings()
+            p.step, p.queue, p.ended = self.step, self.queue, False
+            p.thread = threading.Thread(target=p._study_apart, daemon=True)
+            p.thread.start()
+
+    def _study_apart(self) -> None:
+        while not self.speed and not self.ended:
+            try:
+                t, g = self.queue.popleft()
+            except IndexError:
+                time.sleep(0.002)
+                continue
+            self._learn(t, g, self._fresh(t, g))
+
+    def close(self) -> None:
+        if self.pupil:
+            self.pupil.ended = True
+            self.pupil = None
+
+    def recall(self, radius: float, speed: float, t: float) -> None:
+        """It has played this song before, so it need not learn from the first notes again."""
+        self.close()
+        self.queue.clear()
+        self.radius, self.speed, self.fresh, self.patience = radius, speed, t, 6.0
+        self.trail, self.own = [], False
+
+    def _fresh(self, t: float, g: np.ndarray) -> np.ndarray:
+        """What was not there a moment ago: every note that is coming, but not the scenery."""
         life = min(3.2 * self.radius / self.speed, 2.0) if self.speed else 1.0
         while len(self.old) > 1 and self.old[1][0] <= t - life:
             self.old.popleft()
         new = np.abs(g - self.old[0][1]) > 5 if self.old else np.zeros(g.shape, bool)
         if not self.old or t - self.old[-1][0] > 0.05:
             self.old.append((t, g))
-        self.now = g
-        self._wheel(t, g)
-        if self.speed:
-            self._watch(t, g, new)
-            if self.coming():
-                self.fresh = t
-            elif t - self.fresh > 1.5 and len(self.sizes) < 5:         # nothing came of it: perhaps that was no note
-                self.speed, self.trail = 0.0, []
-        else:
-            self.fresh = t
-            self._learn(t, g, new)
-        self.notes = [n for n in self.notes if n.due > t - 0.5 and (n.sure or n.seen[-1][0] > t - 0.25)]
-        return self.coming()
+        return new
 
     def coming(self) -> list[Note]:
         return sorted((n for n in self.notes if n.sure and not n.done), key=lambda n: n.due)
@@ -325,7 +376,9 @@ class Rings:
             return
         high, small = min(g.shape), (g.shape[0] // 2 + 1, g.shape[1] // 2 + 1)
         half = e[0] / 2, e[1] / 2, e[2], e[3]
-        for r in np.geomspace(high * 0.035, high * 0.13, 12):
+        # A third of the sizes in every frame: a circle stays for many frames, and each frame that is missed costs more than that.
+        self.turn = (self.turn + 1) % 3
+        for r in np.geomspace(high * 0.035, high * 0.13, 12)[self.turn::3]:
             for x, y, _ in peaks(votes(half, r / 2, small), 0.8, r / 2, 6):
                 x, y = 2 * x, 2 * y
                 p = next((p for p in self.trail if (p["x"] - x) ** 2 + (p["y"] - y) ** 2 < 25), None)
@@ -336,15 +389,15 @@ class Rings:
                 p["last"] = t
         self.trail = [p for p in self.trail if p["last"] > t - 0.2]
         radii = np.arange(high * 0.03, high * 0.45, 1.0, dtype=np.float32)
-        whole = None
+        most = int(high * 0.15)
         for p in sorted(self.trail, key=lambda p: -p["seen"])[:10]:
             rings = around(g, p["x"], p["y"], radii, 3, 4)
             if rings and p["seen"] < 6:      # the middle of the ring is the exact middle of the circle
                 p["x"], p["y"] = rings[0][:2]
             p["rings"] = [x for x in p["rings"] if x[0] > t - 1.2] + [(t, x[2]) for x in rings]
-            if whole is None:
-                whole = edges(g, 9, 60_000, new)
-            p["still"] = p["still"][-9:] + [self._outline(whole, p["x"], p["y"], int(high * 0.15))]
+            l, u = max(int(p["x"]) - most - 3, 0), max(int(p["y"]) - most - 3, 0)        # only what lies around this place
+            near = edges(g[u:int(p["y"]) + most + 4, l:int(p["x"]) + most + 4], 9)
+            p["still"] = p["still"][-9:] + [self._outline(near, p["x"] - l, p["y"] - u, most)]
             found = self._closing(p["rings"])
             if not found or len(p["still"]) < 5:
                 continue

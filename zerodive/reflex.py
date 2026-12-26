@@ -522,7 +522,9 @@ class Reflex:
 
     # --- rhythm games -------------------------------------------------------------------------
     EARLY = 0.006        # seconds between a press and the moment the game counts it, with the age of the frame that it was planned on
-    INTRO, BREAK = 45.0, 14.0        # so long it waits for the first note, and for the next one
+    INTRO, BREAK = 12.0, 14.0        # so long it waits for the first note, and for the next one. A paused game or a menu must not keep it any longer
+    REST = 6.0           # the same for rings. After a break in the song it plays on at once, because it knows the song by then
+    learned: dict[str, tuple[float, float]] = {}         # window title, which names the song: how large its circles are and how fast its rings close
 
     def do_rhythm(self, a: Action) -> Result:
         """Play a song from what is on the screen. The model only starts it."""
@@ -536,10 +538,13 @@ class Reflex:
         middle = (area[0] + area[2]) // 2, (area[1] + area[3]) // 2
         with self.hands.playing(*middle, *names) as quick:
             played, ended = (self._rings if kind == "rings" else self._lanes)(quick, area, hwnd, len(names))
-        words = f"played {played} notes; then {ended}"
-        if not played:
+        words = f"played {played} notes; then {ended}. If the song failed and it is to be completed, click Retry and write the same rhythm line right behind it, in one reply. If the song still runs, write the rhythm line again"
+        if not played and "too late" in ended:
+            words = f"{ended}. It knows this song now and will play it from the first note. If the song failed, click Retry and write the same rhythm line right behind it, in one reply. If it still runs, write the rhythm line again"
+        elif not played:
             words = f"no notes were seen: {ended}. Is the song running, and is it a game with " + (
-                "rings that close in on circles?" if kind == "rings" else f"notes that fall in {len(names)} columns?")
+                "rings that close in on circles?" if kind == "rings" else f"notes that fall in {len(names)} columns?") + (
+                " If the picture shows a pause or a menu, click what starts or resumes the song. If the song runs and only has a long beginning, write the same rhythm line again")
         return Result("weak" if played else "fail", words, look=True)
 
     def _frames(self, area, hwnd: int, quick, idle):
@@ -573,10 +578,17 @@ class Reflex:
             self.hands._notice()
 
     def _rings(self, quick, area, hwnd: int, keys: int) -> tuple[int, str]:
-        eyes = Rings()
+        eyes = Rings(apart=True)
+        try:
+            return self._play_rings(eyes, quick, area, hwnd)
+        finally:
+            eyes.close()
+
+    def _play_rings(self, eyes: Rings, quick, area, hwnd: int) -> tuple[int, str]:
         state = {"left": area[0], "top": area[1], "n": 0, "key": 0, "note": None, "ball": None, "moved": 0.0, "angle": 0.0, "turn": 0.0}
         start = quiet = time.perf_counter()
         self.over = ""
+        asked, known, frames, knew = 0.0, set(), 0, 0.0
 
         def go(x: float, y: float) -> None:
             if not quick.move(int(x + state["left"] + 0.5), int(y + state["top"] + 0.5)):
@@ -629,6 +641,14 @@ class Reflex:
 
         for t, img, actual in self._frames(area, hwnd, quick, idle):
             state["left"], state["top"] = actual[:2]
+            frames += 1
+            if t - asked > 0.5:              # the title names the song only once it has loaded
+                asked, title = t, desktop.title(hwnd)
+                if eyes.speed and (eyes.own or len(eyes.sizes) >= 5):        # also when the song has failed by now: the next try is better
+                    self.learned[title] = eyes.radius, eyes.speed
+                elif not eyes.speed and title in self.learned and title not in known:
+                    known.add(title)
+                    eyes.recall(*self.learned[title], t)
             if eyes.feed(t, img) or eyes.spin and t < eyes.spin[2]:
                 quiet = t
             if quick.held and eyes.path:
@@ -640,8 +660,14 @@ class Reflex:
                     if max(abs(at[0] - eyes.path[0][1] * eyes.step), abs(at[1] - eyes.path[0][2] * eyes.step)) > 0.25 * r:
                         vx, vy = eyes._pace()        # the frame is a little old already
                         go(at[0] + vx * eyes.step * 0.03, at[1] + vy * eyes.step * 0.03)
-            if t - quiet > (self.BREAK if state["n"] else self.INTRO):
-                return state["n"], f"nothing more came for {self.BREAK:g} seconds" if state["n"] else f"nothing came in {self.INTRO:g} seconds"
+            knew = (knew or t) if eyes.own and eyes.speed else 0.0
+            rest = min(self.BREAK, self.REST)
+            if state["n"] and t - quiet > rest:
+                return state["n"], f"nothing more came for {rest:g} seconds"
+            if not state["n"] and knew and t - max(knew, quiet) > 3:
+                return 0, "it understood the notes too late to press one, and no more came"
+            if t - quiet > self.INTRO:
+                return state["n"], f"nothing came in {self.INTRO:g} seconds, at {frames / (t - start):.0f} pictures a second"
         return state["n"], self.over
 
     def _lanes(self, quick, area, hwnd: int, keys: int) -> tuple[int, str]:

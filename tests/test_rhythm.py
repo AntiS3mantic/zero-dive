@@ -71,6 +71,55 @@ def test_it_finds_every_closing_ring():
         assert abs(n.due - due) < 0.035 and abs(n.x - x) < 5 and abs(n.y - y) < 5
 
 
+def slowly(monkeypatch, cost):
+    """Learning takes `cost` seconds more for every frame."""
+    learn = Rings._learn
+    monkeypatch.setattr(Rings, "_learn", lambda self, *x: (time.sleep(cost), learn(self, *x)))
+
+
+def test_quick_rings_are_found_when_learning_is_slower_than_the_game(monkeypatch):
+    """In real time: every look costs 30 ms more while it learns, and the rings close within 0.3 seconds."""
+    slowly(monkeypatch, 0.03)
+    notes = [(0.6 + 0.4 * k, 150 + 130 * (k % 5), 160 + 90 * (k % 4)) for k in range(10)]
+    eyes, pressed, start = Rings(apart=True), [], time.perf_counter()
+    while (t := time.perf_counter() - start) < 4.4:
+        for n in eyes.feed(t, rings_at(t, [(due, x, y) for due, x, y in notes if t > due - 0.3])):
+            if n.due <= t + 0.017:
+                n.done = True
+                pressed.append(n)
+        time.sleep(0.008)
+    eyes.close()
+    late = [due for due, _, _ in notes if due > 2.5]
+    assert sum(any(abs(n.due - due) < 0.05 for n in pressed) for due in late) >= len(late) - 1, [round(n.due, 2) for n in pressed]
+
+
+def test_a_song_that_failed_too_soon_is_still_learned(monkeypatch):
+    """One note, and then the song is over. What it saw is worked out afterwards."""
+    slowly(monkeypatch, 0.03)
+    eyes, start = Rings(apart=True), time.perf_counter()
+    while (t := time.perf_counter() - start) < 4 and not eyes.speed:
+        eyes.feed(t, rings_at(t, RINGS[:1]))
+        time.sleep(0.008)
+    eyes.close()
+    assert eyes.own and abs(eyes.radius * eyes.step - R) < 4
+
+
+def test_a_known_song_is_played_from_the_first_note():
+    first = Rings()
+    seen(first, lambda t: rings_at(t, RINGS), 3.3)
+    again = Rings()
+    again.recall(first.radius, first.speed, 0.0)
+    again._learn = lambda *x: pytest.fail("it knows this song")
+    assert len(seen(again, lambda t: rings_at(t, RINGS), 3.3)) == len(RINGS)
+
+
+def test_a_wrong_memory_of_a_song_is_dropped():
+    eyes = Rings()
+    eyes.recall(9.0, 900.0, 0.0)
+    seen(eyes, lambda t: np.full((HIGH, WIDE, 3), 30, np.uint8), 6.5)
+    assert not eyes.speed
+
+
 def test_circles_that_stand_still_are_no_notes():
     def paint(t):
         img = np.full((HIGH, WIDE, 3), 30, np.uint8)

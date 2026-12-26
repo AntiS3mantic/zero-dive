@@ -258,6 +258,7 @@ class Screen:
         self.count = 0                           # new frames so far
         self._origin = (0, 0)
         self.shown: np.ndarray | None = None     # the pixels of the last screenshot for the model
+        self.covered = lambda: []                # where our own bar is, in screen pixels
         import mss
         self._mss = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
         if not MAC and len(self._mss.monitors) == 2:  # one real monitor: the fast path covers everything
@@ -295,7 +296,20 @@ class Screen:
         r, b = min(rect[2] - ox, wd), min(rect[3] - oy, h)
         if r - l < 2 or b - t < 2:
             l, t, r, b = 0, 0, wd, h
-        return img[t:b, l:r], (l + ox, t + oy, r + ox, b + oy)
+        actual = (l + ox, t + oy, r + ox, b + oy)
+        return self._blank(img[t:b, l:r], actual), actual
+
+    def _blank(self, img: np.ndarray, rect: desktop.Rect) -> np.ndarray:
+        """Grey out our own bar. Screen recorders see it, but ZeroDive must not read it or take its animation for a change."""
+        copied = False
+        for l, t, r, b in self.covered():
+            l, t = max(l - rect[0], 0), max(t - rect[1], 0)
+            r, b = min(r - rect[0], img.shape[1]), min(b - rect[1], img.shape[0])
+            if r > l and b > t:
+                if not copied:
+                    img, copied = img.copy(), True   # the kept frame stays as it was grabbed
+                img[t:b, l:r] = 88
+        return img
 
     def _part(self, rect: desktop.Rect) -> tuple[np.ndarray, desktop.Rect]:
         """A Mac copies the whole screen slowly, so only this part of it is asked for."""
@@ -305,7 +319,7 @@ class Screen:
             l, t, r, b = x, y, x + wd, y + h
         shot = self._mss.grab({"left": l, "top": t, "width": r - l, "height": b - t})
         self.count += 1
-        return np.asarray(shot)[:, :, 2::-1].copy(), (l, t, r, b)
+        return self._blank(np.asarray(shot)[:, :, 2::-1].copy(), (l, t, r, b)), (l, t, r, b)
 
     def thumb(self, rect: desktop.Rect) -> np.ndarray:
         return self.crop(rect)[0][::3, ::3].astype(np.int16)
