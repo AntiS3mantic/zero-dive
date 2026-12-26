@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/Windows-0078D4" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-new-000000?logo=apple&logoColor=white" alt="macOS, new">
   <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white" alt="Python 3.13">
-  <img src="https://img.shields.io/badge/unit_tests-951%2F951-2ea44f" alt="951 of 951 unit tests pass">
+  <img src="https://img.shields.io/badge/unit_tests-952%2F952-2ea44f" alt="952 of 952 unit tests pass">
   <img src="https://img.shields.io/badge/OpenDive_tasks-56%2F56-2ea44f" alt="56 of 56 OpenDive tasks in the latest run">
 </p>
 
@@ -334,7 +334,7 @@ own checks stay in charge.
   and every other value stay grey. The Shortcuts page gained the **Stop listening on second press** toggle row
   (`On` green / `Off` grey) with a consequence line underneath, styled like the main-page rows. Verified live from
   the Tk canvas items and screenshots. Code: `zerodive/taskbubble.py`, `zerodive/app.py`, `zerodive/panel.py`,
-  `zerodive/shortcuts.py`, `zerodive/ink.py` + `zerodive/mac_ink.py`, `tests/test_ui_polish.py` (37 tests),
+  `zerodive/shortcuts.py`, `zerodive/ink.py` + `zerodive/mac_ink.py`, `tests/test_ui_polish.py` (38 tests),
   `tests/test_shortcuts.py` (80 tests), `tests/test_microphone.py` (25 tests).
 
 ### Fork layout
@@ -358,9 +358,9 @@ own checks stay in charge.
   (37 tests), `.env.example`, `README.md`, `docs/guide.md`. From upstream's main line (merged):
   `zerodive/instructions.py`, `reflex.py`, `result.py`, `shapes.py`, `rhythm.py`, `timer.py`, `files.py`, the updated
   launcher (`ZeroDive.exe`) and all upstream tests and docs (benchmarks, games, safety).
-- Tests: `.venv\Scripts\python -m pytest -q tests` (951 tests: 673 shared with upstream, including 239 that upstream added,
-  plus 278 fork-only: generalist 63, shortcuts 80, benchmark 17, prompt cache 14, live observer 18, Codex bridge 14,
-  Codex provider 10, microphone/close button 25, UI polish 37).
+- Tests: `.venv\Scripts\python -m pytest -q tests` (952 tests: 673 shared with upstream, including 239 that upstream added,
+  plus 279 fork-only: generalist 63, shortcuts 80, benchmark 17, prompt cache 14, live observer 18, Codex bridge 14,
+  Codex provider 10, microphone/close button 25, UI polish 38).
 
 
 ## See it
@@ -540,7 +540,7 @@ We measured the desktop tasks below on one Windows PC on 24 December 2026 and re
 
 | Test | Result |
 |---|---|
-| Unit tests on Windows | 951/951 on this fork (673 shared with upstream, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py), plus 278 fork tests for the benchmark, cache, live observer, Codex bridge, microphone choice, shortcuts and UI polish) |
+| Unit tests on Windows | 952/952 on this fork (673 shared with upstream, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py), plus 279 fork tests for the benchmark, cache, live observer, Codex bridge, microphone choice, shortcuts and UI polish) |
 | Earlier runs on [OpenDive](https://github.com/elreco/opendive)'s desktop tasks | 55/56, then 56/56 with a median of 4.8 s |
 | [Opensky](https://github.com/saadkamal/opensky/blob/main/docs/desktop-benchmarks.md)'s 23 everyday tasks, real model | 17/22, then after fixes 20/23 and 19/23 |
 | Clicking 100 web buttons by name | 100/100 |

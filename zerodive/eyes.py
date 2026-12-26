@@ -294,6 +294,7 @@ class Screen:
         return self._last
 
     def crop(self, rect: desktop.Rect, fresh: bool = False) -> tuple[np.ndarray, desktop.Rect]:
+        rect = (int(round(rect[0])), int(round(rect[1])), int(round(rect[2])), int(round(rect[3])))
         if MAC:
             return self._part(rect)
         before = self.count
@@ -315,6 +316,7 @@ class Screen:
         """Grey out our own bar. Screen recorders see it, but ZeroDive must not read it or take its animation for a change."""
         copied = False
         for l, t, r, b in self.covered():
+            l, t, r, b = int(round(l)), int(round(t)), int(round(r)), int(round(b))
             l, t = max(l - rect[0], 0), max(t - rect[1], 0)
             r, b = min(r - rect[0], img.shape[1]), min(b - rect[1], img.shape[0])
             if r > l and b > t:

@@ -3,6 +3,7 @@ import queue
 import time
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from zerodive import taskbubble
@@ -193,6 +194,22 @@ def test_the_bubble_hides_safely_before_it_was_ever_drawn():
     assert bubble.visible is False and bubble.rect is None and bubble.canvas is None
     bubble.hide()
     assert bubble.visible is False and bubble.rect is None
+
+
+def test_covered_rects_are_integers_and_float_rects_never_break_screenshot_blanking():
+    """A task card mid-fade has a fractional top edge; screen captures slice with these rects and need whole pixels."""
+    app = App.__new__(App)
+    app.unit, app.x, app.y, app.wide, app.high = 2.25, 1000, 300, 676, 81
+    app.card_high = 0
+    app.tasks = SimpleNamespace(rect=(100.0, 200.5, 300.0, 250.25))
+    rects = App._covered(app)
+    assert rects and all(isinstance(v, int) for rect in rects for v in rect)
+    from zerodive import eyes as eyes_module
+    screen = eyes_module.Screen.__new__(eyes_module.Screen)
+    screen.covered = lambda: [(10.5, 20.2, 30.7, 40.1), app.tasks.rect]      # float rects from any source
+    img = np.zeros((60, 60, 3), dtype=np.uint8)
+    out = screen._blank(img, (0, 0, 60, 60))
+    assert out[25, 15].tolist() == [88, 88, 88] and out[5, 5].tolist() == [0, 0, 0]
 
 
 # --- the completion transition ----------------------------------------------------------------------

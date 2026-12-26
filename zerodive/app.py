@@ -1639,7 +1639,7 @@ class App:
         bubble = getattr(getattr(self, "tasks", None), "rect", None)
         if bubble:
             parts.append(bubble)
-        return [(l - edge, t - edge, r + edge, b + edge) for l, t, r, b in parts]
+        return [(int(round(l - edge)), int(round(t - edge)), int(round(r + edge)), int(round(b + edge))) for l, t, r, b in parts]
 
     @contextlib.contextmanager
     def _aside(self, *points):

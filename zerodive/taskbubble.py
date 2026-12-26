@@ -311,4 +311,4 @@ class TaskBubble:
         if not self.visible:
             c.visible(True)
             self.visible = True
-        self.rect = (left, top, left + w, bottom)
+        self.rect = (int(left), int(round(top)), int(left + w), int(bottom))
