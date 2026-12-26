@@ -346,6 +346,22 @@ class Hands:
                 keys.post(self._at(*end), keys.button("left", False, *end))
                 self._forget_buttons()
 
+    @contextlib.contextmanager
+    def playing(self, x: int, y: int, *names: str):
+        """For a game that needs many quick moves and presses. `names`: the keys to press, or none for the mouse button. Esc still stops it."""
+        self._yield()
+        self.sent += 1
+        with self.aside((x, y)), self._lock:
+            self._known = desktop.cursor()
+            quick = Quick(self, names)
+            try:
+                yield quick
+            finally:
+                quick.let_go()
+                self._forget_buttons()
+                self._own_key = time.perf_counter()
+                self._known = desktop.cursor()
+
     def scroll(self, x: int, y: int, dx: int = 0, dy: int = 0) -> None:
         with self._working_at((x, y)):
             self.move(x, y)
@@ -402,3 +418,43 @@ class Hands:
             self._still_typing()
             self._send(*keys.text(text[start:start + size]))
             self.sleep(pause)
+
+
+class Quick:
+    """The mouse and a few keys, without the pauses that a click on a button takes. Only inside Hands.playing()."""
+
+    def __init__(self, hands: Hands, names: tuple[str, ...]):
+        self.hands = hands
+        self.keys = [parse_combo(n)[-1] for n in names]
+        self.count = max(len(self.keys), 1)
+        self.held: dict[int, float] = {}         # which one is down, and since when
+
+    def _event(self, n: int, down: bool):
+        return keys.key(self.keys[n], up=not down) if self.keys else keys.button("left", down, *desktop.cursor())
+
+    def move(self, x: int, y: int) -> bool:
+        """False when the user has the mouse; then everything is let go."""
+        h = self.hands
+        h._notice()
+        if h.taken:
+            self.let_go()
+            return False
+        h._send(h._at(x, y))
+        end = time.perf_counter() + 0.003
+        while max(abs(a - b) for a, b in zip(desktop.cursor(), (x, y))) > 1 and time.perf_counter() < end:
+            time.sleep(0)
+        h._known = desktop.cursor()
+        return True
+
+    def down(self, n: int) -> None:
+        self.up(n)
+        self.hands._send(self._event(n, True))
+        self.held[n] = time.perf_counter()
+
+    def up(self, n: int) -> None:
+        if self.held.pop(n, None) is not None:
+            keys.post(self._event(n, False))
+
+    def let_go(self) -> None:
+        for n in list(self.held):
+            self.up(n)

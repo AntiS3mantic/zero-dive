@@ -14,6 +14,7 @@ import numpy as np
 
 from .eyes import ACTIONABLE, Control, Scene, changed_fraction
 from .result import Miss, Result, Unseen
+from .rhythm import Lanes, Rings
 from .script import THING, Action, Target, colour_of
 from .shapes import CODES, Shape, colours, ink, moved_to, shapes
 from .system import desktop
@@ -518,6 +519,169 @@ class Reflex:
             if clear >= 2:
                 return True
         return False
+
+    # --- rhythm games -------------------------------------------------------------------------
+    EARLY = 0.006        # seconds between a press and the moment the game counts it, with the age of the frame that it was planned on
+    INTRO, BREAK = 45.0, 14.0        # so long it waits for the first note, and for the next one
+
+    def do_rhythm(self, a: Action) -> Result:
+        """Play a song from what is on the screen. The model only starts it."""
+        self._ready()
+        self._last_click = None
+        scene = self.eyes.scene()
+        if not scene.window:
+            return Result("fail", "no window is in front")
+        hwnd, area = scene.window.hwnd, self._page(scene)
+        kind, names = a.words[0], a.words[1:]
+        middle = (area[0] + area[2]) // 2, (area[1] + area[3]) // 2
+        with self.hands.playing(*middle, *names) as quick:
+            played, ended = (self._rings if kind == "rings" else self._lanes)(quick, area, hwnd, len(names))
+        words = f"played {played} notes; then {ended}"
+        if not played:
+            words = f"no notes were seen: {ended}. Is the song running, and is it a game with " + (
+                "rings that close in on circles?" if kind == "rings" else f"notes that fall in {len(names)} columns?")
+        return Result("weak" if played else "fail", words, look=True)
+
+    def _frames(self, area, hwnd: int, quick, idle):
+        """New frames with their time, as they come. `idle()` runs in between: it presses what is due."""
+        screen, last, checked, start = self.eyes.screen, -1, 0.0, time.perf_counter()
+        while True:
+            self.hands.check()
+            idle()
+            now = time.perf_counter()
+            if now - checked > 0.05:
+                checked = now
+                if desktop.foreground() != hwnd:
+                    self.over = "another window came to the front"
+                    return
+                if now - start > 900:
+                    self.over = "15 minutes were over"
+                    return
+            img, actual = screen.crop(area)
+            count = getattr(screen, "count", None)
+            if count is not None and count == last:
+                self.hands.sleep(0.001)
+                continue
+            last = count
+            yield time.perf_counter(), img, actual
+
+    def _wait_for_user(self, quick) -> None:
+        """They took the mouse. Go on when they have let go of it."""
+        quick.let_go()
+        while self.hands.taken:
+            self.hands.sleep(0.03)
+            self.hands._notice()
+
+    def _rings(self, quick, area, hwnd: int, keys: int) -> tuple[int, str]:
+        eyes = Rings()
+        state = {"left": area[0], "top": area[1], "n": 0, "key": 0, "note": None, "ball": None, "moved": 0.0, "angle": 0.0, "turn": 0.0}
+        start = quiet = time.perf_counter()
+        self.over = ""
+
+        def go(x: float, y: float) -> None:
+            if not quick.move(int(x + state["left"] + 0.5), int(y + state["top"] + 0.5)):
+                self._wait_for_user(quick)
+
+        def idle() -> None:
+            while True:
+                now = time.perf_counter()
+                todo = eyes.coming()
+                n = todo[0] if todo else None
+                wait = n.due - self.EARLY - now if n else 9.0
+                if n and wait < -0.09:       # too late for this one
+                    n.done = True
+                    continue
+                if quick.held and (wait < 0.03 and quick.count == 1 or now - state["moved"] > 0.25):
+                    quick.let_go()           # the mouse button must be up for a moment before the next press
+                if n and wait < (0.05 if quick.held else 0.35):
+                    if state["note"] is not n:
+                        state["note"] = n
+                        eyes.path = []
+                    if wait > 0.002 or state.get("at") != (n, round(n.x), round(n.y)):
+                        go(n.x, n.y)
+                        state["at"] = (n, round(n.x), round(n.y))
+                elif eyes.spin and now < eyes.spin[2] and wait > 0.25:
+                    x, y, _ = eyes.spin
+                    if not quick.held:
+                        quick.down(state["key"])
+                    state["moved"] = now
+                    state["angle"] += min(now - state["turn"], 0.03) * 2 * np.pi * 7
+                    state["turn"] = now
+                    r = 0.1 * min(area[2] - area[0], area[3] - area[1])
+                    go(x + r * np.cos(state["angle"]), y + r * np.sin(state["angle"]))
+                    return
+                if not n or wait > 0.016:    # there is time to look at another frame
+                    return
+                if wait > 0:
+                    time.sleep(max(wait - 0.0015, 0))
+                    continue
+                before = state["key"]
+                state["key"] = (state["key"] + 1) % quick.count
+                quick.down(state["key"])
+                if before != state["key"]:
+                    quick.up(before)
+                n.done = True
+                state["n"] += 1
+                state["moved"] = time.perf_counter()
+                state["at"] = None
+                eyes.hold(now, n.x, n.y)
+                state["ball"] = n.x, n.y
+
+        for t, img, actual in self._frames(area, hwnd, quick, idle):
+            state["left"], state["top"] = actual[:2]
+            if eyes.feed(t, img) or eyes.spin and t < eyes.spin[2]:
+                quiet = t
+            if quick.held and eyes.path:
+                at = eyes.ball(t)
+                if at:
+                    r = eyes.radius * eyes.step
+                    if max(abs(at[0] - state["ball"][0]), abs(at[1] - state["ball"][1])) > 0.12 * r:
+                        state["ball"], state["moved"] = at, t
+                    if max(abs(at[0] - eyes.path[0][1] * eyes.step), abs(at[1] - eyes.path[0][2] * eyes.step)) > 0.25 * r:
+                        vx, vy = eyes._pace()        # the frame is a little old already
+                        go(at[0] + vx * eyes.step * 0.03, at[1] + vy * eyes.step * 0.03)
+            if t - quiet > (self.BREAK if state["n"] else self.INTRO):
+                return state["n"], f"nothing more came for {self.BREAK:g} seconds" if state["n"] else f"nothing came in {self.INTRO:g} seconds"
+        return state["n"], self.over
+
+    def _lanes(self, quick, area, hwnd: int, keys: int) -> tuple[int, str]:
+        eyes = Lanes(keys)
+        quiet, played, until = time.perf_counter(), 0, {}
+        self.over = ""
+
+        def idle() -> None:
+            nonlocal played
+            while True:
+                now = time.perf_counter()
+                todo = eyes.coming()
+                for lane, (n, end) in list(until.items()):
+                    after = next((m.due for m in todo if m.lane == lane), 1e9)
+                    if now >= min(n.end - self.EARLY if n.end else end, after - self.EARLY - 0.03):      # the game must see it go up
+                        quick.up(lane)
+                        del until[lane]
+                if not todo:
+                    return
+                n = todo[0]
+                wait = n.due - self.EARLY - now
+                if wait < -0.09:
+                    n.done = True
+                    continue
+                if wait > 0.012:
+                    return
+                if wait > 0:
+                    time.sleep(max(wait - 0.0015, 0))
+                    continue
+                quick.down(n.lane)
+                until[n.lane] = n, now + 0.045
+                n.done = True
+                played += 1
+
+        for t, img, _ in self._frames(area, hwnd, quick, idle):
+            if eyes.feed(t, img):
+                quiet = t
+            if t - quiet > (self.BREAK if played else self.INTRO):
+                return played, f"nothing more came for {self.BREAK:g} seconds" if played else f"nothing came in {self.INTRO:g} seconds"
+        return played, self.over
 
     # --- watching and reading -----------------------------------------------------------------
     def do_watch(self, a: Action) -> Result:

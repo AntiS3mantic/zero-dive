@@ -251,6 +251,7 @@ class Screen:
     def __init__(self):
         self._cam = None
         self._last: np.ndarray | None = None
+        self.count = 0                           # new frames so far
         self._origin = (0, 0)
         self.shown: np.ndarray | None = None     # the pixels of the last screenshot for the model
         import mss
@@ -268,6 +269,7 @@ class Screen:
                 new = self._cam.grab()
                 if new is not None:
                     self._last = new
+                    self.count += 1
                 if self._last is not None:
                     return self._last
             except Exception:
@@ -276,6 +278,7 @@ class Screen:
         self._origin = (area["left"], area["top"])
         shot = self._mss.grab(area)
         self._last = np.asarray(shot)[:, :, 2::-1].copy()
+        self.count += 1
         return self._last
 
     def crop(self, rect: desktop.Rect) -> tuple[np.ndarray, desktop.Rect]:
@@ -297,6 +300,7 @@ class Screen:
         if r - l < 2 or b - t < 2:
             l, t, r, b = x, y, x + wd, y + h
         shot = self._mss.grab({"left": l, "top": t, "width": r - l, "height": b - t})
+        self.count += 1
         return np.asarray(shot)[:, :, 2::-1].copy(), (l, t, r, b)
 
     def thumb(self, rect: desktop.Rect) -> np.ndarray:

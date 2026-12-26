@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 VERBS = {"open", "focus", "close", "minimize", "maximize", "click", "doubleclick", "rightclick", "type", "press", "scroll", "drag", "turn", "hover", "wait",
          "expect", "mark", "draw", "write", "erase", "undo", "look", "goal", "say", "ask", "ignore", "done",
-         "catch", "hold", "set", "watch", "read", "steer", "think", "arrange", "slide", "pairs", "follow"}
+         "catch", "hold", "set", "watch", "read", "steer", "think", "arrange", "slide", "pairs", "follow", "rhythm"}
 ALIASES = {"dblclick": "doubleclick", "double_click": "doubleclick", "right_click": "rightclick", "key": "press",
            "hotkey": "press", "launch": "open", "activate": "focus", "screenshot": "look", "answer": "done",
            "finish": "done", "point": "mark", "sketch": "draw", "clear": "erase", "minimise": "minimize", "maximise": "maximize", "quit": "close",
@@ -226,6 +226,21 @@ def parse(line: str) -> Action | None:
             raise BadLine("catch needs a colour, such as catch red circle 12")
         number = re.search(r"\b(\d+)\b", rest)
         return Action(verb, text=colour_of(m[1]), amount=min(int(number[1]), 100) if number else 0, raw=raw)
+    if verb == "rhythm":                     # rhythm rings z x | rhythm lanes d f j k | rhythm rings
+        from .hands import parse_combo
+        words = [w.strip('",').lower() for w in rest.split()]
+        kind = {"ring": "rings", "circles": "rings", "circle": "rings", "lane": "lanes", "columns": "lanes"}.get(words[0], words[0]) if words else ""
+        if kind not in ("rings", "lanes"):
+            raise BadLine("rhythm needs rings or lanes, such as rhythm rings z x or rhythm lanes d f j k")
+        names = tuple(w for w in words[1:] if w not in ("keys", "with", "and", "mouse", "click"))
+        for name in names:
+            try:
+                parse_combo(name)
+            except ValueError as e:
+                raise BadLine(str(e)) from None
+        if kind == "lanes" and not 2 <= len(names) <= 10 or len(set(names)) < len(names) or kind == "rings" and len(names) > 4:
+            raise BadLine("rhythm lanes needs the key of every column from left to right, such as rhythm lanes d f j k")
+        return Action(verb, words=(kind, *names), raw=raw)
     if verb == "steer":                      # steer green -> red 5
         found = [colour_of(m[1]) for m in THING.finditer(rest)]
         if len(found) < 2:

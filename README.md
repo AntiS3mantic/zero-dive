@@ -231,7 +231,7 @@ ZeroDive checks for changes on your computer. By default, it asks the operating 
 ## Limits
 
 - ZeroDive supports Windows and macOS. The Windows benchmarks used a single display. Multi-monitor setups are unverified.
-- It reacts quickly only to what it has a built-in skill for, such as catching coloured shapes. For everything else that moves, each look and decision takes 1 to 2 seconds. Rhythm games such as osu! are not supported.
+- It reacts quickly only to what it has a built-in skill for, such as catching coloured shapes. For everything else that moves, each look and decision takes 1 to 2 seconds. Rhythm games where rings close in on circles (osu!) or notes fall in columns (osu!mania, piano tiles) have a skill of their own: the AI starts it, and code on your PC watches the screen and presses. It was measured in [a practice game](bench/rhythm_game.py) only. osu!catch and osu!taiko are not supported. Play offline and signed out, because osu! bans bots.
 - Voice is English only, and has not been tested with real people, accents or a noisy room.
 - On Windows, it cannot control programs running as administrator. On macOS, it needs [Accessibility and Screen Recording permissions](docs/mac.md#2-allow-it-to-help-you).
 

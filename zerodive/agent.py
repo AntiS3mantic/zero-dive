@@ -12,6 +12,7 @@ from pathlib import Path
 from .eyes import ACTIONABLE, Eyes, Scene, changed_fraction, hides, labels, shrink, tells_nothing
 from .hands import Hands, Stopped
 from .models import CONFIG, COORDS, ROOT, Model, ModelError, lines
+from .result import Miss
 from .runner import Denied, Runner, View
 from .script import Action, BadLine, parse, place_named
 from .system import MAC, desktop
@@ -60,6 +61,8 @@ hold #5 2.5          keeps the mouse button down on it for 2.5 seconds, then let
 set #5 37            brings a slider to 37. Also: set "Town" "Oslo" chooses from a list, set #3 on ticks a checkbox
 watch 20             writes down for up to 20 seconds what lights up, appears or changes, and in which order, and then tells you. For a sequence to remember
 read                 all the words of the window, also those further down that one would have to scroll to, such as a long table
+rhythm rings z x     plays a whole song of a rhythm game like osu!, where a ring closes in on every circle: this PC watches the rings, moves the mouse, follows sliders and turns spinners, much quicker than you could. z x are the keys that the game uses; without keys it clicks. Start the song first, then write this at once as the next line. It ends by itself when no more notes come
+rhythm lanes d f j k   the same for games where notes fall in columns onto a line, like osu!mania, piano tiles or Guitar Hero: the key of every column, from left to right
 steer green -> red 5   plays snake with the arrow keys: leads the green one to the red thing, 5 times
 arrange #9 #7 #12 #8   drags things that stand in one row or column into this order; name all of them, the one that belongs on top (or at the left) first
 pairs #9 #10 #11 #12   plays the memory game: turns the cards over two at a time, remembers them and matches them all. Name every card; x,y for cards that are only painted
@@ -155,7 +158,7 @@ STOPPED = "stopped by the user"
 NEW_WORDS, NEW_CHAT_ASKED, NO_REQUEST = "the user said something new", "the user started a new chat", "that was no request"
 NOT_MEANT = "that was not meant for ZeroDive"
 ACTING = {"open", "focus", "close", "minimize", "maximize", "click", "doubleclick", "rightclick", "type", "press", "scroll", "drag", "turn", "hover", "undo",
-          "catch", "hold", "set", "steer", "arrange", "slide", "pairs", "follow"}
+          "catch", "hold", "set", "steer", "arrange", "slide", "pairs", "follow", "rhythm"}
 ONE_STEP = {"click", "press", "scroll", "turn", "hold", "set"}
 _POLITE = re.compile(r"^(?:(?:uh+|um+|ah+|oh|okay|ok|so|hey|hi|zero[\s-]?dive|please|now|and|then|just|can you|could you|would you|will you|"
                      r"i want you to|i want to)\b[\s,.]*)+", re.I)
@@ -715,6 +718,8 @@ class Agent:
             stream = self.model.stream(system, text, image, earlier=earlier, think=think, **extra)
             try:
                 for line in lines(stream):
+                    if image and not self.model.vision:      # the picture was refused, so no position in it can be meant
+                        self.runner.view = self.runner.locate = None
                     self.hands.check()
                     if self.exact and not self._heard_exactly():
                         other = True         # the user said something else than the draft; nothing was done yet
@@ -888,6 +893,9 @@ class Agent:
             f"Give the bounding box of: {what}\nReply with only: left,top -> right,bottom\nIf it is not in the picture, reply: none", data, 60, think=False))
         self.out.calls += 1
         model.timing = timing
+        if not model.vision:             # the picture was refused, and an answer without it is only a guess
+            self.runner.locate = None
+            raise Miss("this model gets no pictures at the moment, so it can only use what is on the list")
         n = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", text)]
         self._write(locate=what, reply=text[:80])
         if len(n) < 4:

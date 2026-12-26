@@ -305,6 +305,9 @@ def _reason(problem: str) -> str:
         return problem
 
 
+UNSENT = "\n(The screenshot could not be sent, so you see only these words. Do not guess what a picture would show)"
+
+
 class Model:
     def __init__(self, spec: str = "", effort: str = "", known: dict | None = None):
         """`known` is what the provider's list says about this model: title, levels, vision, most."""
@@ -393,7 +396,8 @@ class Model:
                 content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + picture}})
         body = {"model": self.name, "stream": True, "max_tokens": max_tokens if quick else self._length(max_tokens + room), "stream_options": {"include_usage": True},
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
-        self.timing = t = Timing()
+        self.timing, unseen = Timing(), False
+        t = self.timing
         for attempt in range(4):
             started, got_text, ended = time.perf_counter(), False, ""
             last = attempt >= tries - 1
@@ -412,6 +416,10 @@ class Model:
                         if r.status_code in (400, 422) and attempt < 3 and self._drop_unsupported(problem, body, max_tokens):
                             tries = max(tries, attempt + 2)
                             continue
+                        if r.status_code in (400, 422) and attempt < 3 and isinstance(body["messages"][1]["content"], list):
+                            # Some hosts refuse every picture without naming it as the reason. The words alone may still do.
+                            body["messages"][1]["content"], unseen, tries = text + UNSENT, True, max(tries, attempt + 2)
+                            continue
                         if r.status_code == 402 and "in-flight" in problem and not last:
                             self.sleep(0.5)          # little credit is left, and the speech is still being written down
                             continue
@@ -424,6 +432,8 @@ class Model:
                         if r.status_code == 429:
                             raise ModelError("The AI model is busy or its free limit is used up. Try again in a minute.", 429)
                         raise ModelError(f"{TITLES[self.provider]} answered {r.status_code}: {_reason(problem)}", r.status_code)
+                    if unseen:
+                        self.vision = False      # it was the picture, so no more of them
                     for line in r.iter_lines():
                         self.tick()              # thinking can take long, and Esc must work meanwhile
                         if not line.startswith("data:"):

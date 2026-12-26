@@ -1,3 +1,5 @@
+import pytest
+
 from zerodive import models
 from zerodive.models import Model, levels_of, nearest
 
@@ -44,3 +46,30 @@ def test_a_key_is_saved_without_touching_the_rest(monkeypatch, tmp_path):
             raise AssertionError(wrong)
         except ValueError:
             pass
+
+
+def test_a_host_that_refuses_pictures_gets_the_words_alone(monkeypatch):
+    import httpx
+    import json
+    monkeypatch.setitem(models.CONFIG, "OPENROUTER_API_KEY", "x")
+    asked, broken = [], False
+
+    def handle(request):
+        content = json.loads(request.content)["messages"][1]["content"]
+        asked.append(content)
+        if broken or isinstance(content, list):
+            return httpx.Response(400, json={"error": {"message": "The worker rejected the request. Check its input and parameters."}})
+        return httpx.Response(200, text='data: {"choices": [{"delta": {"content": "look"}}]}\n\ndata: [DONE]\n')
+
+    def fresh():
+        m = Model("openrouter:deepseek/deepseek-v4.1-flash-1214")
+        m.http = httpx.Client(transport=httpx.MockTransport(handle))
+        m.vision = True
+        return m
+    m = fresh()
+    assert "".join(m.stream("s", "what now", "abcd")) == "look"
+    assert isinstance(asked[0], list) and asked[1:] == ["what now" + models.UNSENT] and not m.vision
+    broken, m = True, fresh()                 # refused without the picture too: then that was not the reason
+    with pytest.raises(models.ModelError):
+        "".join(m.stream("s", "what now", "abcd"))
+    assert m.vision
