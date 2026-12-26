@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/Windows-0078D4" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-new-000000?logo=apple&logoColor=white" alt="macOS, new">
   <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white" alt="Python 3.13">
-  <img src="https://img.shields.io/badge/unit_tests-883%2F883-2ea44f" alt="883 of 883 unit tests pass">
+  <img src="https://img.shields.io/badge/unit_tests-895%2F895-2ea44f" alt="895 of 895 unit tests pass">
   <img src="https://img.shields.io/badge/OpenDive_tasks-56%2F56-2ea44f" alt="56 of 56 OpenDive tasks in the latest run">
 </p>
 
@@ -246,12 +246,31 @@ own checks stay in charge.
   skills now sit alongside these fork features. The live observer, proof-scene reuse, prompt-cache warming, Codex
   subscription bridge and the benchmark GUI/profile are kept on top of them.
 
+### 8. Headset microphone priority and the floating close button
+
+- **A plugged-in headset microphone wins.** Every time the microphone is opened, `zerodive/microphone.py` refreshes
+  PortAudio's device list (so a headset plugged in after ZeroDive started is seen when the mic is turned on again)
+  and ranks the inputs: a name given in `ZERODIVE_MIC` (e.g. `ZERODIVE_MIC=Jabra`), then headset-like devices
+  (`headset`, `headphone`, `earbuds`, `airpods`, `buds`, `hands-free`, `bluetooth`, `wireless`, Jabra/Logitech/
+  HyperX/…, `usb audio`, `usb pnp`), then the system default input, then other microphones; stereo mixes and
+  loopbacks come last. For the same microphone MME is tried before DirectSound, WASAPI and WDM-KS, because WASAPI
+  refuses 16 kHz on devices running at 48 kHz (measured on this PC). Each ranked device is tried in turn and a
+  failed one is closed before the next; if none opens, the system default is tried, and only then does opening
+  fail with the message shown in the bar. Speech clips pause the device-list refresh so PortAudio is never
+  re-initialized while ZeroDive is talking. Code: `zerodive/microphone.py` (new), `Ear.open` in
+  `zerodive/voice.py`, `tests/test_microphone.py` (12 tests).
+- **The close button floats above the bar, not on it.** The round X now sits just above the bar's right end as a
+  dark disc (`#3c3c3c` with a `#2b2b2b` rim) with a larger white X (11 px), clear of the bar body; the hover area
+  was widened so moving from the bar up to the X keeps it visible, the bar keeps 24 px of room above it (also at
+  its home position, so the button is never cut off by the top of the screen), and the bar's hover hint still
+  reads "Close ZeroDive".
+
 ### Fork layout
 
 - `git remote -v`: `upstream` is `https://github.com/ZeroTheGOAT/zero-dive.git`. This working copy is a local fork;
   add your own GitHub repository as `origin` when you want to push it.
 - Added/changed files: `zerodive/generalist.py`, `zerodive/shortcuts.py`, `zerodive/benchmark.py`, `zerodive/live.py`,
-  `zerodive/codex_bridge.py` (new), `zerodive/models.py` (OpenCode Go + Codex subscription providers,
+  `zerodive/codex_bridge.py`, `zerodive/microphone.py` (new), `zerodive/models.py` (OpenCode Go + Codex subscription providers,
   `_system_message`, `prime`, cached-token parsing, `_drop_unsupported` fallback), `zerodive/agent.py`
   (`system_prompt`, `describe(..., others=)`, live observer session, prompt speed rules), `zerodive/runner.py`
   (proof-scene reuse, `is_news` scene), `zerodive/eyes.py` (`Eyes(screen=False)`), `zerodive/panel.py` (single-row
@@ -261,12 +280,12 @@ own checks stay in charge.
   `zerodive/mac.py` (configurable, stoppable hotkey listener), `tests/test_generalist.py` (63 tests),
   `tests/test_shortcuts.py` (74 tests), `tests/test_benchmark.py` (17 tests), `tests/test_prompt_cache.py`
   (14 tests), `tests/test_live.py` (18 tests), `tests/test_codex_bridge.py` (14 tests),
-  `tests/test_codex_provider.py` (10 tests), `.env.example`, `README.md`, `docs/guide.md`. From upstream's main line (merged):
+  `tests/test_codex_provider.py` (10 tests), `tests/test_microphone.py` (12 tests), `.env.example`, `README.md`, `docs/guide.md`. From upstream's main line (merged):
   `zerodive/instructions.py`, `reflex.py`, `result.py`, `shapes.py`, `rhythm.py`, `timer.py`, `files.py`, the updated
   launcher (`ZeroDive.exe`) and all upstream tests and docs (benchmarks, games, safety).
-- Tests: `.venv\Scripts\python -m pytest -q tests` (883 tests: 673 shared with upstream, including 239 that upstream added,
-  plus 210 fork-only: generalist 63, shortcuts 74, benchmark 17, prompt cache 14, live observer 18, Codex bridge 14,
-  Codex provider 10).
+- Tests: `.venv\Scripts\python -m pytest -q tests` (895 tests: 673 shared with upstream, including 239 that upstream added,
+  plus 222 fork-only: generalist 63, shortcuts 74, benchmark 17, prompt cache 14, live observer 18, Codex bridge 14,
+  Codex provider 10, microphone/close button 12).
 
 
 ## See it
@@ -446,7 +465,7 @@ We measured the desktop tasks below on one Windows PC on 24 December 2026 and re
 
 | Test | Result |
 |---|---|
-| Unit tests on Windows | 883/883 on this fork (673 shared with upstream, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py), plus 210 fork tests for the benchmark, cache, live observer, Codex bridge and shortcuts) |
+| Unit tests on Windows | 895/895 on this fork (673 shared with upstream, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py), plus 222 fork tests for the benchmark, cache, live observer, Codex bridge, microphone choice and shortcuts) |
 | Earlier runs on [OpenDive](https://github.com/elreco/opendive)'s desktop tasks | 55/56, then 56/56 with a median of 4.8 s |
 | [Opensky](https://github.com/saadkamal/opensky/blob/main/docs/desktop-benchmarks.md)'s 23 everyday tasks, real model | 17/22, then after fixes 20/23 and 19/23 |
 | Clicking 100 web buttons by name | 100/100 |

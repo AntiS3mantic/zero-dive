@@ -33,6 +33,7 @@ from .timer import spell
 from .voice import means_stop, permission, plain, voice_wish
 
 BG, CARD, INK, DIM, HOT, BLUE = "#585858", "#6a6a6a", "#ffffff", "#d2d2d2", "#ffb27a", "#92c7f9"
+CLOSE_BG, CLOSE_RING = "#3c3c3c", 0x2B2B2B       # the round close button floating above the bar: dark disc, white X
 SETTINGS = ROOT / "window.json"          # the speaker button, subtitles, the chosen model, and where the bar was left
 BENCHMARK = ROOT / "logs" / "benchmark.json"   # the last finished first-action benchmark
 NEW_CHAT = {"new chat", "start a new chat", "clear the chat", "clear chat"}
@@ -189,11 +190,11 @@ class App:
             self.entry.bind(key, lambda _e: self.screen_reader and (self.panel.open(keys=True) or "break"))
 
         self.card = tk.Toplevel(r, bg=BG)          # the last answer, or the whole chat
-        self.closer = tk.Toplevel(r, bg=BG)
+        self.closer = tk.Toplevel(r, bg=CLOSE_BG)  # the round close button, floating above the bar's right end
         self.card.title("ZeroDive card")           # a Mac finds the windows by these names
         self.closer.title("ZeroDive close")
-        x = tk.Label(self.closer, bg=BG, cursor="hand2", bd=0, padx=0, pady=0)
-        on_label(x, CLOSE, px(9), INK)
+        x = tk.Label(self.closer, bg=CLOSE_BG, cursor="hand2", bd=0, padx=0, pady=0)
+        on_label(x, CLOSE, px(11), "#ffffff")
         x.pack(fill="both", expand=True)
         x.hint = "Close ZeroDive"
         self._hints(x, self.quit)
@@ -269,11 +270,19 @@ class App:
         """The painted shapes below, the parts you use on top of them."""
         desktop.stack([self.back.hwnd, *self.parts])
 
+    def _close_at(self) -> tuple[int, int]:
+        """Centre of the close button: just above the right end of the bar, clear of its body."""
+        px = lambda n: round(n * self.unit)
+        return self.x + self.wide - px(11), self.y - px(11.5)
+
     def _hover(self) -> None:
-        """The close and stop buttons are there only while the mouse is on the bar."""
+        """The close and stop buttons are there only while the mouse is on the bar or on the close button above it."""
         x, y = desktop.cursor()
         near = round(12 * self.unit) if self.over else 0
-        over = self.x - near <= x < self.x + self.wide + near and self.y - near <= y < self.y + self.high + near
+        cx, cy = self._close_at()
+        slack = round(15 * self.unit)
+        over = (self.x - near <= x < self.x + self.wide + near and self.y - near <= y < self.y + self.high + near) \
+            or (abs(x - cx) <= slack and abs(y - cy) <= slack)      # reaching up to the close button keeps it open
         if over:
             self.last_over = time.perf_counter()
         elif self.busy and time.perf_counter() - self.last_over < 0.5:
@@ -312,10 +321,10 @@ class App:
     def _go_home(self, place: tuple[int, int] | None = None) -> None:
         """The top centre of the screen, or where the user dragged it."""
         l, t, r, _ = desktop.monitor_rect(*desktop.cursor())
-        place = place or ((l + r - self.wide) // 2, t + round(14 * self.unit))
+        edge, top_edge = round(8 * self.unit), round(24 * self.unit)      # room above for the round close button
+        place = place or ((l + r - self.wide) // 2, t + top_edge)
         l, t, r, b = desktop.monitor_rect(place[0] + self.wide // 2, place[1] + self.high // 2)
-        edge = round(8 * self.unit)
-        self.x, self.y = min(max(place[0], l + edge), r - self.wide - edge), min(max(place[1], t + edge), b - self.high - edge)
+        self.x, self.y = min(max(place[0], l + edge), r - self.wide - edge), min(max(place[1], t + top_edge), b - self.high - edge)
         self.home, self.away = (self.x, self.y), False
         self._fit()
 
@@ -368,8 +377,9 @@ class App:
         px = lambda n: round(n * u)
         x, y, w, h = self.x, self.y, self.wide, self.high
         self.root.geometry(f"{w - 2 * px(7)}x{h - 2 * px(4)}+{x + px(7)}+{y + px(4)}")
-        hole = (x + w - px(6), y + px(3))                     # the middle of the round close button
-        self.closer.geometry(f"{px(11)}x{px(11)}+{hole[0] - px(5.5)}+{hole[1] - px(5.5)}")
+        cx, cy = self._close_at()                             # the round close button floats above the bar, not on it
+        side = px(11)
+        self.closer.geometry(f"{side}x{side}+{cx - side // 2}+{cy - side // 2}")
         left, top = x + (w - self.card_wide) // 2, y + h + px(8)
         screen = desktop.monitor_rect(x + w // 2, y + h // 2)
         if self.card_high and top + self.card_high > screen[3] and y - px(8) - self.card_high >= screen[1]:
@@ -388,8 +398,9 @@ class App:
         for (l, t, r, b), radius in shapes:
             c.fill((l - 1, t - 1, r + 1, b + 1), 0x3E3E3E, 255, radius + 1)
             c.fill((l, t, r, b), 0x585858, 255, radius)
-        for grow, colour in () if not self.over else ((px(9.5) + 1, 0x3A3A3A), (px(9.5), 0x585858)):
-            c.fill((hole[0] - grow, hole[1] - grow, hole[0] + grow, hole[1] + grow), colour, 255, grow)
+        # A dark disc with a brighter X, floating just above the bar: the square window sits inside the disc.
+        for grow, colour in () if not self.over else ((px(10), CLOSE_RING), (px(9), int(CLOSE_BG[1:], 16))):
+            c.fill((cx - grow, cy - grow, cx + grow, cy + grow), colour, 255, grow)
         c.show()
 
     def _save(self, **changes) -> None:
