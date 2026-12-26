@@ -1,3 +1,7 @@
+import json
+
+import pytest
+
 from zerodive import models
 from zerodive.models import Model, levels_of, nearest
 
@@ -44,3 +48,91 @@ def test_a_key_is_saved_without_touching_the_rest(monkeypatch, tmp_path):
             raise AssertionError(wrong)
         except ValueError:
             pass
+
+
+# --- replies that stop mid-plan, and hosts that refuse pictures ---------------------------------
+def _streaming(handler, spec="opencodego:deepseek-v4.1-flash-fast"):
+    import httpx
+    m = Model(spec, "")
+    m.http = httpx.Client(transport=httpx.MockTransport(handler))
+    return m
+
+
+def _sse(*items):
+    return "".join("data: " + (x if isinstance(x, str) else json.dumps(x)) + "\n\n" for x in items)
+
+
+def _answer(text=None, finish=None, done=True):
+    chunk = {"choices": [{"delta": {"content": text} if text else {}, "finish_reason": finish}]}
+    return _sse(chunk) + ("data: [DONE]\n\n" if done else "")
+
+
+def test_a_reply_that_stops_mid_plan_never_hands_over_the_half_written_line():
+    import httpx
+    partial = _sse({"choices": [{"delta": {"content": 'click "Save"\nclick 12'}, "finish_reason": None}]})   # no [DONE], no finish reason
+    m = _streaming(lambda request: httpx.Response(200, text=partial))
+    got = []
+    with pytest.raises(models.IncompleteReply):
+        for line in models.lines(m.stream("s", "hi")):
+            got.append(line)
+    assert got == ['click "Save"']                       # the complete line only; "click 12" stays unsent
+    assert issubclass(models.IncompleteReply, models.ModelError)
+
+
+@pytest.mark.parametrize("finish", ["max_tokens", "length"])
+def test_a_reply_cut_by_the_token_limit_is_incomplete_when_text_was_written(finish):
+    import httpx
+    m = _streaming(lambda request: httpx.Response(200, text=_answer("click 12", finish)))
+    with pytest.raises(models.IncompleteReply):
+        "".join(m.stream("s", "hi"))
+
+
+@pytest.mark.parametrize("body", [
+    _answer("done", "stop", True),                                                            # finish reason and [DONE]
+    _answer("done", "stop", False),                                                           # finish reason alone
+    _answer("done", None, True),                                                              # [DONE] alone
+    _sse({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]}),             # finish reason alone, no [DONE]
+])
+def test_a_reply_with_a_finish_or_done_marker_is_accepted(body):
+    import httpx
+    m = _streaming(lambda request: httpx.Response(200, text=body))
+    assert "".join(m.stream("s", "hi")) == "done"
+
+
+def test_a_reply_stopped_by_the_provider_says_so():
+    import httpx
+    m = _streaming(lambda request: httpx.Response(200, text=_answer("part", "content_filter")))
+    with pytest.raises(models.ModelError) as e:
+        "".join(m.stream("s", "hi"))
+    assert "stopped the reply (content_filter)" in str(e.value) and not isinstance(e.value, models.IncompleteReply)
+
+
+def test_a_host_that_refuses_pictures_gets_the_words_alone(monkeypatch):
+    import httpx
+    monkeypatch.setitem(models.CONFIG, "OPENROUTER_API_KEY", "x")
+    asked, broken = [], False
+
+    def handle(request):
+        nonlocal broken
+        content = json.loads(request.content)["messages"][1]["content"]
+        asked.append(content)
+        if broken or isinstance(content, list):
+            return httpx.Response(400, json={"error": {"message": "The worker rejected the request. Check its input and parameters."}})
+        return httpx.Response(200, text=_answer("look", "stop"))
+    m = _streaming(handle, "openrouter:deepseek/deepseek-v4.1-flash-1214")
+    m.vision = True
+    assert "".join(m.stream("s", "what now", "abcd")) == "look"
+    assert isinstance(asked[0], list) and asked[1:] == ["what now" + models.UNSENT] and not m.vision
+    broken = True                                            # refused without the picture too: then the picture was not the reason
+    m = _streaming(handle, "openrouter:deepseek/deepseek-v4.1-flash-1214")
+    m.vision = True
+    with pytest.raises(models.ModelError):
+        "".join(m.stream("s", "what now", "abcd"))
+    assert m.vision
+
+
+def test_when_an_error_names_the_picture_the_model_is_told_it_was_not_sent():
+    m = Model("opencodego:deepseek-v4.1-flash-fast", "")
+    body = {"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,x"}}]}]}
+    assert m._drop_unsupported("image input is not supported", body) is True
+    assert body["messages"][1]["content"] == "hi" + models.UNSENT and m.vision is False

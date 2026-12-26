@@ -314,3 +314,23 @@ def test_the_prompt_starts_with_the_first_action_and_plans_by_name():
     assert "put every step you are sure of in the same reply" in system
     text = agent_module.prompt_for("", "t", "", "", "Screen now:\nx", False)
     assert text.startswith("Task: t") and text.endswith("Your actions:")
+
+
+def test_a_cut_off_reply_runs_only_whole_lines_and_asks_for_the_rest(make):  # noqa: F811
+    from zerodive.models import IncompleteReply
+    a = make('done "ok"\n')
+    calls = {"n": 0}
+    real = a.model.stream
+
+    def stream(*args, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            yield 'click "Button 1"\nclick 2'          # the second line never gets its newline
+            raise IncompleteReply("the reply ended before the last command was complete")
+        yield from real(*args, **kw)
+    a.model.stream = stream
+    res = a.run("press button 1")
+    assert res.status == "done" and a.out.actions == 1 and len(a.out.history) == 1
+    assert calls["n"] == 2 and len(a.model.asked) == 1          # the wrapper answered the cut-off first turn itself
+    assert "the reply ended before the last command was complete" in a.model.asked[0][0]
+    assert "Only the recorded steps ran. Recheck the current state and send the next complete line only." in a.model.asked[0][0]

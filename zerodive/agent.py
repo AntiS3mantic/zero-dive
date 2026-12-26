@@ -12,8 +12,8 @@ from pathlib import Path
 from .eyes import ACTIONABLE, Eyes, Scene, changed_fraction, hides, labels, shrink, tells_nothing
 from .hands import Hands, Stopped
 from .live import SceneStream
-from .models import CONFIG, COORDS, ROOT, Model, ModelError, lines
-from .runner import Denied, Runner, View
+from .models import CONFIG, COORDS, ROOT, IncompleteReply, Model, ModelError, lines
+from .runner import Denied, Miss, Runner, View
 from .script import Action, BadLine, parse, place_named
 from .system import MAC, desktop
 
@@ -733,6 +733,8 @@ class Agent:
             stream = self.model.stream(system, text, image, earlier=earlier, think=think)
             try:
                 for line in lines(stream):
+                    if image and not self.model.vision:      # the picture was refused, so no position in it can be meant
+                        self.runner.view = self.runner.locate = None
                     self.hands.check()
                     if self.exact and not self._heard_exactly():
                         other = True         # the user said something else than the draft; nothing was done yet
@@ -842,6 +844,9 @@ class Agent:
                         note = (f"The last {blind} lines ran in an app that does not tell what they did, so the rest was held back. Look at the screenshot: "
                                 "is it as you meant? Correct what is wrong, then go on in small steps")
                         break
+            except IncompleteReply as e:
+                note = f"{e}. Only the recorded steps ran. Recheck the current state and send the next complete line only."
+                failed, settle = True, True
             finally:
                 stream.close()
             if other:
@@ -897,6 +902,9 @@ class Agent:
             f"Give the bounding box of: {what}\nReply with only: left,top -> right,bottom\nIf it is not in the picture, reply: none", data, 60, think=False))
         self.out.calls += 1
         model.timing = timing
+        if not model.vision:             # the picture was refused, and an answer without it is only a guess
+            self.runner.locate = None
+            raise Miss("this model gets no pictures at the moment, so it can only use what is on the list")
         n = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", text)]
         self._write(locate=what, reply=text[:80])
         if len(n) < 4:

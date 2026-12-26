@@ -140,6 +140,10 @@ class ModelError(Exception):
         self.status = status
 
 
+class IncompleteReply(ModelError):
+    """The stream stopped mid-plan. Discard any buffered line and observe again."""
+
+
 CONFIG: dict[str, str] = {}  # only what is in ZeroDive's own .env
 EARS: dict = {}              # who writes down speech, when that was chosen in the window: model, title
 CHOICE: dict = {}            # what was chosen in the window: model, effort, title, levels, vision, most
@@ -425,6 +429,9 @@ def _reason(problem: str) -> str:
         return problem
 
 
+UNSENT = "\n(The screenshot could not be sent, so you see only these words. Do not guess what a picture would show)"
+
+
 class Model:
     def __init__(self, spec: str = "", effort: str = "", known: dict | None = None):
         """`known` is what the provider's list says about this model: title, levels, vision, most."""
@@ -548,10 +555,11 @@ class Model:
                 content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + picture}})
         body = {"model": self.name, "stream": True, "max_tokens": max_tokens if quick else self._length(max_tokens), "stream_options": {"include_usage": True},
                 "messages": [self._system_message(system), {"role": "user", "content": content}]}
-        self.timing = t = Timing()
+        self.timing, unseen = Timing(), False
+        t = self.timing
         self._primed_system, self._primed_at = system, time.monotonic()      # a real request keeps the prompt cache warm too
         for attempt in range(4):
-            started, got_text, ended = time.perf_counter(), False, ""
+            started, got_text, ended, complete = time.perf_counter(), False, "", False
             last = attempt >= tries - 1
             try:
                 with self.http.stream("POST", self.url + "/chat/completions", json={**body, **(self.quick if quick else self.extra)}) as r:
@@ -565,6 +573,10 @@ class Model:
                         if r.status_code in (400, 422) and attempt < 3 and self._drop_unsupported(problem, body, max_tokens):
                             tries = max(tries, attempt + 2)
                             continue
+                        if r.status_code in (400, 422) and attempt < 3 and isinstance(body["messages"][1]["content"], list):
+                            # Some hosts refuse every picture without naming it as the reason. The words alone may still do.
+                            body["messages"][1]["content"], unseen, tries = text + UNSENT, True, max(tries, attempt + 2)
+                            continue
                         if r.status_code == 402 and "in-flight" in problem and not last:
                             self.sleep(0.5)          # little credit is left, and the speech is still being written down
                             continue
@@ -577,12 +589,15 @@ class Model:
                         if r.status_code == 429:
                             raise ModelError("The AI model is busy or its free limit is used up. Try again in a minute.", 429)
                         raise ModelError(f"{TITLES[self.provider]} answered {r.status_code}: {_reason(problem)}", r.status_code)
+                    if unseen:
+                        self.vision = False      # it was the picture, so no more of them
                     for line in r.iter_lines():
                         self.tick()              # thinking can take long, and Esc must work meanwhile
                         if not line.startswith("data:"):
                             continue
                         data = line[5:].strip()
                         if data == "[DONE]":
+                            complete = True
                             break
                         chunk = json.loads(data)
                         if chunk.get("error"):
@@ -598,7 +613,9 @@ class Model:
                         for choice in chunk.get("choices") or []:
                             delta = choice.get("delta") or {}
                             piece = delta.get("content")
-                            ended = choice.get("finish_reason") or ended
+                            ended = str(choice.get("finish_reason") or ended).lower()
+                            if ended == "max_tokens":
+                                ended = "length"
                             if not piece and (delta.get("reasoning") or delta.get("reasoning_content")):
                                 self.thinking = True
                             if piece:
@@ -613,6 +630,11 @@ class Model:
                         continue
                     if ended == "length" and not got_text:
                         raise ModelError("the model used up its whole reply on thinking. Choose a lower thinking effort")
+                    if got_text and (ended == "length" or not (complete or ended)):
+                        # Raising here prevents lines() from flushing a fragment as an action.
+                        raise IncompleteReply("the reply ended before the last command was complete")
+                    if ended in ("error", "content_filter", "safety", "tool_calls", "function_call", "refusal"):
+                        raise ModelError(f"the provider stopped the reply ({ended})")
                     return
             except httpx.HTTPError as e:
                 if got_text or last:  # never replay a half-run script
@@ -644,7 +666,7 @@ class Model:
             body["messages"][1]["content"] = [content[0], content[-1]]        # perhaps it takes only one picture
             return True
         if isinstance(content, list) and "image" in low:
-            body["messages"][1]["content"], self.vision = content[0]["text"], False      # it cannot see pictures
+            body["messages"][1]["content"], self.vision = content[0]["text"] + UNSENT, False      # it cannot see pictures
             return True
         if "max_completion_tokens" in low and "max_tokens" in body:
             body["max_completion_tokens"] = body.pop("max_tokens")

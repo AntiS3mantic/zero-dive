@@ -8,7 +8,7 @@ from test_goal import control, make  # noqa: F401 - make is a fixture
 from zerodive import runner as runner_module
 from zerodive.agent import prompt_for
 from zerodive.eyes import Scene
-from zerodive.runner import Denied, Result, Runner, View, hides
+from zerodive.runner import Denied, Miss, Result, Runner, View, hides
 from zerodive.script import parse
 
 BARE = [control(1, "button", "Minimize"), control(4, "button", "Close")]
@@ -113,3 +113,28 @@ def test_the_model_is_told_the_size_when_it_counts_pixels(make):  # noqa: F811
     a.model.scale = "px"
     a.run("what is this?")
     assert "1600 x 900 pixels" in a.model.asked[0][0] and isinstance(a.runner.view, View)
+
+
+def test_a_refused_picture_gives_no_places_to_click(make):  # noqa: F811
+    a = make("100,100 -> 200,200", controls=BARE)
+    window = SimpleNamespace(rect=(0, 0, 1000, 800))
+    a.eyes.scene, a.runner.locate, whole = (lambda: Scene(window, BARE)), a._locate, a.model.stream
+
+    def refused(*args, **more):
+        a.model.vision = False                # what Model does when only the words were accepted
+        yield from whole(*args, **more)
+    a.model.stream, a.out = refused, SimpleNamespace(calls=0)
+    with pytest.raises(Miss):
+        a._locate("Play")
+    assert a.runner.locate is None
+
+    b = make('click 500,500\n', 'done "ok"\n', controls=BARE)
+    views, whole_b = [], b.model.stream
+
+    def refused_b(*args, **more):
+        b.model.vision = False
+        yield from whole_b(*args, **more)
+    b.model.stream = refused_b
+    b.runner.run = lambda action: views.append(b.runner.view) or Result("fail", "no")
+    b.run("what is this?")
+    assert b.model.asked[0][1] and views == [None] and b.runner.locate is None
