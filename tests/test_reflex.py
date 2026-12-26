@@ -224,12 +224,13 @@ def test_it_gives_up_on_a_thing_that_does_nothing(play, monkeypatch):
 
 def test_it_steers_a_snake(play):
     wide, high, cell = 11, 8, 50
-    s = SimpleNamespace(body=[(3, 3), (2, 3)], way=(1, 0), on=False, last=time.perf_counter(), eaten=0, dead=0, apple=(8, 6))
+    s = SimpleNamespace(body=[(3, 3), (2, 3)], way=(1, 0), on=False, looks=0, eaten=0, dead=0, apple=(8, 6))
     apples = [(1, 1), (9, 2), (5, 5), (0, 7), (10, 0)]
 
     def step():
-        while s.on and time.perf_counter() - s.last > 0.12:
-            s.last += 0.12
+        """One cell further with every eighth look, so that a slow computer has as many looks for each as a quick one."""
+        s.looks += 1
+        if s.on and s.looks % 8 == 0:
             q = s.body[0][0] + s.way[0], s.body[0][1] + s.way[1]
             if not (0 <= q[0] < wide and 0 <= q[1] < high) or q in s.body:
                 s.dead, s.on, s.body, s.way = s.dead + 1, False, [(3, 3), (2, 3)], (1, 0)
@@ -254,7 +255,7 @@ def test_it_steers_a_snake(play):
         d = reflex.ARROWS[k]
         if d != (-s.way[0], -s.way[1]):
             if not s.on:
-                s.last = time.perf_counter()
+                s.looks = 0
             s.way, s.on = d, True
     r = play(paint, key=key)
     result = r.do_steer(parse("steer green -> red 5"))

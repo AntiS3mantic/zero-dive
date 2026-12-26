@@ -1,5 +1,6 @@
 """Rhythm games: finding the notes in painted frames, and pressing on time without a model."""
 import contextlib
+import threading
 import time
 from types import SimpleNamespace
 
@@ -78,17 +79,32 @@ def slowly(monkeypatch, cost):
 
 
 def test_quick_rings_are_found_when_learning_is_slower_than_the_game(monkeypatch):
-    """In real time: every look costs 30 ms more while it learns, and the rings close within 0.3 seconds."""
-    slowly(monkeypatch, 0.03)
+    """The rings close within 0.3 seconds, at 60 pictures a second, and it learns from one picture while two arrive. That is counted
+    and not timed: a slow computer would see too few pictures of such a short ring."""
+    learn, go, done = Rings._learn, threading.Semaphore(0), threading.Semaphore(0)
+
+    def one(self, *x):
+        go.acquire()
+        try:
+            learn(self, *x)
+        finally:
+            done.release()
+    monkeypatch.setattr(Rings, "_learn", one)
     notes = [(0.6 + 0.4 * k, 150 + 130 * (k % 5), 160 + 90 * (k % 4)) for k in range(10)]
-    eyes, pressed, start = Rings(apart=True), [], time.perf_counter()
-    while (t := time.perf_counter() - start) < 4.4:
+    eyes, pressed = Rings(apart=True), []
+    for k in range(264):
+        t = k / 60
         for n in eyes.feed(t, rings_at(t, [(due, x, y) for due, x, y in notes if t > due - 0.3])):
             if n.due <= t + 0.017:
                 n.done = True
                 pressed.append(n)
-        time.sleep(0.008)
+        if k % 2 and eyes.pupil and not eyes.pupil.speed:
+            go.release()
+            assert done.acquire(timeout=20)
+        elif eyes.pupil and eyes.pupil.speed:
+            eyes.pupil.thread.join(5)
     eyes.close()
+    go.release()                             # the thread can end
     late = [due for due, _, _ in notes if due > 2.5]
     assert sum(any(abs(n.due - due) < 0.05 for n in pressed) for due in late) >= len(late) - 1, [round(n.due, 2) for n in pressed]
 
