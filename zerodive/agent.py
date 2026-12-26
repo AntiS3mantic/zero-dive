@@ -218,6 +218,20 @@ def simple_command(task: str) -> tuple[str, str] | None:
     return verb, m[2]
 
 
+_NEXT = re.compile(r"[.,;:!?]*\s+(?:and|then|to|for|which|where|with)\b|[.,;:!?]+\s", re.I)
+
+
+def opens_first(words: str, paused: bool) -> str:
+    """The app that a request begins with opening, while the rest of it is still being spoken: "open Brave and se..." is "Brave".
+    The name must be over: other words follow that cannot belong to it, or the speaker paused."""
+    words = _POLITE.sub("", words.strip())
+    end = _NEXT.search(words)
+    if not end and not paused:
+        return ""                        # "open note..."
+    simple = simple_command(words[:end.start()] if end else words)
+    return simple[1] if simple and simple[0] == "open" else ""
+
+
 _QUESTION = re.compile(r"^(?:what|whats|which|who|whos|whose|whom|when|where|wheres|why|how|is|are|am|was|were|does|did|has|should|can|could|"
                        r"(?:do|have) (?:i|you|we|they|these|those|the|my|any)|tell me|let me know|explain|describe|summari[sz]e|translate|define|"
                        r"compare|calculate|work out|count|list|output|report|extract|analy[sz]e|recommend|suggest|(?:give|get|tell|show) me|i (?:want|need|would like) to know|"
@@ -422,6 +436,16 @@ class Outcome:
 
 
 @dataclass
+class Opened:
+    """An app that was opened while the user was still speaking."""
+    title: str
+    line: str                # 'open "Brave"'
+    note: str
+    hwnd: int
+    at: float
+
+
+@dataclass
 class Turn:
     task: str
     status: str
@@ -487,6 +511,28 @@ class Agent:
         self.goal, self.goal_state = "", ""      # what this chat is working on, in the model's words; it outlives a single request
 
     screen_reader = False                # the user hears the screen, see BLIND
+    _opened: Opened | None = None        # for the request that is still being spoken
+    OPENED_FOR = 30                      # seconds. A sentence is not longer than that
+
+    def open_early(self, title: str) -> None:
+        """The user has said "open Brave and ..." and goes on speaking. Have it in front by the time they finish. A window that is already open
+        is enough: only the whole request tells whether they want a new one."""
+        self._opened = None
+        if desktop.running_games() or desktop.self_elevated():
+            return
+        self.runner.steps.next_request()
+        self.runner.watch.start()
+        self.hands.arm()
+        try:
+            action = parse(f"{'focus' if self.runner.window_of(title) else 'open'} {json.dumps(title, ensure_ascii=False)}")
+            result = self.runner.run(action)
+        except (Stopped, Denied):
+            return
+        finally:
+            self.hands.disarm()
+        window = self.runner.window("")
+        if result.status == "ok" and window:
+            self._opened = Opened(title, action.raw, result.note, window.hwnd, time.perf_counter())
 
     # --- subtasks -------------------------------------------------------------------------
     def _plan(self, action: Action) -> None:
@@ -543,7 +589,14 @@ class Agent:
         self._set_task(task)
         self.runner.refused.clear()
         self.runner._last_click = None       # asked again, the same button may be clicked again
-        self.runner.steps.next_request()
+        if self._opened and time.perf_counter() - self._opened.at > self.OPENED_FOR:
+            self._opened = None
+        if self._opened:                     # a part of this request is done already, and "undo" takes back both
+            self.out.actions += 1
+            self.out.history.append(f"{self._opened.line}  -> ok: done while the user was still speaking, so do not open it again. {self._opened.note[:200]}")
+            self._write(action=self._opened.line, status="ok", note="while the user was still speaking")
+        else:
+            self.runner.steps.next_request()
         self.runner.watch.start()
         try:
             games = desktop.running_games()
@@ -572,6 +625,7 @@ class Agent:
             self.out.status, self.out.answer = "failed", str(e)
         finally:
             self.hands.disarm()
+            self._opened = None
             self.out.seconds = time.perf_counter() - self.start
             if self.out.answer not in (NO_REQUEST, NOT_MEANT):
                 self._last = self._words, time.perf_counter()
@@ -782,6 +836,10 @@ class Agent:
             return True
         if not (known if verb == "open" else what == "all" or self.runner.window(what)):
             return False
+        early = self._opened
+        if verb == "open" and early and known[0] == early.title and desktop.shown(early.hwnd) and desktop.activate(early.hwnd):
+            self.out.status, self.out.answer = "done", early.note
+            return True
         result = self._do(parse(f"{verb} {json.dumps(what, ensure_ascii=False)}"))
         if result.status != "ok":
             self._must_see = result.look

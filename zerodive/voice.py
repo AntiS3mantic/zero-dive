@@ -685,6 +685,8 @@ class Ear:
     PAUSE = 1.40                 # the same, when the words so far cannot be the whole sentence ("open the ...")
     EARLY = 0.45                 # start writing it down this early, so the text is ready when the silence is up
     LEAD, LONGEST, SHORTEST = 0.50, 25.0, 0.20
+    PEEK, BREATH = 0.35, 0.25    # `quick` listens in this often, and at a pause this short
+    PEEK_MOST = 8.0              # only the start of a request can be acted on while it is still being spoken
     JOIN = 2.0                   # speaking on this soon after a sentence makes it longer, unless ZeroDive already acts on it
 
     def __init__(self, heard, partial=lambda text: None, live: Live | None = None, public=None, careful: Careful | None = None,
@@ -697,6 +699,9 @@ class Ear:
         if not live and not self.careful:
             raise ValueError("no transcription model is set up. Right-click the bar to choose one")
         self.started = lambda: None      # somebody begins to speak
+        self.quick: OnPC | None = None   # writes down the words so far on this PC, again and again while the user speaks
+        self.peeked = lambda text, paused: False  # gets those words. True: that was all it needs of this sentence
+        self._peeker, self._peeking = ThreadPoolExecutor(1), None
         self.trouble = lambda problem: None       # nobody could write down what was said
         self.wrote = lambda **entry: None         # who wrote down what, for the log
         self._last: Sentence | None = None    # the sentence before this one
@@ -759,6 +764,7 @@ class Ear:
         if final and unfinished(text):
             self._more = (self._ticket, self._early_at)
         self._so_far(text)
+        self._tell_peek(self._ticket, text, final)
 
     def _so_far(self, text: str) -> None:
         over = self._over
@@ -775,8 +781,33 @@ class Ear:
             if real_time:
                 time.sleep(BLOCK / RATE)
 
+    def forget(self) -> None:
+        """What is being said right now is not wanted any more."""
+        self._blocks.put(None)
+
+    # --- the words so far -------------------------------------------------------------------
+    def _tell_peek(self, ticket: int, text: str | None, paused: bool) -> None:
+        """Only the first words of a new sentence count, and never ZeroDive's own voice."""
+        if text and ticket == self._ticket and not (self._peek_over or self._goes_on or self._over or self.saying):
+            if self.peeked(text, paused) and ticket == self._ticket:
+                self._peek_over = True
+
+    def _peek(self, quiet: float) -> None:
+        """The user is still speaking. Have the words so far written down on this PC, which takes a few hundredths of a second."""
+        length, paused = len(self._sound), quiet >= self.BREATH
+        if not quiet:
+            self._peek_paused = False
+        if (not self.quick or self.live or self._peek_over or self._goes_on or self._over or self.saying or length * BLOCK / RATE > self.PEEK_MOST
+                or self._peeking and not self._peeking.done()):
+            return
+        if paused and not self._peek_paused or not quiet and (length - self._peek_at) * BLOCK / RATE >= self.PEEK:
+            self._peek_at, self._peek_paused = length, paused
+            sound, ticket = np.concatenate(self._sound), self._ticket
+            self._peeking = self._peeker.submit(lambda: self._tell_peek(ticket, self.quick(sound, (), lambda: ticket == self._ticket), paused))
+
     # --- sentences ------------------------------------------------------------------------
     def _reset(self) -> None:
+        self._peek_at, self._peek_paused, self._peek_over = 0, False, False
         self.gate.reset()
         self._lead: deque = deque(maxlen=int(self.LEAD * RATE / BLOCK))
         self._sound: list[np.ndarray] = []
@@ -853,6 +884,7 @@ class Ear:
                     self._drop_line()    # a click or a cough
                     self._reset()
                 continue
+            self._peek(quiet)
             if quiet >= self.EARLY and self._early_at < 0:
                 self._early_at = length
                 if self.careful:
@@ -861,6 +893,8 @@ class Ear:
                         sound = np.concatenate([self._goes_on.sound, sound])
                     wanted = [True]
                     self._exact = (self._ticket, length, self._pool.submit(self.careful, sound, self._terms(), lambda: wanted[0]), wanted)
+                    # It hears names better than the quick one, and may answer while the user goes on after this pause.
+                    self._exact[2].add_done_callback(lambda done, ticket=self._ticket: self._tell_peek(ticket, done.result(), True))
                 if self.live:
                     self.live.pause(self._line)
             enough = self.PAUSE if self._more == (self._ticket, self._early_at) else self.QUIET

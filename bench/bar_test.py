@@ -1,4 +1,4 @@
-"""The bar under a real mouse and keyboard: speaker, typing, dragging, and the X that appears on hover. No microphone, no model."""
+"""The bar under a real mouse and keyboard: speaker, typing, dragging, and the X and stop buttons that appear on hover. No microphone, no model."""
 from __future__ import annotations
 
 import ctypes
@@ -89,6 +89,9 @@ def main() -> int:
 
                 def close(self):
                     self.on = False
+
+                def forget(self):
+                    pass
             app.ear, hands = Ear(), app.agent.hands
             under = (app.x + 60, app.y + app.high // 2)
             stopped = []
@@ -162,9 +165,11 @@ def main() -> int:
             app.ready.wait(15)
             move(app.x + app.wide / 2, app.y + app.high + 250 * u)
             check("no X while the mouse is elsewhere", not shown())
+            check("and no stop button", not app.button_stop.winfo_ismapped())
             click(*middle(app.button_sound))
             check("the speaker button turns the voice off", not app.speaker and '"speaker": false' in app_module.SETTINGS.read_text())
             check("the X appears on hover", shown())
+            check("and the stop button", app.button_stop.winfo_ismapped())
             click(*middle(app.button_sound))
             check("and on again", app.speaker)
             click(app.x + 90 * u, app.y + app.high / 2)
@@ -246,6 +251,24 @@ def main() -> int:
             check("also when said over the question", permission(say("Don't send, continue.", True)) == ["Don't send, continue."])
             check("a stray word changes nothing", permission(lambda: (say("Scrawny.")(), time.sleep(0.4), check("and is shown", "Scrawny" in app.permit_heard), press("button0"))) == [False])
             check("the question goes away", not app.card_high and not app.waiting)
+            ended = []
+
+            def long_task(_task, _during="", _exact=None, _spoken=False):
+                app.agent.hands.arm()
+                try:
+                    app.agent.hands.sleep(20)
+                except Exception as e:  # noqa: BLE001
+                    ended.append(str(e))
+                finally:
+                    app.agent.hands.disarm()
+                return Outcome("stopped", ended[-1] if ended else "nobody stopped it")
+            app.agent.run = long_task
+            app.ui.put(lambda: submit("Do something long."))
+            time.sleep(0.5)
+            move(app.x + 90 * u, app.y + app.high / 2)
+            click(*middle(app.button_stop))
+            time.sleep(0.3)
+            check("the stop button ends the task, and the bar stays", ended == ["you pressed stop"] and not app.busy and not app.closing and bool(user.IsWindowVisible(ctypes.c_void_p(app.hwnd))), str(ended))
             busy_checks()
             time.sleep(1.5)              # the X ends the main loop before this is over
         finally:
@@ -261,7 +284,7 @@ def main() -> int:
     check("the X closes ZeroDive", not forced and app.closing)
     user.SetCursorPos(*start)
     print(f"TOTAL {sum(checks)}/{len(checks)}")
-    return 0 if len(checks) == 41 and all(checks) else 1
+    return 0 if len(checks) == 44 and all(checks) else 1
 
 
 if __name__ == "__main__":

@@ -103,8 +103,17 @@ class Apps:
         finally:
             self._ready.set()
 
+    def exact(self, name: str, wait: float = 0) -> str:
+        """The title of the app with just this name, or "". "Chrome" is Google Chrome."""
+        want = norm(name)
+        if not want or not self._ready.wait(wait):
+            return ""
+        return next((title for full in (want, "google " + want, "microsoft " + want) for title in self._apps if norm(title) == full), "")
+
     def find(self, name: str, wait: float = 15) -> tuple[str, str] | None:
         self._ready.wait(wait)
+        if title := self.exact(name):            # not Chrome Remote Desktop
+            return title, self._apps[title]
         want = norm(name)
         if not want:
             return None
@@ -1576,6 +1585,12 @@ class Runner(Reflex):
                 if match(win):
                     return win
         return None
+
+    def window_of(self, app: str) -> desktop.Window | None:
+        """An open window of this app itself, not of another one with that word in its title."""
+        win, want = self.window(app), norm(app)
+        own = win and (norm(win.title) == want or norm(win.title).endswith("- " + want) or win.exe.lower().removesuffix(".exe").replace(" ", "") == want.replace(" ", ""))
+        return win if own else None
 
     @staticmethod
     def _no_window() -> Result:
