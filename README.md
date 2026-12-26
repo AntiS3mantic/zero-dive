@@ -221,7 +221,7 @@ ZeroDive checks for changes on your computer. By default, it asks the operating 
 
 ## Safety and privacy
 
-- It asks before things like Send, Delete, Pay, Install or Submit, and before typing into a command window. It recognises these by words and app names, so it can miss some.
+- It asks before things like Send, Delete, Pay, Install or Submit, and before typing into a command window. It recognises these by words and app names, in English and for the most common buttons in several other languages, so it can miss some.
 - Names and contents of controls in the front window, titles of other open windows and sometimes a screenshot of the front window go to the model provider you choose. Your speech goes to the transcription service you choose, or stays on your PC when you choose none.
 - Screenshots and sound are never saved on your PC. `logs/` does keep a text record of what you said and what it did.
 - Keys you add are kept in `.env` on your PC.

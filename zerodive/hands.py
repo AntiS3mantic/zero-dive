@@ -43,6 +43,7 @@ class Hands:
         self._lock = threading.RLock()   # held while ZeroDive itself uses the mouse buttons
         self._front = 0                  # the window in front before the user clicked
         self._lost = 0                   # the window to bring back after that click
+        self._same_app = False           # also when the user went to another window of the same program
         self.meddled = False             # the user clicked or typed since ZeroDive last looked, so the screen may be another one
         self.sent = 0                    # clicks and keys sent so far; moving the mouse alone does not count
         self.waited = 0.0                # seconds spent waiting for the user to let go
@@ -183,6 +184,11 @@ class Hands:
         """True if a mouse button is down, or was since the last look."""
         return keys.buttons_down()
 
+    def go_back_to(self, window: int, even_same_app: bool = False) -> None:
+        """The user went to another window during a long wait, perhaps without a click. The next step returns to this one."""
+        with self._lock:
+            self._lost, self._same_app = window, even_same_app
+
     def regain(self) -> None:
         """If the user clicked into another program meanwhile, go back to the window ZeroDive was working in."""
         self._resting = None
@@ -195,9 +201,9 @@ class Hands:
             self.sleep(0.02)
         front = desktop.foreground()
         if front != lost and desktop.shown(lost) and not desktop.minimized(lost) \
-                and (not front or desktop.pid_of(front) != desktop.pid_of(lost)):
+                and (not front or self._same_app or desktop.pid_of(front) != desktop.pid_of(lost)):
             desktop.activate(lost)
-        self._lost = 0
+        self._lost, self._same_app = 0, False
 
     def _still_typing(self) -> None:
         self.check()

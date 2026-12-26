@@ -6,11 +6,19 @@ from dataclasses import dataclass, field
 
 VERBS = {"open", "focus", "close", "minimize", "maximize", "click", "doubleclick", "rightclick", "type", "press", "scroll", "drag", "turn", "hover", "wait",
          "expect", "mark", "draw", "write", "erase", "undo", "look", "goal", "say", "ask", "ignore", "done",
-         "catch", "hold", "set", "watch", "read", "steer", "think", "arrange", "slide", "pairs", "follow", "rhythm"}
-ALIASES = {"dblclick": "doubleclick", "double_click": "doubleclick", "right_click": "rightclick", "key": "press",
+         "catch", "hold", "set", "watch", "read", "steer", "think", "arrange", "slide", "pairs", "follow", "rhythm", "files", "show", "todo", "finished"}
+ALIASES = {"findfile": "files", "find": "files", "dblclick": "doubleclick", "double_click": "doubleclick", "right_click": "rightclick", "key": "press",
            "hotkey": "press", "launch": "open", "activate": "focus", "screenshot": "look", "answer": "done",
            "finish": "done", "point": "mark", "sketch": "draw", "clear": "erase", "minimise": "minimize", "maximise": "maximize", "quit": "close",
            "exit": "close", "move": "hover", "mousemove": "hover", "longpress": "hold", "chase": "catch", "select": "set", "choose": "set", "record": "watch", "sort": "arrange", "reorder": "arrange"}
+
+
+def _seconds(words: str) -> int:
+    """"90", "90 s" or "10 min", at most an hour. 0: nothing was said."""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(m(?:in(?:ute)?s?)?\b)?", words, re.I)
+    return int(min(float(m[1]) * (60 if m[2] else 1), 3600)) if m else 0
+
+
 # What a painted thing may be called: click "red circle", catch blue squares 12
 THING = re.compile(r"(?:the |a |every |all )*(?:(?:moving|small|big|bright) )*(red|orange|yellow|green|cyan|blue|purple|violet|pink|magenta|brown|black|gr[ae]y)"
                    r"(?:[ -](circle|disc|disk|ball|dot|box|square|rectangle|shape|thing|one|blob|button|area|field|apple|snake|target)s?)?", re.I)
@@ -172,6 +180,33 @@ def _drawing(verb: str, rest: str, raw: str) -> Action:
                   colour=colour, size=size, points=tuple(points) if shape == "path" else ())
 
 
+_TALKS = re.compile(r'^\s*(?:show|say|done)\s*:?\s*"', re.I)
+
+
+def whole(found):
+    """A text for the user may go over several lines, although one was asked for: put them together again. It ends with a quote mark
+    before the next action, because a line in the middle can end with one too."""
+    text = ""
+    closed = lambda: re.search(r'(?<!\\)"$', text) and text.count('"') > 1
+    for line in found:
+        if text:
+            head = re.match(r"\s*(\w+)", line)
+            if not closed() or line.strip() and not (head and head[1] == head[1].lower() and ALIASES.get(head[1], head[1]) in VERBS):
+                text += "\\n" + line.rstrip()
+                continue
+            yield text
+            text = ""
+        if _TALKS.match(line):
+            text = line.rstrip()
+            if closed() and re.match(r"\s*done", line, re.I):      # nothing comes after it
+                yield text
+                text = ""
+        else:
+            yield line
+    if text:
+        yield text if closed() else text + '"'
+
+
 def parse(line: str) -> Action | None:
     """Returns None for blank lines and chatter such as code fences."""
     raw = line.strip()
@@ -189,8 +224,18 @@ def parse(line: str) -> Action | None:
         return _drawing(verb, rest, raw)
     tokens = _tokens(rest)
 
-    if verb in ("goal", "say", "ask", "done", "open", "focus"):
+    if verb == "todo":                       # todo "export the users" "export the menus"
+        parts = tuple(str(t[1]).strip() for t in tokens if t[0] == "str" and str(t[1]).strip())
+        return Action(verb, words=parts, raw=raw)
+    if verb == "finished":                   # finished 1 | finished 1 2
+        numbers = tuple(re.findall(r"\d+", rest))
+        if not numbers:
+            raise BadLine("finished needs the number of the subtask")
+        return Action(verb, words=numbers, raw=raw)
+    if verb in ("goal", "say", "ask", "done", "open", "focus", "show"):
         words = tokens[0][1] if len(tokens) == 1 and tokens[0][0] == "str" else rest.strip().strip('"')
+        if verb in ("show", "say", "done") and not (len(tokens) == 1 and tokens[0][0] == "str"):       # quotes inside the text
+            words = _unescape(str(words))
         if verb != "done" and not words:
             raise BadLine(f"{verb} needs text")
         return Action(verb, text=str(words), raw=raw)
@@ -334,12 +379,21 @@ def parse(line: str) -> Action | None:
         while any(t[0] in ("id", "point", "str") for t in tokens):       # drag 10,20 -> 90,20 -> 90,80: around corners, without letting go
             stops.append(_target(tokens, verb))
         return Action(verb, target=stops[0], target2=stops[-1], more=tuple(stops[1:-1]), raw=raw)
+    if verb == "files":                      # files "invoice march" | files
+        return Action(verb, text=next((t[1] for t in tokens if t[0] == "str"), rest.strip().strip('"')), raw=raw)
+    if verb == "wait" and re.match(r"(?:for )?(?:the )?(?:\w+ )?downloads?\b", rest, re.I):       # wait download 90
+        return Action(verb, words=("download",), amount=_seconds(rest), raw=raw)
+    if verb == "wait" and re.match(r"(?:for |until )?(?:it |the |is |to )*(?:finish(?:ed)?|done|over|ready|progress|timer|countdown)\b", rest, re.I):
+        about = next((t[1] for t in tokens if t[0] == "str"), "")        # wait finish | wait finish "report.zip" 10 min
+        return Action(verb, text=about, words=("finish",), amount=_seconds(re.sub(r'"[^"]*"', "", rest)), raw=raw)
     if verb == "wait":
         if tokens and tokens[0][0] == "str":
             longest = next((int(t[1]) for t in tokens[1:] if t[0] == "word" and t[1].isdigit()), 0)   # wait "Finished" 30
             return Action(verb, text=tokens[0][1], amount=min(longest, 120), raw=raw)
         number = re.search(r"\d+(?:\.\d+)?", rest)
         value = float(number.group()) if number else 500
+        if number and re.match(r"\s*(?:s|sec|seconds?|m|mins?|minutes?)\b", rest[number.end():], re.I):       # wait 45s
+            return Action(verb, amount=int(min(_seconds(rest), 600) * 1000) or int(value * 1000), raw=raw)
         ms = value * 1000 if value <= 20 and "ms" not in rest else value
         return Action(verb, amount=int(min(ms, 20000)), raw=raw)
     # expect window "Save As" | expect gone "Loading" | expect #3 = "text" | expect "Saved"

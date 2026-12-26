@@ -50,6 +50,12 @@ def main() -> int:
         button(False)
         time.sleep(0.25)
 
+    def keys(text):
+        for ch in text:
+            user.keybd_event(ord(ch), 0, 0, 0)
+            user.keybd_event(ord(ch), 0, 2, 0)
+            time.sleep(0.02)
+
     def middle(widget):
         return widget.winfo_rootx() + widget.winfo_width() / 2, widget.winfo_rooty() + widget.winfo_height() / 2
 
@@ -121,6 +127,18 @@ def main() -> int:
             click(*middle(app.button_mic))
             check("busy: and back", app.busy and app.ear.on)
             check("busy: the program in front keeps the keyboard", win32.foreground() == box.hwnd)
+            click(app.x + 90 * u, app.y + app.high / 2)       # the user types in the bar while ZeroDive types elsewhere
+            written = read("text")
+            check("busy: a click in the bar brings the keyboard there", win32.foreground() == app.hwnd and app.typing > 0)
+            keys("ZZZZ ZZZZ")
+            time.sleep(1.5)
+            check("busy: what the user types is in the bar and not in the program", app.entry.get().lower() == "zzzz zzzz" and "z" not in read("text").lower(), f"{app.entry.get()!r}")
+            check("busy: ZeroDive waits meanwhile", len(read("text")) - len(written) < 6, f"{len(written)} -> {len(read('text'))}")
+            keys("\x1b")
+            time.sleep(0.3)
+            keys("\x1b")
+            time.sleep(0.4)
+            check("busy: Esc clears the bar, then gives the keyboard back", not app.entry.get() and not app.typing and win32.foreground() == box.hwnd and not stopped, str(stopped))
             rest = middle(app.button_sound)
             move(*rest)                                       # the user waits with the pointer on the bar
             end = time.perf_counter() + 25
@@ -158,6 +176,14 @@ def main() -> int:
             user.keybd_event(13, 0, 2, 0)
             time.sleep(0.3)
             check("a click in the bar lets you type", [a.lower() for a in asked] == ["hello"], str(asked))
+            low = app.high
+            click(app.x + 90 * u, app.y + app.high / 2)
+            keys("THIS IS A MUCH LONGER REQUEST THAT DOES NOT FIT INTO ONE LINE OF THE BAR AT ALL")
+            time.sleep(0.2)
+            check("the bar grows with a long text", app.high >= low + 2 * app.line, f"{low} -> {app.high}")
+            keys("\r")
+            time.sleep(0.3)
+            check("and shrinks when it is sent", app.high == low and asked[-1].lower().endswith("bar at all") and "\n" not in asked[-1], asked[-1])
             before = (app.x, app.y)
             move(app.x + 90 * u, app.y + app.high / 2)
             button(True)
@@ -235,7 +261,7 @@ def main() -> int:
     check("the X closes ZeroDive", not forced and app.closing)
     user.SetCursorPos(*start)
     print(f"TOTAL {sum(checks)}/{len(checks)}")
-    return 0 if len(checks) == 35 and all(checks) else 1
+    return 0 if len(checks) == 41 and all(checks) else 1
 
 
 if __name__ == "__main__":

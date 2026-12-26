@@ -202,8 +202,9 @@ def test_waiting_ends_when_the_screen_stands_still(monkeypatch):
     monkeypatch.setattr(module.desktop, "frame_rect", lambda h: (0, 0, 10, 10))
     moving = [False]
     thumb = lambda self, rect: np.full((4, 4, 3), int(clock[0] * 100) * 30 % 250 if moving[0] else 0, "int16")
-    r.eyes = type("E", (), {"scene": lambda self: Scene(None, []), "screen": type("S", (), {"thumb": thumb})()})()
-    r.hands = type("H", (), {"sleep": lambda self, s: clock.__setitem__(0, clock[0] + s)})()
+    r.eyes = type("E", (), {"scene": lambda self, hwnd=0: Scene(None, []), "screen": type("S", (), {"thumb": thumb})()})()
+    r.on_timer = lambda left, what: None
+    r.hands = type("H", (), {"meddled": False, "sleep": lambda self, s: clock.__setitem__(0, clock[0] + s)})()
     result = r.do_wait(parse('wait "LOCATE" 10'))
     assert result.status == "fail" and clock[0] < 3
     clock[0] = 0

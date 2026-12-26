@@ -9,7 +9,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .allow import EVERY_TIME, Allowed, kinds
+from .allow import EVERY_TIME, Allowed, kinds, foreign
+from .files import Downloads, find, size
+from .timer import Timer, spell
 from .eyes import ACTIONABLE, Control, Eyes, Scene, changed_fraction, hides, labels, nearest_dot
 from .hands import Hands, InputBlocked, Interrupted
 from .overlay import Drawing, Overlay, edge_point
@@ -69,6 +71,8 @@ CONSOLES = {"windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "con
             "terminal", "iterm", "iterm2", "warp", "ghostty", "kitty", "alacritty", "wezterm", "hyper"}
 
 
+LOADS = re.compile(r"(?:(?:page |still )?loading|please wait|just a moment|正在加载|加载中|正在載入|載入中|読み込み中|로딩 ?중|불러오는 중|cargando|chargement(?: en cours)?|wird geladen|lädt|carregando|"
+                   r"caricamento|загрузка)(?: (?:data|page))?[\s.…,，]*(?:please wait|请稍候|请稍等)?[\s.…]*", re.I)
 CHATS = re.compile(r"whatsapp|telegram|discord|slack|teams|signal|messenger|instagram|gmail|outlook|mail|messages|"
                    r"linkedin|\bx\b|twitter|reddit|snapchat", re.I)
 REACTIVE = ("button", "link", "menuitem", "checkbox", "radio", "tab", "listitem", "treeitem", "combobox", "header")
@@ -202,6 +206,10 @@ class Runner(Reflex):
         self.confirm = confirm or (lambda text: desktop.ask_user(text))
         self.log = log or (lambda *_: None)
         self.apps = Apps()
+        self.downloads = Downloads()
+        self.on_timer = lambda left, what: None      # tells the user what is waited for, and how long that will take
+        self._waited = False             # for a download, and nothing was done since
+        self._forever: set[str] = set()  # texts that say a page is loading, and never go away
         self.seen: Scene | None = None   # what the model was shown when it wrote its lines
         self.view: View | None = None
         self._last_click: tuple | None = None
@@ -249,6 +257,8 @@ class Runner(Reflex):
             finally:
                 self.watch.typing_in = 0
             break
+        if action.verb == "wait":
+            self.on_timer(None, "")
         if was is not None:
             self.steps.after(action, was, result, self.hands.sent != first)
         if action.verb not in ("expect", "wait"):
@@ -682,7 +692,7 @@ class Runner(Reflex):
         self.hands.arm()
 
     def _guard(self, what: str, label: str) -> None:
-        if RISKY.search(label):
+        if RISKY.search(label) or foreign(label):
             if re.search(r"don.?t save|discard", label, re.I) and _NOT_SAVED.search(self.task.replace("\u2019", "'")):
                 return                       # the user has just said so
             front = desktop.foreground()
@@ -725,8 +735,25 @@ class Runner(Reflex):
                                    and (win.cls == "#32770" or "address" in f.name.lower()))
 
     # --- actions --------------------------------------------------------------------------
-    def _click(self, action: Action, button: str = "left", count: int = 1) -> Result:
+    def _busy(self, scene: Scene) -> set[str]:
+        return {c.name for c in scene.controls if len(c.name) < 24 and LOADS.fullmatch(c.name.strip())} - self._forever
+
+    def _loaded(self) -> None:
+        """While a page says that it is loading, its buttons are often still the old ones, and a click on them is lost."""
+        self._waited = False
+        busy = self._busy
+        end = time.perf_counter() + (2 if self.hurry else 10)
+        there = busy(self.eyes.scene())
+        while there:
+            if time.perf_counter() > end:
+                self._forever |= there
+                return
+            self.hands.sleep(0.08)
+            there = busy(self.eyes.scene())
+
+    def _click(self, action: Action, button: str = "left", count: int = 1, again: bool = True) -> Result:
         self._ready()
+        self._loaded()
         a = action.target
         x, y, control, scene = self._place(a)
         label = control.name if control else ""
@@ -743,6 +770,8 @@ class Runner(Reflex):
         self._flash(control, x, y)
         (self.hands.move if self.hurry else self.hands.glide)(x, y)
         self.hands.sleep(0.03)  # let the hover highlight settle so it does not count as proof
+        if again and control and not self.hurry and self._busy(self.eyes.scene()):
+            return self._click(action, button, count, False)       # the page began to load just now, and what was to be clicked is still the old one
         picture = self._picture(scene, (x, y))
         result = self._react(scene, picture, lambda: self.hands.click(x, y, button, count))
         if result.status == "fail" and control and control.role in TEXT_FIELDS and control.focused:
@@ -1237,14 +1266,154 @@ class Runner(Reflex):
         result = self._react(scene, picture, go)
         return Result("fail", "nothing moved; there is no map in the middle of this window") if result.status == "fail" else Result("ok", f"turned {a.text}")
 
+    # --- waiting for something that takes its time ----------------------------------------
+    def _mine(self) -> tuple[int, str, set[int]]:
+        """The window ZeroDive works in, its title, and all that are open: the user may go elsewhere during a long wait."""
+        own, now = desktop.foreground(), desktop.windows()
+        if own and desktop.pid_of(own) in desktop.OWN_PIDS:
+            own = next((x.hwnd for x in now), 0)
+        return own, self._plain_title(own), {x.hwnd for x in now}
+
+    @staticmethod
+    def _plain_title(hwnd: int) -> str:
+        return re.sub(r"[\d.,:%]+", "#", desktop.title(hwnd)) if hwnd else ""
+
+    def _there(self, own: int) -> Scene:
+        """What our window shows, also while the user is in another one."""
+        return self.eyes.scene(hwnd=own if self.hands.meddled and own and desktop.exists(own) else 0)
+
+    def _nap(self, seconds: float, a: Action) -> str:
+        """Until it is time to look again. Returns what came up meanwhile; what the user opens themselves is no news."""
+        end = time.perf_counter() + seconds
+        while (left := end - time.perf_counter()) > 0:
+            self.hands.sleep(min(left, 0.4))
+            up = "" if self.hands.meddled else self.watch.check(a, not self.hurry)
+            if up:
+                return up
+        return ""
+
+    def _come_back(self, mine: tuple[int, str, set[int]]) -> str:
+        """After a wait. The next step lets the user finish and then goes back to our window. Returns what the model should know."""
+        self.on_timer(None, "")
+        own, title, before = mine
+        if not self.hands.meddled or not own:
+            return ""
+        front = desktop.foreground()
+        if front != own and desktop.exists(own):
+            self.hands.go_back_to(own, front in before)
+        if not desktop.exists(own):
+            return " The user has used the computer meanwhile, and the window you worked in is closed."
+        if desktop.minimized(own):
+            return f' The user has used the computer meanwhile and put your window away: focus "{desktop.title(own)[:60]}" brings it back.'
+        return " The user has used the computer meanwhile, so look at what is there now and go on with the task."
+
+    def _wait_finish(self, a: Action) -> Result:
+        """Until a progress bar, a countdown or a "please wait" is over. It estimates how long that takes, looks again then, and goes on."""
+        mine = self._mine()
+        own, title, _ = mine
+        timer, start = Timer(a.text), time.perf_counter()
+        timer.moved, seen, quiet = start, "", 0
+
+        def end(status: str, note: str) -> Result:
+            left = self._come_back(mine)
+            return Result(status, note + "." + left, look=status == "fail", after="picture" if hides(self._there(own)) else "list", tell=f"{note}.{left}" if status == "ok" else "")
+        while True:
+            scene, now = self._there(own), time.perf_counter()
+            if own and not desktop.exists(own):
+                return end("ok", f'the window "{title[:60]}" has closed' + (f', which showed "{seen}"' if seen else ""))
+            waited = now - start
+            on, left, what = False, None, ""
+            if scene.readable:
+                timer.see(scene.controls, now)
+                on, left, what = timer.running(now)
+            if on or not scene.readable:
+                seen, quiet = what or seen, 0
+            else:
+                quiet += 1
+            if not on and scene.readable:
+                if self.hands.meddled and self._plain_title(own) != title:
+                    return end("fail", f'the user opened something else in this window ("{desktop.title(own)[:60]}" now, "{title[:60]}" before), so it cannot be told whether it is finished')
+                if seen and quiet >= 3:
+                    return end("ok", f'finished after {spell(waited)}: "{seen}" is over')
+                if not seen and waited > 4:
+                    return end("fail", "nothing here shows a progress bar, a countdown or a word such as loading. If something is running all the same, "
+                               'write wait "words that come at the end" 60, or wait 30s and then look')
+            if waited > (a.amount or 1800):
+                return end("fail", f'still not finished after {spell(waited)}: "{seen}"')
+            if seen and now - timer.moved > (180 if left is not None or any(k[0] == "part" for k in timer.here) else 300):
+                return end("fail", f'"{seen}" has not moved for {spell(now - timer.moved)}. Look whether it is stuck or asks something')
+            self.on_timer(left, seen)
+            nap = timer.next_look(left, waited) if on else 0.4
+            up = self._nap(min(nap, max((a.amount or 1800) - waited, 0.1)), a)
+            if up:
+                return Result("fail", f"not finished yet. {up}", look=True)
+
+    def _wait_download(self, a: Action) -> Result:
+        """Until a file has arrived and nothing is on its way any more."""
+        mine = self._mine()
+        start = moved = time.perf_counter()
+        page, size_before, busy = Timer(), None, start
+
+        def fail(note: str, look: bool) -> Result:
+            return Result("fail", note + self._come_back(mine), look=look)
+        while True:
+            done, coming = self.downloads.news()
+            if self.downloads.fresh() and not coming:
+                self._waited = False
+                return Result("ok", f"downloaded: {self.downloads.tell(only_fresh=True)}" + self._come_back(mine), proves=True)
+            now = time.perf_counter()
+            if coming:                       # as long as it grows, it is worth waiting for
+                arrived = self.downloads.arrived()
+                if arrived != size_before:
+                    size_before, moved = arrived, now
+                if now - moved > 90 or a.amount and now - start > a.amount:
+                    return fail(f"not finished yet: {self.downloads.tell()}" + (", and it has not grown for 90 seconds" if now - moved > 90 else "") + ". Wait again if it needs longer", True)
+                self.on_timer(None, "downloading " + size(arrived))
+            else:
+                scene = self._there(mine[0])
+                if scene.readable:
+                    page.see(scene.controls, now)
+                on, left, what = page.running(now)
+                if on:                       # the page says that it still prepares the file
+                    busy = now
+                    self.on_timer(left, what)
+                longest = a.amount or 600
+                # The first time only briefly when the page is not busy: often it still asks something.
+                if now - start > longest or now - busy > (min(longest, 60) if self._waited else 6):
+                    again, self._waited = self._waited, True
+                    return fail(f"no {'other ' if done else ''}new file has come into {self.downloads.place}. " + ("The browser may save elsewhere: its own list of downloads tells (ctrl+j)" if again else
+                                "If the page still asks something, such as a format or OK, answer that. If it is preparing the file, write wait download again: then it waits longer"), again)
+            up = self._nap(0.3 if now - start < 20 else 1, a)
+            if up:
+                return Result("fail", f"no file has come yet. {up}", look=True)
+
+    def do_files(self, a: Action) -> Result:
+        found = find(a.text)
+        if not found:
+            return Result("fail", f'no file or folder with "{a.text[:80]}" in its name in Desktop, Documents, Downloads or Pictures. Try fewer words')
+        lines = [f'{path}   ({"folder" if n < 0 else size(n)}, changed {time.strftime("%Y-%m-%d %H:%M", time.localtime(t))})' for path, n, t in found]
+        return Result("ok", f"found {len(found)}", after="list", tell="Files found, the latest first. Open one with open \"its full path\":\n" + "\n".join(lines))
+
     def do_wait(self, a: Action) -> Result:
+        if a.words == ("download",):
+            return self._wait_download(a)
+        if a.words == ("finish",):
+            return self._wait_finish(a)
+        mine = self._mine()
+        if not a.text and a.amount >= 5000:  # so long that the screen may be another one: look again before anything else is done
+            self.on_timer(a.amount / 1000, "")
+            up = self._nap(a.amount / 1000, a)
+            if up:
+                return Result("fail", f"the wait was cut short. {up}", look=True)
+            note = f"waited {a.amount // 1000} s." + self._come_back(mine)
+            return Result("ok", note, after="picture" if hides(self.eyes.scene()) else "list", tell=note + " This is the screen now")
         if not a.text:
             self.hands.sleep(a.amount / 1000)
             return Result("ok", f"waited {a.amount} ms")
         longest = min(a.amount or 8, 2 if self.hurry else 120)
         # On a screen that stands still, a word that is not there will hardly come. Better to look than to wait.
         old = {c.name for c in self.eyes.scene().controls}
-        return self._until(lambda s: self._has_text(s, a.text) or self._says_so(s, a.text, old), longest, f'"{a.text}" appeared', f'"{a.text}" did not appear', self.STILL if longest < 60 else 0, a)
+        return self._until(lambda s: self._has_text(s, a.text) or self._says_so(s, a.text, old), longest, f'"{a.text}" appeared', f'"{a.text}" did not appear', self.STILL if longest < 60 else 0, a, mine)
 
     @staticmethod
     def _says_so(scene: Scene, text: str, old: set[str]) -> bool:
@@ -1259,8 +1428,10 @@ class Runner(Reflex):
         return any(want in norm(c.name) or want in norm(c.value) for c in scene.controls) or \
             bool(scene.window and want in norm(scene.window.title))
 
-    def _until(self, test, timeout: float, good: str, bad: str, still: float = 0, watched: Action | None = None) -> Result:
-        """`still`: give up early when nothing on the screen has moved for so many seconds. `watched`: also when something unexpected came up."""
+    def _until(self, test, timeout: float, good: str, bad: str, still: float = 0, watched: Action | None = None, mine: tuple | None = None) -> Result:
+        """`still`: give up early when nothing on the screen has moved for so many seconds. `watched`: also when something unexpected came up.
+        `mine`: the window to look at, also while the user is in another one."""
+        back = lambda: self._come_back(mine) if mine else ""
         looked = time.perf_counter()
         end = time.perf_counter() + timeout
         window = desktop.foreground() if still else 0
@@ -1273,16 +1444,16 @@ class Runner(Reflex):
                     last, moved, window = now, time.perf_counter(), desktop.foreground()
                 elif time.perf_counter() - moved > still:
                     return Result("fail", bad + f", and nothing has moved for {still:g} seconds")
-            scene = self.eyes.scene()
+            scene = self._there(mine[0]) if mine else self.eyes.scene()
             if scene.readable and test(scene):
-                return Result("ok", good)
-            if watched and time.perf_counter() - looked > 0.25:
+                return Result("ok", good + back())
+            if watched and time.perf_counter() - looked > 0.25 and not (mine and self.hands.meddled):
                 up = self.watch.check(watched, not self.hurry)
                 if up:
                     return Result("fail", f"{bad}. {up}", look=True)
                 looked = time.perf_counter()
             if time.perf_counter() > end:
-                return Result("fail", bad)
+                return Result("fail", bad + back())
             self.hands.sleep(0.05)
 
     def holds(self, a: Action, scene: Scene) -> bool:

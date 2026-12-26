@@ -17,6 +17,7 @@ import numpy as np
 from .system import MAC, desktop
 
 ROLES = {
+    50012: "progress",
     50000: "button", 50002: "checkbox", 50003: "combobox", 50004: "edit", 50005: "link", 50006: "image",
     50007: "listitem", 50008: "list", 50009: "menu", 50011: "menuitem", 50013: "radio", 50015: "slider",
     50016: "spinner", 50018: "tabs", 50019: "tab", 50020: "text", 50023: "tree", 50024: "treeitem",
@@ -120,7 +121,7 @@ def labels(controls: list[Control]) -> dict[int, str]:
 
 
 # --- reader process ---------------------------------------------------------------------------
-_PROPS = (30000, 30001, 30003, 30005, 30008, 30010, 30011, 30019, 30022, 30045, 30070, 30079, 30086)
+_PROPS = (30000, 30001, 30003, 30005, 30008, 30010, 30011, 30019, 30022, 30045, 30047, 30050, 30070, 30079, 30086)
 
 
 def _reader(conn) -> None:
@@ -168,8 +169,11 @@ def _reader(conn) -> None:
                 state = (state + " selected").strip()
             if exp in (0, 1) and role in ("combobox", "menuitem", "treeitem", "button"):
                 state = (state + (" expanded" if exp else " collapsed")).strip()
+            value = "(password)" if get(el, 30019) else str(get(el, 30045, "") or "")
+            if role == "progress" and "%" not in value and get(el, 30050):       # a bar, and how far it is
+                value = f"{100 * (get(el, 30047) or 0) / get(el, 30050):.0f}%"
             out.append(dict(role=role, name=(el.CachedName or "").strip(), rect=(r.left, r.top, r.right, r.bottom),
-                            value="(password)" if get(el, 30019) else str(get(el, 30045, "") or ""), state=state, enabled=bool(el.CachedIsEnabled),
+                            value=value, state=state, enabled=bool(el.CachedIsEnabled),
                             focused=bool(el.CachedHasKeyboardFocus), auto_id=el.CachedAutomationId or "",
                             key=tuple(get(el, 30000, ()) or ()), hwnd=hwnd))
         return False

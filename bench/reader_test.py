@@ -126,7 +126,7 @@ def main() -> int:
             check("a question is read with all of the command", wait(lambda: any("winget install vlc" in x and "Yes or no" in x for x in heard[n:])), heard[n:])
             on_ui(app._call_keyboard)
             time.sleep(0.3)
-            on_ui(lambda: app.entry.insert(0, "yes"))
+            on_ui(lambda: app.entry.insert("end", "yes"))
             key("<Return>", app.entry)
             asking.join(4)
             check("and can be answered by typing", got == [True], got)

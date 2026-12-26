@@ -9,11 +9,11 @@ ROLES = {
     "AXTextField": "edit", "AXTextArea": "document", "AXWebArea": "document", "AXLink": "link", "AXImage": "image",
     "AXStaticText": "text", "AXHeading": "text", "AXMenuItem": "menuitem", "AXMenuBarItem": "menuitem", "AXSlider": "slider",
     "AXIncrementor": "spinner", "AXRow": "listitem", "AXCell": "cell", "AXList": "list", "AXTable": "table", "AXOutline": "tree",
-    "AXTabGroup": "tabs", "AXGroup": "group", "AXMenu": "menu",
+    "AXTabGroup": "tabs", "AXGroup": "group", "AXMenu": "menu", "AXProgressIndicator": "progress",
 }
 NAMED_BY_TEXT = {"button", "link", "listitem", "treeitem", "cell", "menuitem", "tab", "checkbox", "radio"}      # often only a text inside says what they are
 READ = ("AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXFrame", "AXChildren", "AXEnabled", "AXSelected", "AXExpanded",
-        "AXIdentifier", "AXHelp", "AXPlaceholderValue", "AXTitleUIElement", "AXDOMIdentifier", "AXURL")
+        "AXIdentifier", "AXMaxValue", "AXHelp", "AXPlaceholderValue", "AXTitleUIElement", "AXDOMIdentifier", "AXURL")
 
 
 def words(value) -> str:
@@ -53,6 +53,9 @@ def control(get, parent: str, focused: bool, titled=lambda element: "") -> dict 
         value = "(password)"
     elif kind == "AXWebArea":
         value = str(get("AXURL") or "")
+    elif role == "progress":
+        top = get("AXMaxValue")
+        value = f"{100 * raw / top:.0f}%" if isinstance(raw, (int, float)) and isinstance(top, (int, float)) and top else ""
     elif role in ("group", "list", "table", "tree", "tabs", "menu", "image", "button", "link", "menuitem"):
         value = ""
     return dict(role=role, name=name[:500], value=value[:20000], state=" ".join(state), enabled=get("AXEnabled") is not False,

@@ -11,6 +11,7 @@ import re
 import threading
 import time
 import tkinter as tk
+from tkinter import font as tkfont
 
 from PIL import Image, ImageDraw, ImageTk
 
@@ -25,15 +26,31 @@ from .models import CHOICE, EARS, ROOT, TITLES, Model, ModelError, calibrate
 from .overlay import Overlay, hide_from_capture
 from .panel import Panel
 from .system import MAC, PC, SYSTEM, desktop
+from .timer import spell
 from .voice import means_stop, permission, plain
 
 BG, CARD, INK, DIM, HOT, BLUE = "#585858", "#6a6a6a", "#ffffff", "#d2d2d2", "#ffb27a", "#92c7f9"
 SETTINGS = ROOT / "window.json"          # the speaker button, subtitles, the chosen model, and where the bar was left
 NEW_CHAT = {"new chat", "start a new chat", "clear the chat", "clear chat"}
 HOTKEY = "Control+Option+G" if MAC else "Ctrl+Alt+G"
+MOST_LINES = 6           # so high the typing bar grows
 TYPE_KEY = "Control+Option+Shift+G" if MAC else "Ctrl+Alt+Shift+G"      # the typing bar, from anywhere
 MENU_KEY = "Command+comma" if MAC else "Shift+F10"                       # the settings, from the typing bar
 QUIT, FORGET = ("", "quit"), ("", "new chat")
+
+
+class Field(tk.Text):
+    """The typing bar: like a tk.Entry, but long text goes on in the next line."""
+
+    def get(self, *at) -> str:
+        return super().get(*at) if at else super().get("1.0", "end-1c")
+
+    def clear(self) -> None:
+        self.delete("1.0", "end")
+
+    def lines(self) -> int:
+        found = self.count("1.0", "end-1c", "update", "displaylines") or 0       # the line breaks between them
+        return (found[0] if isinstance(found, tuple) else found) + 1
 
 
 class App:
@@ -71,6 +88,8 @@ class App:
         self.pondering = False                     # the model is thinking before it writes
         self.permit_lasts = False                  # this may be allowed for the whole task
         self.paused = False                        # the user has the mouse, so ZeroDive waits
+        self.timer = ""                            # it waits for something that takes its time
+        self.draft, self.last_key = False, 0.0     # is there something in the typing bar, and when it last changed
         self.missed = False                        # an answer that the open settings cover
         self.away = False                          # the bar moved aside for a drawing
         self.gave_back = 0.0                       # when the keyboard last went back to the user's window
@@ -110,7 +129,8 @@ class App:
         self.wide, self.high, self.card_wide, self.card_high = px(300), px(36), px(330), 0
         # The round shapes and their shadow are painted in a window of their own; the parts you use lie on top of it.
         self.margin = px(22)
-        self.back = ink.Canvas(0, 0, self.card_wide + 2 * self.margin, self.high + px(8 + 560) + 2 * self.margin)
+        self.low = self.high                       # with a single line of text
+        self.back = ink.Canvas(0, 0, self.card_wide + 2 * self.margin, self.high + px(8 + 560 + 22 * MOST_LINES) + 2 * self.margin)
         r.configure(bg=BG)
         r.attributes("-topmost", True)
         self.button_sound = self._icon(r, SOUND, self.toggle_speaker)
@@ -120,12 +140,16 @@ class App:
         self._hints(self.button_mic, self.toggle_mic)
         box = self.entry_box = tk.Frame(r, bg=BG)
         box.pack(side="left", fill="both", expand=True, padx=(px(11), 0))
-        self.entry = tk.Entry(box, bg=BG, fg=INK, insertbackground=INK, relief="flat", font=font(px(15)), bd=0, highlightthickness=0)
+        self.line = tkfont.Font(font=font(px(15))).metrics("linespace")
+        self.entry = Field(box, bg=BG, fg=INK, insertbackground=INK, relief="flat", font=font(px(15)), bd=0, highlightthickness=0, wrap="word", width=1, height=1,
+                           padx=0, pady=max((self.high - 2 * px(4) - self.line) // 2, 0))
         self.entry.pack(fill="both", expand=True)
         self.status = tk.Label(box, bg=BG, fg=DIM, font=font(px(15)), anchor="w", cursor="xterm", padx=0, bd=0)   # over the empty typing bar
         self.entry.bind("<Return>", self._typed)
         self.entry.bind("<Escape>", self._escaped)
         self.entry.bind("<KeyRelease>", self._key_up)
+        self.entry.bind("<<Modified>>", self._changed)
+        self.entry.bind("<Tab>", lambda _e: self.entry.tk_focusNext().focus() or "break")
         self.entry.bind("<Up>", lambda _e: self._read_chat(-1))
         self.entry.bind("<Down>", lambda _e: self._read_chat(1))
         for key in ("<Command-comma>",) if MAC else ("<Shift-F10>", "<App>"):
@@ -157,6 +181,7 @@ class App:
         self.text.tag_configure("you", foreground="#bdbdbd")
         self.text.tag_configure("zerodive", foreground=INK)
         self.text.tag_configure("step", foreground="#bdbdbd", font=font(px(12)), spacing3=0)
+        self.text.tag_configure("text", foreground=INK)
         self.text.tag_configure("bad", foreground="#ffb4b4")
         self.text.bind("<ButtonRelease-1>", lambda _e: self.toggle_chat())
         self.panel = Panel(self)                   # what a right-click opens
@@ -274,9 +299,32 @@ class App:
         if self.dragged:
             self._go_home((self.x, self.y))
             self._save(place=list(self.home))
-        elif not self.busy or self.waiting:        # typing here would take the keyboard from the running task
+        elif not self.busy or self.waiting:
             self._type_here()
+        else:
+            self._type_meanwhile()
         return "break"
+
+    def _type_meanwhile(self) -> None:
+        """A click in the bar during a task. ZeroDive lets go of the keyboard first, and waits until the words are sent or the user leaves the bar:
+        otherwise both would type into the same window."""
+        self.typing = self.last_key = time.perf_counter()
+        self._reachable()
+        self._show_status()
+        self.root.after(60, lambda: self.typing and self._type_here())       # a letter of its own may still be on its way
+
+    def _changed(self, _event=None) -> None:
+        """The bar grows with what is typed."""
+        if not self.entry.edit_modified():
+            return
+        self.entry.edit_modified(False)
+        self.last_key, self.draft = time.perf_counter(), bool(self.entry.get().strip())
+        high = self.low + (min(self.entry.lines(), MOST_LINES) - 1) * self.line
+        if high != self.high:
+            self.high = high
+            self._place()
+        self._show_status()
+        self.entry.see("insert")
 
     def _place(self) -> None:
         """Put the parts where the bar is, and paint the shapes behind them."""
@@ -291,7 +339,7 @@ class App:
         if self.card_high and top + self.card_high > screen[3] and y - px(8) - self.card_high >= screen[1]:
             top = y - px(8) - self.card_high                  # the bar is low on the screen, so the card goes above it
         self.card_top = top
-        shapes = [((x, y, x + w, y + h), h / 2)]
+        shapes = [((x, y, x + w, y + h), min(h, self.low) / 2)]
         if self.card_high:
             self.card.geometry(f"{self.card_wide - 2 * px(7)}x{self.card_high - 2 * px(7)}+{left + px(7)}+{top + px(7)}")
             shapes.append(((left, top, left + self.card_wide, top + self.card_high), 17 * u))
@@ -329,7 +377,7 @@ class App:
     def _give_back(self) -> None:
         """The settings close during a task: the keyboard goes back to the program it works in."""
         front = desktop.foreground()
-        if self.busy and not self.waiting and desktop.pid_of(front) in desktop.OWN_PIDS and desktop.exists(self.behind):
+        if self.busy and not self.waiting and not self.typing and desktop.pid_of(front) in desktop.OWN_PIDS and desktop.exists(self.behind):
             desktop.activate(self.behind)
 
     def _settings_closed(self) -> None:
@@ -434,7 +482,7 @@ class App:
         if self.typing and self.busy and self.agent:
             self.agent.hands.ignore_esc()          # it is for the bar; the next one stops the task
         if self.entry.get():
-            self.entry.delete(0, "end")
+            self.entry.clear()
             self._announce("Cleared.")
         else:
             self._return_keyboard()
@@ -668,7 +716,7 @@ class App:
                 self.card.update_idletasks()
             tall = self.text.count("1.0", "end", "update", "ypixels") or 0
             tall = (tall[0] if isinstance(tall, tuple) else tall) + round(22 * u)
-            self.card_high = min(tall, round((420 if self.opened else 190) * u))
+            self.card_high = min(tall, round((420 if self.opened or any(kind == "text" for kind, _ in self._shown()) else 190) * u))
         else:
             self.card_high = 0
         self._place()
@@ -679,19 +727,23 @@ class App:
             else:
                 self.card.withdraw()
 
-    def _fill(self) -> None:
+    def _shown(self) -> list[tuple[str, str]]:
         """The last request and its answer; everything when the chat is opened."""
         shown = self.said
         if not self.opened:
             last = max((i for i, (kind, _) in enumerate(shown) if kind == "you"), default=0)
             shown = [x for x in shown[last:] if x[0] != "step" or x is shown[-1]]
+        return shown
+
+    def _fill(self) -> None:
+        shown = self._shown()
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
         for n, (kind, text) in enumerate(shown):
             self.text.insert("end", text + ("\n" if n < len(shown) - 1 else ""), kind)
         self.text.configure(state="disabled")
         self._fit()
-        self.text.see("end")
+        self.text.see("end" if self.opened or not any(kind == "text" for kind, _ in shown) else "1.0")       # a long answer is read from its start
 
     def _add(self, kind: str, text: str, show: bool | None = True, aloud: bool = True) -> None:
         """`show`: False only keeps it in the chat and folds the card away; None leaves the card as it is.
@@ -701,7 +753,7 @@ class App:
         self.said = self.said[-400:] + [(kind, text.strip())]
         if show is not None:
             self.missed = bool(show and self.panel.shown)
-            self.show_until = time.perf_counter() + max(7, min(25, 4 + len(text) / 14)) if show else 0    # time to read it
+            self.show_until = time.perf_counter() + max(7, min(180 if kind == "text" else 25, 4 + len(text) / (10 if kind == "text" else 14))) if show else 0    # time to read it
         self._fill()
 
     def _subtitled(self, task: str, during: str = "") -> bool:
@@ -764,8 +816,12 @@ class App:
             words, colour = "Say yes or no" if self.waiting == "confirm" else "Say or type your answer", BLUE
         elif self.busy and self.panel.shown:
             words, colour = "Paused for the settings", HOT
+        elif self.busy and self.typing:
+            words, colour = "Paused while you type\u2026", HOT
         elif self.paused:
             words, colour = "Paused, the mouse is yours", HOT
+        elif self.busy and self.timer:
+            words, colour = self.timer, BLUE
         elif self.busy:
             words, colour = 'Thinking\u2026 Esc to stop' if self.pondering else 'Working\u2026 Esc to stop', BLUE
         elif self.want_voice and not self.ear:
@@ -831,6 +887,10 @@ class App:
         if self.typing and time.perf_counter() - self.typing > 1 and not self.panel.shown and desktop.pid_of(desktop.foreground()) not in desktop.OWN_PIDS:
             self.typing = 0.0                      # the user went to another window
             self._reachable()
+            self._show_status()
+        if self.typing and self.busy and not (self.draft or self.waiting or self.screen_reader or self.panel.shown) and time.perf_counter() - self.last_key > 30:
+            self._return_keyboard()                # a click in the bar, and then nothing: the task must not wait for ever
+            self._show_status()
         if self.away and not self.panel.shown and self.agent and not self.agent.runner.marks:
             self._go_home(self.home)
         if MAC and self.busy and time.perf_counter() - self.gave_back > 0.5:
@@ -855,12 +915,14 @@ class App:
             self.root.after(150, self._watch_front)
 
     # --- what the user says or types --------------------------------------------------------
-    def _typed(self, _event=None) -> None:
-        text = self.entry.get().strip()
-        self.entry.delete(0, "end")
+    def _typed(self, _event=None) -> str:
+        text = " ".join(self.entry.get().split())
+        self.entry.clear()
+        self.draft = False
         if text:
             self.submit(text)
             self._return_keyboard()
+        return "break"                             # no new line
 
     def heard(self, text: str, over: bool = False, sentence=None) -> None:            # from the ear's thread
         self.ui.put(lambda: self._heard(text, over, sentence) if sentence else self.submit(text, spoken=True, over=over))
@@ -872,7 +934,7 @@ class App:
             sentence.taken = True
             return self.submit(text, spoken=True, over=over)
         if len(words.split()) > 1 and not (over or self.busy or self.waiting) and self.jobs.empty() and words not in NEW_CHAT:
-            self.busy = True
+            self.busy, self.timer = True, ""
             self.jobs.put((text, "", sentence))    # get ready with the draft; nothing is done before the exact words are there
             return
 
@@ -1010,6 +1072,10 @@ class App:
     def _ask(self, question: str) -> str:
         return self._wait("ask", question, 180) or "(no answer)"
 
+    def _write_out(self, text: str) -> None:
+        """Text that the user asked for. It is always shown, also when subtitles are off, and not read aloud."""
+        self.ui.put(lambda: (self._add("text", text, True), self.screen_reader and self._announce(text)))
+
     def _tell(self, words: str) -> None:
         """An answer in the middle of a task that goes on."""
         self.ui.put(lambda: self._add("zerodive", words, True if self.subtitles else None))
@@ -1090,6 +1156,15 @@ class App:
             self._show_status()
         self.ui.put(show)
 
+    def _timer(self, left: float | None, what: str) -> None:
+        words = f"Waiting, about {spell(left)} left" if left is not None else "Waiting for it to finish" if what else ""
+
+        def show():
+            if words != self.timer:
+                self.timer = words
+                self._show_status()
+        self.ui.put(show)
+
     def _on_bar(self, x: int, y: int) -> bool:
         edge = round(12 * self.unit)
         return self.x - edge <= x < self.x + self.wide + edge and self.y - edge <= y < self.y + self.high + edge
@@ -1124,6 +1199,8 @@ class App:
                            show=lambda s: self.ui.put(lambda: self._add("step", s, None)), say=self._tell)
         self.agent.hands.aside, self.agent.hands.on_bar = self._aside, self._on_bar
         self.agent.hands.on_pause, self.agent.hands.hold = self._pause, lambda: self.panel.shown or bool(self.typing)
+        self.agent.runner.on_timer = self._timer
+        self.agent.write_out = self._write_out
         self.agent.on_ignore, self.agent.screen_reader = self._ignored, self.screen_reader
         self.agent.newer = lambda: any(self._is_request(job) for job in list(self.jobs.queue))
         self.overlay, self.eyes = overlay, eyes
@@ -1161,12 +1238,14 @@ class App:
     def _run(self, task: str, during: str = "", sentence=None, spoken: bool = False) -> None:
         self.doing = f"{during} ... {task}"[-6000:] if during else task
         def begin():
-            self.busy = True
+            self.busy, self.timer = True, ""
+            if self.draft:                         # the user is still writing the next request: they keep the keyboard
+                self.typing = self.last_key = time.perf_counter()
             self._reachable()
             self._show_status()
         self.ui.put(begin)
         front = desktop.foreground()
-        if not self.panel.shown and (not front or desktop.pid_of(front) in desktop.OWN_PIDS):
+        if not self.panel.shown and not self.draft and (not front or desktop.pid_of(front) in desktop.OWN_PIDS):
             behind = self.behind if desktop.exists(self.behind) else next((x.hwnd for x in desktop.windows()), 0)
             if behind:
                 desktop.activate(behind)
@@ -1180,7 +1259,7 @@ class App:
         marks = [m.rect for m in self.agent.runner.marks if m.rect]
 
         def end():
-            self.busy = False
+            self.busy, self.timer = False, ""
             self._reachable()
             replaced = out.answer in (NEW_WORDS, NEW_CHAT_ASKED, NO_REQUEST, NOT_MEANT)
             good = out.status == "done"
@@ -1189,7 +1268,8 @@ class App:
                 words = {"stopped": "Stopped: ", "denied": "Not done: ", "failed": "I could not do it: "}[out.status] + words
             if not replaced:
                 # A command that worked needs no words. One that did not must say so, unless the user stopped it on purpose.
-                show = self._subtitled(self.doing if sentence else task, during) if good else out.status != "stopped" or "clicked" in out.answer
+                talk = self.subtitles and out.calls and not out.actions       # nothing was done, so these words are the whole answer
+                show = None if good and out.texts else talk or self._subtitled(self.doing if sentence else task, during) if good else out.status != "stopped" or "clicked" in out.answer
                 self._add("zerodive" if good else "bad", words, show, aloud=False)
                 if out.status != "stopped":
                     self._speak(words)

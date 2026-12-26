@@ -64,7 +64,7 @@ No real AI model was used for this first table. Clicks and typing are scored by 
 | Full loop with a stand-in model | 18/18 | |
 | Drawings in the right place, following a moved window (`marks_test.py`) | 19/19 | |
 | Someone takes the mouse in the middle of a click, clicks elsewhere, or does so while it types (`accuracy.py jiggle`) | 14/14 | goes on after 2 to 4 s |
-| The bar under a real mouse: speaker, typing, dragging, X, subtitles, permission (`bar_test.py`), also during a task | 35/35 | |
+| The bar under a real mouse: speaker, typing, dragging, X, subtitles, permission, growing with long text (`bar_test.py`), also during a task, with typing in the bar while ZeroDive types elsewhere | 41/41 | |
 | The settings card under a real mouse: provider, key, model search, thinking effort, errors, opening it during a task or a question (also choosing the transcriber and the voice, `panel_test.py`, stand-in providers) | 56/56 | |
 | The natural voices say numbers, prices, times and names so that a small speech model understands them (`speak_test.py`, 26 December) | 7 of 8 voices; it often misheard "ZeroDive" from Puck | Heart starts after 0.4 s |
 | Spoken commands heard exactly (synthetic US voices, `voice_test.py`) | 17/18 | 0.84 s after you stop talking |
@@ -83,7 +83,9 @@ With the real services, Inworld STT 1.5 and DeepSeek V4.1 Flash 1214, and synthe
 | Drawing on a picture: circle, recolour, arrow, underline, sketch, clear, point (`bench/draw_real.py`) | 7/7 |
 | Real tasks: sums, a form, clicking numbered targets | 4/4, 1.2 to 7.3 s |
 | The whole path with Inworld live at speaking speed (synthetic Indian voices made by Inworld, which may favour it; clear, echo, noise, quiet) | 86/96 exact, none cut in two, 0.86 s after you stop talking |
-| DeepSeek picks the right actions on made-up screens, without thinking (`bench/choices.py`) | 58/60, plan ready after 1.2 s |
+| Exporting from a stand-in for a Chinese WeChat dashboard, also with corrections, more tasks and questions said meanwhile (`bench/dashboard.py`). It has not been tried on the real site | 6/6 cases, 17 to 70 s |
+| Waiting for an upload or a countdown and going on, also while the user writes in another window; lists and summaries in writing; a second task during an upload (`bench/waiting.py`) | 6/6 cases, goes on 3 to 5 s after the end, 9 s when the user is busy |
+| DeepSeek picks the right actions on made-up screens, without thinking (`bench/choices.py`, 26 December, three runs) | 75 to 78 of 86, plan ready after 0.8 s; 80 and 81 with the shorter instructions before subtasks and written answers |
 
 ### Earlier runs and published scores
 

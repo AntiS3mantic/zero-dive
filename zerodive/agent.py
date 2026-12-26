@@ -14,7 +14,7 @@ from .hands import Hands, Stopped
 from .models import CONFIG, COORDS, ROOT, Model, ModelError, lines
 from .result import Miss
 from .runner import Denied, Runner, View
-from .script import Action, BadLine, parse, place_named
+from .script import Action, BadLine, parse, place_named, whole
 from .system import MAC, desktop
 
 SYSTEM = """You are ZeroDive. You operate a Windows PC for its user. You are given a task, what has been done, and the screen as a list of controls.
@@ -42,6 +42,10 @@ hover minimize "window title"   onto that window's minimize button; hover maximi
 hover bottom         to that edge of the screen; also top, left, right, middle, or a corner such as top right
 hover left 200       that far from where it is now; also right, up, down
 turn east 2          turns the globe or moves the map in the middle of the window: east, west, north or south, 1 to 8 steps
+wait download        until the file that you exported or downloaded has arrived, and tells its name
+wait finish          for anything on the screen that takes its time: a progress bar, a percentage, "3 min left", a countdown, "please wait". It works out how long that takes, looks again then, and you get the new screen to go on with. wait finish "report.zip" when several are running
+wait 45s             when only a picture shows how long it takes; then you get the new screen
+files "invoice march"   finds files and folders by words of their name in Desktop, Documents, Downloads and Pictures, and tells their full paths; files alone lists the latest. Then open "full path", or type the path into the File name field of an Open or Save window
 wait "text"          until the text appears; gives up when the screen stands still. wait "text" 60 really waits up to 60 seconds
 mark #12 "Click here"   circles it by hand for the user, with an arrow and your short label, without clicking
 draw circle #12 "words" red big   draws on the user's screen with a pen. Shapes: circle, box, underline, highlight, cross, tick. Words, colour and big/thick/thin are optional
@@ -72,6 +76,9 @@ think "what"         takes more time for your next step, for a sum, a riddle or 
 look                 asks for a screenshot, when the list is not enough
 goal "..."           what you keep working on until it is finished, see the rules
 say "words"          tells the user something while you go on working
+show "text"          puts text on the user's screen to read, as long as it needs to be, with \\n between lines. For everything they want in words: a list, a summary, a translation, names, numbers, an explanation
+todo "first thing" "second thing"   your subtasks, as soon as the user wants more than one thing. You are shown the list at every step. Write it again to add, change or drop some
+finished 1           that subtask is finished and you have seen it; finished 1 2 for several
 ask "question"       only when the task cannot be done without something only the user knows
 ignore               these words were not meant for you: nothing is done and nothing is said
 done "short answer"  the task is finished; also how you answer a question
@@ -84,6 +91,8 @@ Rules:
 - To open an app or a web address always use open, never a desktop icon or the address bar. For windows use close, minimize, maximize and focus: they click the window's own corner button with the mouse. People often say "tab" for a window: when no tab has that name, take the window.
 - When the user tells you to put, place, move or drag the mouse, cursor or pointer somewhere: only hover there, then done. No look first when the place has a name, and never a click or a key.
 - Your own small chat window is not on the list. If the user means you ("ZeroDive", "your app"), just answer them.
+- When the user wants words back ("list", "summarize", "give me", "output", "write it here", "what are the..."), they must always get the whole answer in writing: write show with all of it first, then done with one short sentence. Never only say that you have it, that you did it or where it can be found, and never leave a part of it out. Read what you need first: the list may be cut, read brings all the words. Never write names, numbers or results that you have not seen yet.
+- Several things to do, also when some were said later while you were working: write todo first, one entry for each with its own dates, names and formats, and write finished with its number as soon as you have seen that it is. When one only needs time (an upload, a timer), do the next one meanwhile and come back to it, instead of waiting. Done only when all are finished.
 - Your done text is read aloud: one short, natural sentence. The user cannot see the list, so never mention it or its numbers.
 - This is one conversation. Read the newest words together with the chat and the goal. "it", "that", "again", "next" and "undo" refer to the earlier chat. What the user explained or corrected earlier stays true for the whole chat.
 - The newest words decide what you do. When they ask for something else than before, do only that, and do not return to the earlier thing afterwards. The chat tells you what words mean; it is not a list of things to do. Never open, start, play or resume something from the chat unless the newest words ask for it. Your own offer ("Want me to try?") counts only after a yes.
@@ -125,6 +134,10 @@ look
 - When a page gives you one task after the other, do each one as its text says, and only what it says; when the page is gone, its task is over.
 - When you cannot know what a click will bring, write look after it, not wait or expect with words you made up.
 - End with an expect that proves the task worked, then done. Expect the real outcome, not a side effect, and only text you are sure of: never work out a long number yourself, read it from the next screen.
+- Do what the user said to the letter: every date, name, number, format and "only" or "not" in it counts. Before the click that finishes something (export, save, send), see on the list that each of them is set as they said; what the page has set by itself is often something else. So write an expect with the exact value (the first date, the recipient, the amount) between opening such a dialog and that last click; when you cannot know the value, end your reply with read there and judge what it says.
+- For an export or a download, write wait download after the last click. When the list says a file has arrived, it is there: never export it a second time, and do not open the browser's downloads to check.
+- Something still runs (an upload, an installation, a timer before a button works)? Write wait finish as the last line, then go on with the task from the screen you get. Never write done while the thing that was asked for is still running, and never tell the user to wait for it.
+- A page in another language: click its own words, exactly as the list has them. A login, a QR code or a code from a phone is for the user: ask them to do it and tell you when it is done, then go on with the task.
 - If a line fails you get a new screen and the reason. Try a different way; never repeat what failed.
 - Prefer web addresses (search URLs included) and keyboard shortcuts over long click paths.
 - Do only what the task and the goal say. Never send, buy, delete or share anything the task did not ask for.
@@ -169,6 +182,7 @@ _EVERYTHING = re.compile(r"^(?:minimi[sz]e\s+(?:all|everything|every)\b(?:\s+(?:
                          r"|show\s+(?:me\s+)?(?:the\s+|my\s+)?desktop)$", re.I)
 _UNDO = re.compile(r"^(?:undo|revert|reverse|take\s+back)(?:\s+(?:it|this|that|(?:the|your|that)\s+last\s+(?:thing|step|action|change|one)|what\s+you\s+(?:just\s+)?did))?(?:\s+again)?$"
                    r"|^take\s+(?:it|this|that)\s+back$|^(?:put|set|make|change)\s+(?:it|this|that|everything)(?:\s+back)?\s+(?:to\s+)?(?:how|the\s+way|like)\s+it\s+was(?:\s+before)?$", re.I)
+_ENDS_IT = re.compile(r"\b(?:why|stop|cancel|forget|never ?mind|instead|leave it|enough)\b", re.I)
 _VAGUE = {"file", "files", "folder", "tab", "new tab", "page", "link", "menu", "window", "it", "this", "that", "one", "app", "all"}
 
 
@@ -206,8 +220,10 @@ def simple_command(task: str) -> tuple[str, str] | None:
 
 _QUESTION = re.compile(r"^(?:what|whats|which|who|whos|whose|whom|when|where|wheres|why|how|is|are|am|was|were|does|did|has|should|can|could|"
                        r"(?:do|have) (?:i|you|we|they|these|those|the|my|any)|tell me|let me know|explain|describe|summari[sz]e|translate|define|"
-                       r"compare|calculate|work out|count|find out|check (?:if|whether|what|how|which)|remind me (?:what|how|which|where)|"
+                       r"compare|calculate|work out|count|list|output|report|extract|analy[sz]e|recommend|suggest|(?:give|get|tell|show) me|i (?:want|need|would like) to know|"
+                       r"find out|check (?:if|whether|what|how|which)|remind me (?:what|how|which|where)|"
                        r"show me (?:what|how|which|where)|point (?:to|at|out)|read (?:it|this|that|me|out|the|my|what))\b", re.I)
+_IN_TEXT = re.compile(r"\b(?:in|as|to) (?:the |this |our |your |plain )?(?:chat|text|writing)\b(?! (?:box|field|window|file|editor|area|input))|\btext (?:output|answer|reply|response)\b", re.I)
 _WRITES = re.compile(r"^(?:type|write|enter|search|google|look up|send|reply|post|say|ask|message|put|fill|paste|play)\b", re.I)
 
 
@@ -215,6 +231,8 @@ def wants_answer(task: str) -> bool:
     """A question, or something to do? "Can you open Brave?" is something to do; "Open it and tell me the price" asks."""
     text = task.strip().replace("\u2019", "'")
     bare = _POLITE.sub("", text)
+    if _IN_TEXT.search(bare):
+        return True
     if _WRITES.match(bare):                              # what follows is text to type or search for
         return False
     parts = re.split(r"[.,;:?!]+\s+|\s+(?:and|then|also)\s+", bare)
@@ -376,6 +394,7 @@ class Outcome:
     first_action: float = 0.0   # seconds from the request to the first action
     tokens: tuple[int, int] = (0, 0)
     history: list[str] = field(default_factory=list)
+    texts: list[str] = field(default_factory=list)       # what it wrote for the user to read
 
 
 @dataclass
@@ -432,6 +451,8 @@ class Agent:
         self.ask = ask or (lambda question: input(question + "\n> "))
         self.show = show
         self.say = say or (lambda words: show("  " + words))
+        self.write_out = lambda text: show("\n" + text + "\n")      # an answer to read, which is not spoken
+        self.todo: list[tuple[str, bool]] = []       # the subtasks of the running task, and which are finished
         self.on_ignore = lambda going_on: None      # the words were not meant for ZeroDive; it goes on with this earlier task, if any
         self.turning, self.newer = threading.Lock(), lambda: False      # is there already a newer request? The lock is held while one comes in
         self._last = "", 0.0             # the user's last request, and when it ended
@@ -442,6 +463,21 @@ class Agent:
         self.goal, self.goal_state = "", ""      # what this chat is working on, in the model's words; it outlives a single request
 
     screen_reader = False                # the user hears the screen, see BLIND
+
+    # --- subtasks -------------------------------------------------------------------------
+    def _plan(self, action: Action) -> None:
+        """The model writes down what there is to do, or what is finished."""
+        if action.verb == "todo":
+            finished = {words.casefold() for words, over in self.todo if over}
+            self.todo = [(words, words.casefold() in finished) for words in dict.fromkeys(action.words)][:30]
+        else:
+            self.todo = [(words, over or str(n) in action.words) for n, (words, over) in enumerate(self.todo, 1)]
+        self._write(todo=self.todo)
+        if self.todo:
+            self.show(f"  Subtasks, {sum(over for _, over in self.todo)} of {len(self.todo)} done: " + "; ".join(f"{'[x]' if over else '[ ]'} {words}" for words, over in self.todo))
+
+    def _subtasks(self) -> str:
+        return "\n".join(f"{n}. {'[finished]' if over else '[open]'} {words}" for n, (words, over) in enumerate(self.todo, 1))
 
     def new_chat(self) -> None:
         """Forget everything: what was said, the goal and the screenshots."""
@@ -475,8 +511,11 @@ class Agent:
         self._write(**{"draft" if exact else "task": task})
         marked = [m.control for m in self.runner.marks if m.control]
         self.during = during
+        if not during and not self._pursuing:
+            self.todo = []
         if not (during or self._pursuing):
             self.runner.allowed.next_task()
+            self.runner.downloads.begin()
         self._set_task(task)
         self.runner.refused.clear()
         self.runner._last_click = None       # asked again, the same button may be clicked again
@@ -557,6 +596,20 @@ class Agent:
         self.out.status, self.out.answer = "failed", ""
         self.runner.task, words, self._doubted = self.during, self.task, False
         self.task = f'{self.during}\n(Meanwhile the user also said "{words}", and that is already done: never undo it. Go on with the rest from where it was.)'
+        self.during, self.spoken = "", False
+        self.drawing = bool(_DRAWS.search(self.runner.task))
+        return True
+
+    def _answered(self, answer: str) -> bool:
+        """The user only asked something in the middle of a task. True if that task now goes on. "Why are you doing that?" may be a complaint."""
+        if not self.during or not wants_answer(self.task) or _ENDS_IT.search(self.task):
+            return False
+        self.say(answer)
+        self.out.history.append(f'told the user "{answer[:1000]}"')
+        self._write(say=answer)
+        self.runner.task, words, self._doubted = self.during, self.task, False
+        self.task = (f'{self.during}\n(Meanwhile the user asked "{words}", and you have told them: "{answer[:1000]}". If those words changed or ended the task, that counts. '
+                     "Otherwise go on with the rest of it from where it was; the chat shows what is done.)")
         self.during, self.spoken = "", False
         self.drawing = bool(_DRAWS.search(self.runner.task))
         return True
@@ -681,6 +734,7 @@ class Agent:
         want_image, failures, note, turns = self._must_see, 0, "", 0
         self._must_see = False
         told, deep = "", False        # a longer text for the next step only; think it over
+        held = 0                      # how often in a row done was held back because of open subtasks
         settle = False                # wait until the window stands still before the next step
         checked = asked = False       # it was reminded of the goal and has done nothing since; it was told to decide for itself
         while turns < (self.MAX_TURNS_GOAL if self._pursuing else self.MAX_TURNS):
@@ -709,7 +763,7 @@ class Agent:
             if image:
                 self._keep(image, scene)
             self.out.calls += 1
-            want_image, note, told = False, "", ""
+            want_image, note, told, before = False, "", "", told
             extra, deep = {"deep": True} if deep else {}, False
             proven = True     # the model is looking at the current screen, so it may judge it
             acted = failed = other = False
@@ -717,7 +771,7 @@ class Agent:
             wrote: list[str] = []
             stream = self.model.stream(system, text, image, earlier=earlier, think=think, **extra)
             try:
-                for line in lines(stream):
+                for line in whole(lines(stream)):
                     if image and not self.model.vision:      # the picture was refused, so no position in it can be meant
                         self.runner.view = self.runner.locate = None
                     self.hands.check()
@@ -728,6 +782,7 @@ class Agent:
                         action = parse(line)
                     except BadLine as e:
                         note, failed = f"not understood: {line.strip()[:120]} ({e})", True
+                        told = before if not acted else ""       # it still needs what it was given to read
                         break
                     if action is None:
                         continue
@@ -743,6 +798,21 @@ class Agent:
                             return
                         note = "Other words were overheard and are ignored. Go on with this task from where it was; the chat shows what is done"
                         break
+                    if action.verb in ("todo", "finished"):
+                        self._plan(action)
+                        continue
+                    if action.verb == "show" and acted:      # written before it could see what its own steps brought, so part of it may be a guess
+                        settle = True
+                        note = ("Your text was not shown yet: you wrote it before you had seen what the steps above it brought. Everything in it must come from "
+                                "what you have really seen. Write it now, from the screen, the steps done and the list of new files")
+                        break
+                    if action.verb == "show":
+                        if action.text not in self.out.texts:
+                            self.write_out(action.text)
+                            self.out.texts.append(action.text)
+                            self.out.history.append(f'showed the user in writing "{action.text[:3000]}"')
+                            self._write(text=action.text)
+                        continue
                     if action.verb == "goal":
                         self.goal, self.goal_state = action.text[:2000], "not finished"
                         continue
@@ -753,6 +823,16 @@ class Agent:
                             note = f"{up}. So this line and the rest were not done: {action.raw[:200]}\nSee to that first, then go on with what is left of the task"
                             self._write(came_up=up)
                             break
+                    if action.verb == "done" and proven and self._answered(spoken(action.text)):
+                        settle = True
+                        note = "The question is answered. Now go on with the task it interrupted. Only if nothing of that is left, write done"
+                        break
+                    left = [words for words, over in self.todo if not over]
+                    if action.verb == "done" and proven and left and held < 2:
+                        held, settle = held + 1, True
+                        note = (f"You wrote {action.raw[:200]}\nNothing was said to the user yet, because these subtasks are still open: {'; '.join(left)}. "
+                                "Write finished for those that you have seen done, and do the others now. Drop one with todo only if the user no longer wants it, or if it cannot be done; then say so in done")
+                        break
                     if action.verb == "done":
                         if proven and not checked and (self._pursuing or self.out.actions and _HANDS_BACK.search(action.text)):
                             # It likes to stop after one step, or to hand the next one back to the user.
@@ -817,7 +897,10 @@ class Agent:
                         one = action.verb in ONE_STEP and result.status == "ok" and self.out.actions == 1 and not self._pursuing
                         proven = result.proves or one
                         checked = asked = False
+                        held = 0
                     if action.verb == "expect" and result.status == "ok" and self.runner.is_news(action):
+                        proven = True
+                    if action.verb == "wait" and result.proves:      # the file is there
                         proven = True
                     if result.taken:             # not a mistake: look at what the user left, and go on
                         note = (f"The user used the mouse or keyboard themselves just now, so this was not done or not finished: {action.raw}. "
@@ -906,7 +989,7 @@ class Agent:
     def _prompt(self, task: str, scene: Scene, note: str, image: bool, earlier: bool = False) -> str:
         if self.during:
             task = (f'{task}\n(The user said this while you were still working on: "{self.during}". If it adds to that or goes on with it, '
-                    'finish both. If it corrects or replaces it, follow the new words. If it ends it, or complains that you do it at all, that is over: do only what the new words say. If it was not meant for you, write ignore, and you go on with the earlier one.)')
+                    'finish both: write todo with every single thing, also those already finished. If it corrects or changes a part of it, do the whole task with that change, also what is already set differently. If it only asks something, answer it with done; you are then sent back to the task. If it replaces it, follow the new words. If it ends it, or complains that you do it at all, that is over: do only what the new words say. If it was not meant for you, write ignore, and you go on with the earlier one.)')
         if self._doubted:
             task += ("\n(The user repeated the last request, or says that it went wrong. Do not trust that it worked: check what is really on the screen now. "
                      "If it did not do what they wanted, do it in another way; if they simply want it once more, do it once more)")
@@ -914,7 +997,12 @@ class Agent:
             task += f"\n(The user has allowed this for the whole task, so do it whenever the task needs it, without asking: {self.runner.allowed})"
         if self.runner.allowed.barred:
             task += f"\n(The user does not want you to scroll {' or '.join(sorted(self.runner.allowed.barred))}. That is blocked until they ask for it themselves)"
+        if self.todo:
+            task += "\nYour subtasks:\n" + self._subtasks()
         screen = describe(scene, image=image)
+        files = self.runner.downloads.tell()
+        if files:
+            screen += "\nNew in the Downloads folder since this task began: " + files
         if self.runner.twins:
             screen += "\nCards you have turned over: " + self.runner.twins
         if self.runner.marks:
