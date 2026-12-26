@@ -116,7 +116,9 @@ class App:
         self.wide, self.high, self.card_wide, self.card_high = px(300), px(36), px(330), 0
         # The round shapes and their shadow are painted in a window of their own; the parts you use lie on top of it.
         self.margin = px(22)
-        self.back = ink.Canvas(0, 0, self.card_wide + 2 * self.margin, self.high + px(8 + 560) + 2 * self.margin)
+        # Tall enough for the tallest page (a 640-unit view plus the card's padding and the shadow), so the rounded
+        # shape behind the settings card always reaches its bottom edge.
+        self.back = ink.Canvas(0, 0, self.card_wide + 2 * self.margin, self.high + px(8 + 710) + 2 * self.margin)
         r.configure(bg=BG)
         r.attributes("-topmost", True)
         self.button_sound = self._icon(r, SOUND, self.toggle_speaker)

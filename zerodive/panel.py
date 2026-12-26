@@ -6,7 +6,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 
 from . import generalist, models, natural, shortcuts
-from .look import BACK, KEY, NEXT, TICK, font, on_canvas
+from .look import BACK, KEY, NEXT, REFRESH, TICK, font, on_canvas
 from .models import CONFIG, EARS, KEYLESS, PC_EARS, PROVIDERS, SPEECH, TITLES, ModelError, Offer, provider_of
 from .system import MAC, PC, desktop
 
@@ -363,7 +363,7 @@ class Panel:
 
         def after(action):
             return lambda: (self.close(), action())
-        y = self._row(c, y, "hotkey", "Open ZeroDive", self.hotkey_page, shortcuts.display(app.hotkey_spec), mark=NEXT)
+        y = self._row(c, y, "hotkey", "Shortcuts", self.hotkey_page, shortcuts.display(app.hotkey_spec), mark=NEXT)
         bridge = ("On" if app.generalist_on else "Off") + " \u00b7 " + generalist.TITLES[app.generalist_agent]
         y = self._row(c, y, "bridge", "Generalist bridge", self.bridge, bridge, mark=NEXT)
         y = self._row(c, y, "voice", "Voice", self.voices, natural.VOICES.get(app.voice, ("Built-in",))[0], mark=NEXT)
@@ -428,45 +428,60 @@ class Panel:
 
     # --- the summon shortcut ----------------------------------------------------------------
     def hotkey_page(self) -> None:
-        """The shortcut that opens ZeroDive from anywhere, and the place to change it."""
+        """The shortcut that opens ZeroDive from anywhere. The shortcut box itself is clicked to change it;
+        a small circular arrow beside it appears once the shortcut is not the default any more."""
         self._begin("hotkey")
         self.ears = False
         app, c, px = self.app, self.body, self.px
-        head = self._title("Open ZeroDive")
+        head = self._title("Shortcuts")
+        spec = app.hotkey_spec
+        changed = shortcuts.normalize(spec) != shortcuts.DEFAULT_SUMMON
+        x, y, h, full = px(4), px(4), px(56), self.wide - px(8)
+        side = (px(42) + px(8)) if changed else 0
         if self.listening:
-            self._keys_plate(px(4), "Press the keys\u2026", BLUE)
+            self._keys_plate(x, y, full, "Press the keys\u2026", BLUE)
             hint = self.hotkey_note or ("Hold Ctrl, Alt or Win with a key (Shift is optional), or press F1\u2013F24 on its own. Escape cancels.")
-            item = c.create_text(px(14), self._keys_bottom + px(10), anchor="nw", width=self.wide - px(28), text=hint,
+            item = c.create_text(px(14), y + h + px(10), anchor="nw", width=self.wide - px(28), text=hint,
                                  font=self.fonts["small"], fill=BAD if self.hotkey_note else FAINT)
             self.about = "Press the shortcut you want for opening ZeroDive. Escape cancels."
             self._end(head, c.bbox(item)[3] + px(8), 420)
             app._announce(self.about)
             return
-        spec = app.hotkey_spec
-        self._keys_plate(px(4), shortcuts.display(spec), INK)
         note, bad = self.hotkey_note, self.hotkey_bad
         if self.hotkey_busy:
             note, bad = f"Trying {shortcuts.display(self.hotkey_trying)}\u2026", False
         elif not note and not app.hotkey_ok and app.hotkey_problem:
             note, bad = f"{shortcuts.display(spec)} is not available: {app.hotkey_problem}", True
         elif not note:
-            note, bad = "Press it anywhere to bring ZeroDive up, start listening and put the keyboard in the bar.", False
-        words = c.create_text(px(14), self._keys_bottom + px(9), anchor="nw", width=self.wide - px(28), text=note,
+            note, bad = "Press it anywhere to bring ZeroDive up, start listening and put the keyboard in the bar. Click the box to change it.", False
+        self._keys_plate(x, y, full - side, shortcuts.display(spec), INK,
+                         action=None if self.hotkey_busy else self._listen,
+                         words=f"Shortcut, {shortcuts.display(spec)}. Activate to change the shortcut")
+        if changed:
+            self._reset_button(x + full - side + px(8), y + (h - px(42)) // 2, px(42))
+        words = c.create_text(px(14), y + h + px(10), anchor="nw", width=self.wide - px(28), text=note,
                               font=self.fonts["small"], fill=BAD if bad else FAINT)
-        y = c.bbox(words)[3] + px(10)
-        y = self._row(c, y, "hotkey-change", "Change shortcut", self._listen, mark=NEXT)
-        if shortcuts.normalize(spec) != shortcuts.DEFAULT_SUMMON:
-            y = self._row(c, y, "hotkey-reset", "Reset to default", self._reset_hotkey, shortcuts.display(shortcuts.DEFAULT_SUMMON))
-        self.about = f"Current shortcut: {shortcuts.display(spec)}. Change shortcut, or reset to default."
-        self._end(head, y + px(4), 420)
+        self.about = f"Current shortcut: {shortcuts.display(spec)}." + (" Activate it to change it; the reset arrow puts the default back." if changed else " Activate it to change it.")
+        self._end(head, c.bbox(words)[3] + px(8), 420)
 
-    def _keys_plate(self, y: int, text: str, colour: str) -> None:
-        """A wide plate with the shortcut written large in the middle."""
+    def _keys_plate(self, x: int, y: int, w: int, text: str, colour: str, action=None, words: str = "") -> None:
+        """The shortcut written large in a wide box. With `action` the whole box is a button (hand cursor, hover, click)."""
         c, px = self.body, self.px
-        h = px(56)
-        self._plate(c, px(4), y, self.wide - px(8), h, px(12), PLATE)
-        c.create_text(self.wide / 2, y + h / 2, text=self._short(text, self.wide - px(44), "big"), fill=colour, font=self.fonts["big"])
-        self._keys_bottom = y + h
+        h, tag = px(56), "hotkey-box"
+        usual, bright = self._on(w, h, px(12), PLATE, BG), self._on(w, h, px(12), OVER, BG)
+        plate = c.create_image(x, y, anchor="nw", image=usual, tags=tag)
+        c.create_text(x + w / 2, y + h / 2, text=self._short(text, w - px(36), "big"), fill=colour, font=self.fonts["big"], tags=tag)
+        if action is not None:
+            self._press(c, tag, action, (plate, usual, bright), words)
+
+    def _reset_button(self, x: int, y: int, d: int) -> None:
+        """A small round button with a circular arrow: puts the default shortcut back."""
+        c, px = self.body, self.px
+        tag = "hotkey-reset"
+        usual, bright = self._on(d, d, d // 2, PLATE, BG), self._on(d, d, d // 2, OVER, BG)
+        plate = c.create_image(x, y, anchor="nw", image=usual, tags=tag)
+        on_canvas(c, x + d / 2, y + d / 2, REFRESH, px(15), DIM, tags=tag)
+        self._press(c, tag, self._reset_hotkey, (plate, usual, bright), "Reset shortcut to default")
 
     def _space(self, event) -> str | None:
         if self.listening:

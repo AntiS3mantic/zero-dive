@@ -99,16 +99,18 @@ How requests are routed (`zerodive/generalist.py`):
 - Privacy: with the bridge on, the request text goes to Hermes/Codex and whichever model provider they use. With the
   bridge off (the default), nothing is sent to either.
 
-### 3. Open ZeroDive shortcut (global, changeable)
+### 3. Shortcuts: the global summon shortcut (changeable)
 
 - **Default: `Ctrl + Alt + Space`.** Press it from any program to bring ZeroDive up: the bar returns to the top
   centre, takes the keyboard (its typing field is focused, so you can type at once) and the microphone turns on if it
   was off. During a task or a pending question it only brings the bar and keyboard up — it never turns the microphone
   off (that is still `Ctrl + Alt + G`), and never cancels work.
-- **Change it:** right-click the bar → **Open ZeroDive** (first row in the settings) → **Change shortcut**, then press
-  the new combination. While the page says `Press the keys…` the global shortcuts are paused, so the old shortcut
-  does not close the settings and `Ctrl + Alt + G` does not toggle the mic. `Escape` cancels. **Reset to default** is
-  on the same page.
+- **Change it:** right-click the bar → **Shortcuts** (first row in the settings) → **click the big shortcut box**,
+  then press the new combination. The box itself is the button (hand cursor and hover highlight); there is no
+  separate "change" row. While the box says `Press the keys…` the global shortcuts are paused, so the old shortcut
+  does not close the settings and `Ctrl + Alt + G` does not toggle the mic. `Escape` cancels.
+- **Reset:** once the shortcut differs from the default, a small round **reset arrow** appears to the right of the
+  box; clicking it puts `Ctrl + Alt + Space` back and the arrow disappears again.
 - Allowed: Ctrl, Alt, Shift or Win with a letter, digit, `F1`–`F24`, Space, Tab, Enter, arrows or punctuation; a
   function key also works on its own. The fixed shortcuts (`Ctrl+Alt+G` microphone, `Ctrl+Alt+Shift+G` keyboard bar)
   and combinations Windows reserves (`Win+L`, `Alt+Tab`, …) are refused with the reason.
@@ -116,9 +118,11 @@ How requests are routed (`zerodive/generalist.py`):
   stays active. A successful change is saved as `"hotkey"` in `window.json` and applies immediately, no restart.
 - Code: `zerodive/shortcuts.py` (new: parsing, checks, keysym mapping, held modifiers), the `hotkey` listener in
   `zerodive/win32.py` (RegisterHotKey, stoppable and restartable) and `zerodive/mac.py` (Quartz polling),
-  `App._summon` / `set_hotkey` in `zerodive/app.py`, and the shortcut page in `zerodive/panel.py`.
+  `App._summon` / `set_hotkey` in `zerodive/app.py`, and the shortcuts page in `zerodive/panel.py`.
 - The settings main page was tidied at the same time: the generalist plate became one row, the thinking-effort note is
   one line, and the whole main page now fits without scrolling (640 px view cap, no scrollbar on the default layout).
+  The painted rounded backdrop behind the card (`ink.Canvas` in `zerodive/app.py`) was made tall enough for any page
+  (710 units plus margins), so a fully expanded main page stays inside its rounded box and shadow.
 
 ### Fork layout
 
