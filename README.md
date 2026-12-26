@@ -66,12 +66,13 @@ The screenshots show the real app working in real programs, with DeepSeek V4.1 F
 
 ### 2. Generalist bridge (opt-in, off by default)
 
-Right-click the bar → **Generalist bridge**. The settings card now has a third plate between transcription and
-voice:
+Right-click the bar → **Generalist bridge** (the row sits right below the two plates in the settings, showing
+`Off · Hermes` or `On · Codex` at a glance). Its page holds everything for this feature:
 
-- **Generalist bridge** — `On` / `Off`. Off by default. With it off ZeroDive behaves exactly like upstream:
+- **Delegate bigger tasks** — `On` / `Off`. Off by default. With it off ZeroDive behaves exactly like upstream:
   it only controls this computer.
-- **Agent** — opens a page with **Hermes** and **Codex**, showing whether each is installed on this PC.
+- **Hermes** and **Codex** — each shows whether it is installed on this PC; clicking one makes it the agent,
+  marked with a tick.
 
 How requests are routed (`zerodive/generalist.py`):
 
@@ -98,14 +99,37 @@ How requests are routed (`zerodive/generalist.py`):
 - Privacy: with the bridge on, the request text goes to Hermes/Codex and whichever model provider they use. With the
   bridge off (the default), nothing is sent to either.
 
+### 3. Open ZeroDive shortcut (global, changeable)
+
+- **Default: `Ctrl + Alt + Space`.** Press it from any program to bring ZeroDive up: the bar returns to the top
+  centre, takes the keyboard (its typing field is focused, so you can type at once) and the microphone turns on if it
+  was off. During a task or a pending question it only brings the bar and keyboard up — it never turns the microphone
+  off (that is still `Ctrl + Alt + G`), and never cancels work.
+- **Change it:** right-click the bar → **Open ZeroDive** (first row in the settings) → **Change shortcut**, then press
+  the new combination. While the page says `Press the keys…` the global shortcuts are paused, so the old shortcut
+  does not close the settings and `Ctrl + Alt + G` does not toggle the mic. `Escape` cancels. **Reset to default** is
+  on the same page.
+- Allowed: Ctrl, Alt, Shift or Win with a letter, digit, `F1`–`F24`, Space, Tab, Enter, arrows or punctuation; a
+  function key also works on its own. The fixed shortcuts (`Ctrl+Alt+G` microphone, `Ctrl+Alt+Shift+G` keyboard bar)
+  and combinations Windows reserves (`Win+L`, `Alt+Tab`, …) are refused with the reason.
+- A combination that another program already owns cannot be registered; the page says so and the previous shortcut
+  stays active. A successful change is saved as `"hotkey"` in `window.json` and applies immediately, no restart.
+- Code: `zerodive/shortcuts.py` (new: parsing, checks, keysym mapping, held modifiers), the `hotkey` listener in
+  `zerodive/win32.py` (RegisterHotKey, stoppable and restartable) and `zerodive/mac.py` (Quartz polling),
+  `App._summon` / `set_hotkey` in `zerodive/app.py`, and the shortcut page in `zerodive/panel.py`.
+- The settings main page was tidied at the same time: the generalist plate became one row, the thinking-effort note is
+  one line, and the whole main page now fits without scrolling (640 px view cap, no scrollbar on the default layout).
+
 ### Fork layout
 
 - `git remote -v`: `upstream` is `https://github.com/ZeroTheGOAT/zero-dive.git`. This working copy is a local fork;
   add your own GitHub repository as `origin` when you want to push it.
-- Added/changed files: `zerodive/generalist.py` (new), `zerodive/models.py` (OpenCode Go provider), `zerodive/panel.py`
-  (Generalist bridge plate + agent page, keyless provider rows), `zerodive/app.py` (routing and hand-off),
-  `tests/test_generalist.py` (new, 63 tests), `.env.example`, `README.md`.
-- Tests: `.venv\Scripts\python -m pytest -q tests` (497 tests: 434 upstream + 63 fork).
+- Added/changed files: `zerodive/generalist.py`, `zerodive/shortcuts.py` (new), `zerodive/models.py` (OpenCode Go
+  provider), `zerodive/panel.py` (single-row bridge entry + bridge page, shortcut page, keyless provider rows),
+  `zerodive/app.py` (routing/hand-off, summon shortcut, hotkey re-registration), `zerodive/win32.py` + `zerodive/mac.py`
+  (configurable, stoppable hotkey listener), `tests/test_generalist.py` (63 tests), `tests/test_shortcuts.py`
+  (74 tests), `.env.example`, `README.md`.
+- Tests: `.venv\Scripts\python -m pytest -q tests` (571 tests: 434 upstream + 137 fork).
 
 ## Quick start
 
