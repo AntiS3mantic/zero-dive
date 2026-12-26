@@ -9,7 +9,7 @@ import pytest
 from test_goal import make  # noqa: F401 - make is a fixture
 from test_quick import LOUD, QUIET, ear_with
 from zerodive import agent as agent_module
-from zerodive.agent import Opened, opens_first
+from zerodive.agent import Opened, early_motion, opens_first
 from zerodive.app import FORGET, App, Early
 from zerodive.runner import Apps, Result
 from zerodive.voice import Sentence
@@ -162,3 +162,97 @@ def test_stop_on_a_draft_leaves_the_bar_idle(bar):
     bar.jobs.put(("now draw", "", Sentence(np.zeros(10), "now draw")))
     bar.stop()
     assert not bar.busy and bar.jobs.get_nowait() is None
+
+
+def test_brave_while_speaking_and_live_captions_afterwards(bar, monkeypatch):
+    ear, _, _, _ = ear_with(whole(""), monkeypatch)
+    shown = []
+    ear.partial, ear.peeked = shown.append, bar._peeked
+    text = "Can you please open the Brave which is open now"
+    ear._tell_peek(ear._ticket, text, False)
+    ear._tell_peek(ear._ticket, text + " and over there I want you to search", False)
+    bar.ui.get_nowait()()
+    assert bar.jobs.get_nowait().title == "Brave" and bar.ui.empty()
+    assert len(shown) == 2 and shown[-1].endswith("search")
+    ear.retire()
+
+
+def test_one_live_plan_even_when_the_final_request_changes(bar, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    ear, _, _, _ = ear_with(whole(""), monkeypatch)
+    ear.preview, ear.peeked = bar._preview, bar._peeked
+    for words in ("Click the first red", "Click the first red button", "Click the first red button and wait"):
+        ear._tell_peek(ear._ticket, words, False)
+    bar.ui.get_nowait()()
+    draft, _, sentence = bar.jobs.get_nowait()
+    assert sentence is ear._preview and bar.ui.empty()
+    started, ran = threading.Event(), []
+    bar.agent.hands.stopped = False
+    def stream(*args, **kwargs):
+        if not started.is_set():
+            started.set()
+            yield 'click "Red"\n'
+        else:
+            yield 'click "Blue"\ndone "Done."\n'
+    bar.agent.model.stream = stream
+    bar.agent.runner.run = lambda a: ran.append(a.raw) or Result("ok", "changed")
+    with ThreadPoolExecutor(1) as pool:
+        out = pool.submit(bar.agent.run, draft, "", lambda: bar._exact(sentence))
+        assert started.wait(2) and not ran
+        bar._heard("", False, sentence)
+        sentence.write(0, "Click the blue button instead.")
+        assert out.result(3).status == "done"
+    assert ran == ['click "Blue"'] and bar.jobs.empty()
+    ear.retire()
+
+
+def test_final_transcript_uses_the_same_live_sentence(monkeypatch):
+    ear, got, _, _ = ear_with(whole("Compare the totals for May and June."), monkeypatch)
+    previews = []
+    ear.preview = lambda text, sentence: previews.append(sentence)
+    ear.quick = lambda *a: "Compare the totals for May"
+    ear.feed(np.concatenate([LOUD(1.1), QUIET(0.95)]))
+    assert len(previews) == 1 and got == previews
+    assert previews[0].take(2) == "Compare the totals for May and June."
+    ear.retire()
+
+
+@pytest.mark.parametrize("text", ["Don't scroll down and read", "Scroll down until the end", "Click Delete and", "Send it and", "Press enter then"])
+def test_no_uncertain_or_committing_early_input(text):
+    assert not early_motion(text, True)
+
+
+def test_scroll_is_applied_once(opener):
+    a, ran = opener(open_already=True)
+    a.open_early("", early_motion("Scroll down and read the article", False))
+    assert a.run("Scroll down.", spoken=True).status == "done" and ran == ["scroll down 3"]
+
+
+def test_late_batch_prefix_can_still_open_brave(bar, monkeypatch):
+    from concurrent.futures import Future
+    ear, _, _, _ = ear_with(whole(""), monkeypatch)
+    ear.peeked = bar._peeked
+    ear._last = sentence = Sentence(np.zeros(10), "")
+    transcript = Future()
+    transcript.set_result("Can you please open the Brave which is open now and over there I want you to")
+    ear._exactly(sentence, 0, transcript, "", "")
+    bar.ui.get_nowait()()
+    assert bar.jobs.get_nowait().title == "Brave"
+    ear.retire()
+
+
+def test_live_question_starts_with_a_complete_clause(monkeypatch):
+    ear, _, _, _ = ear_with(whole(""), monkeypatch)
+    drafts = []
+    ear.preview = lambda text, sentence: drafts.append(text)
+    for text in ("What do you see on this page", "What do you see on this page and which are"):
+        ear._tell_peek(ear._ticket, text, False)
+    assert drafts == ["What do you see on this page"]
+    ear.retire()
+
+
+def test_open_before_a_second_sentence(bar):
+    assert bar._peeked("Open Brave. Search for Wikipedia", False)
+    bar.ui.get_nowait()()
+    assert bar.jobs.get_nowait().title == "Brave"

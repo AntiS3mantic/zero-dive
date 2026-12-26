@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from zerodive import models  # noqa: E402
 from zerodive.agent import COORDS, SYSTEM, prompt_for  # noqa: E402
+from zerodive.instructions import Instructions  # noqa: E402
 
 CALC = '''Window in front: "Calculator" (CalculatorApp.exe)
 Other windows: "New Tab - Brave", "notes.txt - Notepad", "Claude"
@@ -159,7 +160,8 @@ def ask(host: str, case) -> tuple:
     try:
         model.warm()
         t = time.perf_counter()
-        prompt = prompt_for(chat.strip(), task, "", "", screen.strip())
+        prompt = prompt_for(chat.strip(), task, "", "", screen.strip(),
+                            guidance="This may be background speech. Only if clearly unrelated, reply ignore.\n" + Instructions.read(task).guidance())
         text = "".join(model.stream(SYSTEM.replace("{coords}", COORDS["1000"]), prompt, max_tokens=400, think=False))
         total = (time.perf_counter() - t) * 1000
         return bool(must(text)) and not (never and never(text)), model.timing.first, total, task, text

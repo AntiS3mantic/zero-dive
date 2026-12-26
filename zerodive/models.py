@@ -96,6 +96,10 @@ class ModelError(Exception):
         self.status = status
 
 
+class IncompleteReply(ModelError):
+    """The stream stopped mid-plan. Discard any buffered line and observe again."""
+
+
 CONFIG: dict[str, str] = {}  # only what is in ZeroDive's own .env
 EARS: dict = {}              # who writes down speech, when that was chosen in the window: model, title
 CHOICE: dict = {}            # what was chosen in the window: model, effort, title, levels, vision, most
@@ -399,7 +403,8 @@ class Model:
         self.timing, unseen = Timing(), False
         t = self.timing
         for attempt in range(4):
-            started, got_text, ended = time.perf_counter(), False, ""
+            self.tick()
+            started, got_text, ended, complete = time.perf_counter(), False, "", False
             last = attempt >= tries - 1
             try:
                 with self.http.stream("POST", self.url + "/chat/completions", json={**body, **(self.quick if quick else self.extra), **extra}) as r:
@@ -440,6 +445,7 @@ class Model:
                             continue
                         data = line[5:].strip()
                         if data == "[DONE]":
+                            complete = True
                             break
                         chunk = json.loads(data)
                         if chunk.get("error"):
@@ -450,7 +456,9 @@ class Model:
                         for choice in chunk.get("choices") or []:
                             delta = choice.get("delta") or {}
                             piece = delta.get("content")
-                            ended = choice.get("finish_reason") or ended
+                            ended = str(choice.get("finish_reason") or ended).lower()
+                            if ended == "max_tokens":
+                                ended = "length"
                             if not piece and (delta.get("reasoning") or delta.get("reasoning_content")):
                                 self.thinking = True
                             if piece:
@@ -468,6 +476,11 @@ class Model:
                         continue
                     if ended == "length" and not got_text:
                         raise ModelError("the model used up its whole reply on thinking. Choose a lower thinking effort")
+                    if got_text and (ended == "length" or not (complete or ended)):
+                        # Raising here prevents lines() from flushing a fragment as an action.
+                        raise IncompleteReply("the reply ended before the last command was complete")
+                    if ended in ("error", "content_filter", "safety", "tool_calls", "function_call", "refusal"):
+                        raise ModelError(f"the provider stopped the reply ({ended})")
                     return
             except httpx.HTTPError as e:
                 if got_text or last:  # never replay a half-run script
@@ -496,7 +509,7 @@ class Model:
             body["messages"][1]["content"] = [content[0], content[-1]]        # perhaps it takes only one picture
             return True
         if isinstance(content, list) and "image" in low:
-            body["messages"][1]["content"], self.vision = content[0]["text"], False      # it cannot see pictures
+            body["messages"][1]["content"], self.vision = content[0]["text"] + UNSENT, False
             return True
         if "max_completion_tokens" in low and "max_tokens" in body:
             body["max_completion_tokens"] = body.pop("max_tokens")

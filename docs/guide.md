@@ -32,9 +32,21 @@ For nothing to leave your PC, choose Ollama or LM Studio as the provider and lea
 
 **To give permission once for a whole task:** name what it may do, in the request or as the answer: "you have my permission to reset", "you can reset as many times as you want", "yes, and don't ask again". Or press "Allow for this task" on the card. It counts for what you named, in the program where it is first used, and until the task is over (Reset: until a new chat). "Don't ask again" without saying for what makes each kind of step ask only once. "Ask me first" takes it back. Paying, transferring money, formatting, and resetting a password, an account or a PC are asked every time. Only your own words count, never text on the screen.
 
-**To change the model:** right-click the bar. Choose the provider, the model and the thinking effort (only the efforts that model offers are shown). If a provider has no key yet, paste one there; it is kept in `.env` on this PC. ZeroDive asks the new model one tiny question first and keeps the old one if it does not answer; the first time, it also checks with six small pictures how well the model points at things. This choice is remembered and comes before `ZERODIVE_MODEL` in `.env`. ZeroDive acts without thinking, where the model allows that, and uses this effort only after two failures in a row. Claude's own address does not take an effort; through OpenRouter it does.
+**Changing the model**
 
-**To change who writes down your speech:** right-click the bar and choose the transcription provider (OpenRouter, Mistral, OpenAI, Groq or This PC) and its model. This PC needs no key and is used when no other is set up: it is free and quick, but it mishears names more often, and it only knows English. The list shows only models your key may use. ZeroDive lets the new one hear one second of near silence first, and keeps the old one if it does not answer. Only the chosen one ever gets sound. When a request begins with opening an app ("open Brave and ..."), the app opens while you are still speaking, or comes to the front if it is already open; everything else waits until you have finished. For that, a small model on your PC (32 MB, downloaded once) listens along, and its sound goes nowhere. Most models write the words down when you finish speaking; only Inworld's live model shows them while you speak.
+Right-click the bar and choose a provider, model and thinking effort. If the provider needs a key, you can paste it there. ZeroDive saves it in `.env` on this PC. It checks that the new model answers before switching. The first time, it also uses six small pictures to check how accurately the model can point. Your choice takes priority over `ZERODIVE_MODEL` in `.env`. Where supported, ZeroDive uses the selected effort for corrections, multi-step requests and repeated failures. It keeps simple actions quick. Claude manages its own thinking effort when connected directly. Through OpenRouter you can choose it.
+
+**Changing speech recognition**
+
+Right-click the bar and choose a transcription provider and model. The choices include OpenRouter, Mistral, OpenAI, Groq and This PC. This PC is free, works in English and sometimes mishears names. ZeroDive tests a new provider with a second of near silence before switching. Only the selected service receives audio. Most providers return text when you finish speaking. Inworld’s live model shows words while you speak.
+
+**Speaking in real time**
+
+With subtitles on, you can see draft words as you speak. For providers that return a transcript after a pause, a small English model on this PC (32 MB, downloaded once) supplies the live drafts. Your chosen transcription provider still supplies the final words.
+
+For any request, ZeroDive can start preparing a response once it recognizes a stable phrase. While idle, it can carry out one clear opening step locally. Try “Open Brave and search for Wikipedia”, “Scroll down and read the next paragraph” or “Move the mouse to the top right and tell me what’s there”. The rest of the request can follow without a pause. Speech recognition can make mistakes. Press Esc to stop.
+
+Model-generated commands wait for the final transcript. If you change your wording, ZeroDive discards the draft plan and uses the full request. A spoken correction such as “go back” or “don’t click” can interrupt an active task early.
 
 **To change its voice:** right-click the bar and choose Voice. There are eight natural ones, American and British, and the one built into your computer; a click lets you hear it. Heart is used unless you choose another. The natural voices are free and speak on this PC, so the words go nowhere. They are downloaded once (132 MB). Until that is done, the built-in voice speaks; it also steps in when a natural voice fails, when the computer is too slow for it, and for text that is not in Latin letters. Names that are not in its word list are sounded out, so some come out wrong.
 
@@ -51,7 +63,11 @@ For nothing to leave your PC, choose Ollama or LM Studio as the provider and lea
 
 **When something comes up by itself** (an error, a question, an offer), ZeroDive notices it before its next step, stops there, reads it and deals with it, or asks you. It watches on this computer; only when something came up is the model asked again, with what the new window says. Notifications in the corner of the screen do not interrupt it, and it does not watch while no task is running.
 
-**To stop it:** say "stop" or press Esc. "Okay, you can stop the test now" works too. Nothing you say waits in a line: new words interrupt the running task at once. If they do not replace that task, it goes on afterwards.
+**Stopping or correcting a task**
+
+Press Esc or say "stop" to cancel. While ZeroDive works, you can say "wrong", "back" or "slower". "Quit this level" ends the previous goal so it won’t try to resume playing. To change the method while keeping the goal, try "Find the hardest level. Don’t search. Use the list."
+
+For guidance, ask "Where is Save?" To move the pointer without clicking, say "Just hover over Save". For exact typing, try `Type exactly "Hello  there!"`. ZeroDive checks these common English patterns before sending input. Recognition and screen labels can be imperfect. Use Esc if it misunderstands.
 
 **On the side, without stopping:** "keep playing, and write on the screen how you do it", "keep going and show me a list of easy dinners" or a question that needs no look at the screen. The task goes on while ZeroDive writes or answers, after 1 to 2 seconds. This works in every task, not only in games. Anything that needs the mouse, the keyboard or a look at the screen still interrupts, because there is only one mouse. So does a complaint.
 

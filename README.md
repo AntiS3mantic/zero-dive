@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/Windows-0078D4" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-new-000000?logo=apple&logoColor=white" alt="macOS, new">
   <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white" alt="Python 3.13">
-  <img src="https://img.shields.io/badge/unit_tests-465%2F465-2ea44f" alt="465 of 465 unit tests pass">
+  <img src="https://img.shields.io/badge/unit_tests-673%2F673-2ea44f" alt="673 of 673 unit tests pass">
   <img src="https://img.shields.io/badge/OpenDive_tasks-56%2F56-2ea44f" alt="56 of 56 OpenDive tasks in the latest run">
 </p>
 
@@ -197,7 +197,7 @@ We measured the desktop tasks below on one Windows PC on 24 December 2026 and re
 
 | Test | Result |
 |---|---|
-| Unit tests | 465/465 |
+| Unit tests on Windows | 673/673, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py) |
 | Earlier runs on [OpenDive](https://github.com/elreco/opendive)'s desktop tasks | 55/56, then 56/56 with a median of 4.8 s |
 | [Opensky](https://github.com/saadkamal/opensky/blob/main/docs/desktop-benchmarks.md)'s 23 everyday tasks, real model | 17/22, then after fixes 20/23 and 19/23 |
 | Clicking 100 web buttons by name | 100/100 |
@@ -214,10 +214,10 @@ The OpenDive and Opensky tasks were also used to find and fix mistakes in ZeroDi
 ZeroDive checks for changes on your computer. By default, it asks the operating system what's on screen first.
 
 1. ZeroDive reads the names and positions of buttons and fields through Windows UI Automation or macOS Accessibility. It sends these details to the model as text. It can also send a screenshot when the app reports nothing, steps keep failing, the model asks to look, or you repeat a request or report a mistake. The next request starts with text again. Set `ZERODIVE_VISION=always` in `.env` to send a screenshot at every step.
-2. The model writes the whole plan in one reply, using names, even for buttons that are not on screen yet.
-3. Each line runs as soon as it is written. ZeroDive waits for the button, acts, and checks the result itself.
-4. The first failed line stops the plan, and the model gets the new screen and the reason.
-5. "Done" is accepted only after a passed check or a fresh look at the screen.
+2. The model sees your current request separately from earlier tasks, screen text and recent action results. It can stream several commands in one reply.
+3. ZeroDive checks each complete line before acting. Local checks catch common English instructions such as "just hover" and "don't press Enter". They can miss other phrasings.
+4. A failed step or a correction interrupts the plan. ZeroDive checks the screen again and tells the model which actions ran and what changed.
+5. Before accepting "done", ZeroDive checks for unfinished steps. When the last action alone can't confirm the outcome, the model gets a fresh look.
 
 ## Safety and privacy
 

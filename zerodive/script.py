@@ -104,6 +104,8 @@ def _tokens(rest: str) -> list[tuple[str, object]]:
         elif x is not None:
             out.append(("point", (float(x), float(y))))
         else:
+            if word == '"':
+                raise BadLine("unclosed quotation in command")
             out.append(("word", word))
     return out
 
@@ -222,7 +224,16 @@ def parse(line: str) -> Action | None:
         raise BadLine(f"unknown action {head!r}")
     if verb in ("draw", "write", "mark"):
         return _drawing(verb, rest, raw)
+    # Spoken answers can include informal nested quotes. For executable
+    # commands an unmatched quote must never turn a fragment into a target.
+    if verb in ("show", "say", "done"):
+        words = _unescape(rest.strip().removeprefix('"').removesuffix('"'))
+        if verb != "done" and not words:
+            raise BadLine(f"{verb} needs text")
+        return Action(verb, text=words, raw=raw)
     tokens = _tokens(rest)
+    if verb in ("open", "focus", "close", "minimize", "maximize") and tokens and tokens[0][0] == "str" and len(tokens) > 1:
+        raise BadLine(f"unexpected text after the {verb} target. Use one command per line")
 
     if verb == "todo":                       # todo "export the users" "export the menus"
         parts = tuple(str(t[1]).strip() for t in tokens if t[0] == "str" and str(t[1]).strip())
@@ -232,11 +243,9 @@ def parse(line: str) -> Action | None:
         if not numbers:
             raise BadLine("finished needs the number of the subtask")
         return Action(verb, words=numbers, raw=raw)
-    if verb in ("goal", "say", "ask", "done", "open", "focus", "show"):
+    if verb in ("goal", "ask", "open", "focus"):
         words = tokens[0][1] if len(tokens) == 1 and tokens[0][0] == "str" else rest.strip().strip('"')
-        if verb in ("show", "say", "done") and not (len(tokens) == 1 and tokens[0][0] == "str"):       # quotes inside the text
-            words = _unescape(str(words))
-        if verb != "done" and not words:
+        if not words:
             raise BadLine(f"{verb} needs text")
         return Action(verb, text=str(words), raw=raw)
     if verb in ("close", "minimize", "maximize"):  # close "Brave" | close | minimize all
@@ -261,10 +270,12 @@ def parse(line: str) -> Action | None:
         return Action(verb, target=_target(tokens, verb), amount=slow, raw=raw)
     if verb in ("click", "doubleclick", "rightclick"):
         first = _target(tokens, verb)
-        rest = [t for t in tokens if t[0] != "word"]
-        many = verb == "click" and (first.id is not None or first.point and first.role != "dot") and all(t[0] in ("id", "point") for t in rest)
+        tokens = [token for token in tokens if token != ("word", ",")]
+        many = verb == "click" and (first.id is not None or first.point and first.role != "dot") and all(t[0] in ("id", "point") for t in tokens)
+        if tokens and not many:
+            raise BadLine("unexpected text after the click target. Use one command per line")
         # click #7 #4 #9 | click 100,200 300,200
-        return Action(verb, target=first, more=tuple(Target(id=v) if k == "id" else Target(point=v) for k, v in rest) if many else (), raw=raw)
+        return Action(verb, target=first, more=tuple(Target(id=v) if k == "id" else Target(point=v) for k, v in tokens) if many else (), raw=raw)
     if verb == "catch":                      # catch red circle 12
         m = THING.search(rest)
         if not m:
@@ -338,14 +349,17 @@ def parse(line: str) -> Action | None:
             raise BadLine('type needs quoted text, such as type #3 "hello"')
         # type "text" | type #3 "text" | type "Field" "text" | type "text" into #3
         last = strings[-1]
-        after = [t for t in tokens[last + 1:] if t[0] in ("id", "point")]
-        if after:
-            return Action(verb, target=_target(after, verb), text=tokens[last][1], raw=raw)
-        if any(t[0] == "word" and t[1].lower() in ("into", "in") for t in tokens) and len(strings) == 2:
-            field_tokens = tokens[strings[0] + 1:]
-            return Action(verb, target=_target(field_tokens, verb), text=tokens[strings[0]][1], raw=raw)
-        before = tokens[:last]
-        return Action(verb, target=_target(before, verb) if before else None, text=tokens[last][1], raw=raw)
+        into = len(tokens) > 1 and tokens[1][0] == "word" and tokens[1][1].lower() in ("in", "into")
+        if strings[0] == 0 and (into or last == 0):
+            field, payload = tokens[1:], tokens[0][1]
+        else:
+            if last != len(tokens) - 1:
+                raise BadLine("unexpected text after type. Use one command per line")
+            field, payload = tokens[:last], tokens[last][1]
+        target = _target(field, verb) if field else None
+        if field:
+            raise BadLine("type needs a single field and one quoted value")
+        return Action(verb, target=target, text=payload, raw=raw)
     if verb == "press":
         combo = tokens[0][1] if len(tokens) == 1 and tokens[0][0] == "str" else rest.strip().strip('"')
         times = re.search(r"\s+x?(\d+)(?:\s+times)?$", str(combo))

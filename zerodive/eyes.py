@@ -256,6 +256,8 @@ class Screen:
         self._cam = None
         self._last: np.ndarray | None = None
         self.count = 0                           # new frames so far
+        self.captured = 0.0                      # monotonic time of the pixels, unchanged on a cached grab
+        self.pointer = None
         self._origin = (0, 0)
         self.shown: np.ndarray | None = None     # the pixels of the last screenshot for the model
         self.covered = lambda: []                # where our own bar is, in screen pixels
@@ -275,21 +277,31 @@ class Screen:
                 if new is not None:
                     self._last = new
                     self.count += 1
+                    self.captured = time.perf_counter()
                 if self._last is not None:
                     return self._last
             except Exception:
                 self._cam = None  # display mode changed or the desktop was locked
+        return self._capture()
+
+    def _capture(self) -> np.ndarray:
         area = self._mss.monitors[0]
         self._origin = (area["left"], area["top"])
         shot = self._mss.grab(area)
         self._last = np.asarray(shot)[:, :, 2::-1].copy()
         self.count += 1
+        self.captured = time.perf_counter()
         return self._last
 
-    def crop(self, rect: desktop.Rect) -> tuple[np.ndarray, desktop.Rect]:
+    def crop(self, rect: desktop.Rect, fresh: bool = False) -> tuple[np.ndarray, desktop.Rect]:
         if MAC:
             return self._part(rect)
+        before = self.count
         img = self.frame()
+        if fresh and before == self.count:
+            # DXGI returns no frame on an idle desktop, but it can also stall
+            # during a window switch. Verify with a direct grab for the model.
+            img = self._capture()
         ox, oy = self._origin
         h, wd = img.shape[:2]
         l, t = max(rect[0] - ox, 0), max(rect[1] - oy, 0)
@@ -319,6 +331,7 @@ class Screen:
             l, t, r, b = x, y, x + wd, y + h
         shot = self._mss.grab({"left": l, "top": t, "width": r - l, "height": b - t})
         self.count += 1
+        self.captured = time.perf_counter()
         return self._blank(np.asarray(shot)[:, :, 2::-1].copy(), (l, t, r, b)), (l, t, r, b)
 
     def thumb(self, rect: desktop.Rect) -> np.ndarray:
@@ -326,7 +339,8 @@ class Screen:
 
     def jpeg(self, rect: desktop.Rect, max_edge: int = 1280, quality: int = 80) -> tuple[str, tuple[int, int], desktop.Rect]:
         from PIL import Image
-        img, actual = self.crop(rect)
+        img, actual = self.crop(rect, fresh=True)
+        self.pointer = desktop.cursor()
         self.shown = img
         im = Image.fromarray(img)
         if max(im.size) > max_edge:

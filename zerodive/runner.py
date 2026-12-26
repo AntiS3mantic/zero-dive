@@ -14,6 +14,7 @@ from .files import Downloads, find, size
 from .timer import Timer, spell
 from .eyes import ACTIONABLE, Control, Eyes, Scene, changed_fraction, hides, labels, nearest_dot
 from .hands import Hands, InputBlocked, Interrupted
+from .instructions import Instructions
 from .overlay import Drawing, Overlay, edge_point
 from .reflex import Reflex
 from .result import Miss, Result, Unseen
@@ -36,10 +37,24 @@ class View:
     swap: bool = False   # True when the model writes y first
     image: np.ndarray | None = None      # the pixels it saw, to tell later whether a place still looks the same
 
+    @property
+    def span(self) -> tuple[int, int]:
+        return {"1000": (1000, 1000), "1": (1, 1), "px": self.size}[self.scale]
+
+    def cursor(self, point: tuple[int, int]) -> str:
+        """Report only a pointer inside this window, in the model's calibrated coordinates."""
+        x, y = point
+        l, t, r, b = self.rect
+        if not (l <= x < r and t <= y < b):
+            return ""
+        width, height = self.span
+        cx, cy = (x - l) * width / (r - l), (y - t) * height / (b - t)
+        return f"{cy:.5g},{cx:.5g}" if self.swap else f"{cx:.5g},{cy:.5g}"
+
     def to_screen(self, x: float, y: float) -> tuple[int, int]:
         if self.swap:
             x, y = y, x
-        span = {"1000": (1000, 1000), "1": (1, 1), "px": self.size}[self.scale]
+        span = self.span
         l, t, r, b = self.rect
         sx, sy = l + x / span[0] * (r - l), t + y / span[1] * (b - t)
         return int(min(max(sx, l), r - 1)), int(min(max(sy, t), b - 1))
@@ -193,6 +208,7 @@ class Mark:
 
 
 class Runner(Reflex):
+    instructions = Instructions()
     STILL = 2.5      # a screen without any movement for this long is not loading any more
     REACT = 0.7      # how long an app gets to show a reaction
     FIND = 4.0       # how long to wait for a control to appear
@@ -349,9 +365,17 @@ class Runner(Reflex):
         old = self.seen.by_id(cid) if self.seen else None
         if old is None:
             raise Miss(f"there is no #{cid} on the list")
+        self._same_window(scene)
         if old.role == "shape":
             return self._shape_named(old.name, old.center)[0]
         return self._same_control(scene, old, labels(self.seen.controls).get(cid, ""))
+
+    def _same_window(self, scene: Scene) -> None:
+        """Old IDs and image coordinates are local to a particular window or page."""
+        old = self.seen.window if self.seen else None
+        win = scene.window
+        if old and (not win or old.hwnd != win.hwnd or _timeless(old.title) != _timeless(win.title)):
+            raise Unseen("the window or page changed. Use the new list and picture, not an earlier number or position")
 
     @staticmethod
     def _same_control(scene: Scene, old: Control, beside: str = "") -> Control | None:
@@ -469,8 +493,12 @@ class Runner(Reflex):
         if target.point:
             if not self.view:
                 raise Unseen("no screenshot was shown, so x,y means nothing. Here is one")
-            x, y = self._aim(*self.view.to_screen(*target.point))
             scene = self.eyes.scene()
+            self._same_window(scene)
+            point = target.point[::-1] if self.view.swap else target.point
+            if any(not 0 <= p <= maximum for p, maximum in zip(point, self.view.span)):
+                raise Unseen("the position is outside the picture. Use a visible name or the correct coordinate scale")
+            x, y = self._aim(*self.view.to_screen(*target.point))
             under = [c for c in scene.controls if c.role in ACTIONABLE and c.role != "document"
                      and c.rect[0] <= x < c.rect[2] and c.rect[1] <= y < c.rect[3]]
             small = min(under, key=lambda c: (c.rect[2] - c.rect[0]) * (c.rect[3] - c.rect[1]), default=None)
@@ -702,6 +730,10 @@ class Runner(Reflex):
         self.hands.arm()
 
     def _guard(self, what: str, label: str) -> None:
+        # The label under a coordinate, or the newly focused button, can be
+        # different from the one in the model's original list.
+        if reason := self.instructions.blocked_label(label):
+            raise Miss(reason)
         if RISKY.search(label) or foreign(label):
             if re.search(r"don.?t save|discard", label, re.I) and _NOT_SAVED.search(self.task.replace("\u2019", "'")):
                 return                       # the user has just said so
@@ -712,7 +744,7 @@ class Runner(Reflex):
     def _keep_open(self, scene: Scene, spots) -> None:
         """A wrong number or a wrong place must not close the window that the task is in."""
         win = scene.window
-        if not win or re.search(r"\b(clos|quit|exit|shut|dismiss)", self.task, re.I):
+        if not win or ("close" not in self.instructions.limits and re.search(r"\b(clos|quit|exit|shut|dismiss)", self.task, re.I)):
             return
         l, t, r, _ = win.rect
         for c in scene.controls:
@@ -734,6 +766,8 @@ class Runner(Reflex):
                 self._ask(f'ZeroDive wants to press Enter\nin "{win.title[:80]}"\nThis can run a command.', "the user refused Enter", {"run commands"})
         elif CHATS.search(win.title + " " + win.exe) and (not f or f.role in TEXT_FIELDS) and not (
                 f and re.search(r"search|find|address|url", f.name, re.I)):
+            if "send" in self.instructions.limits:
+                raise Miss("the user said not to send. Leave the draft in place without pressing Enter")
             self._ask(f'ZeroDive wants to press Enter\nin "{win.title[:80]}"\nThis may send:\n{(f.value if f else "")[:300]}',
                       "the user refused to send this", {"send"})
 
@@ -1109,6 +1143,8 @@ class Runner(Reflex):
         self._last_click = None
         if a.target:
             x, y, control, scene = self._place(a.target)
+            if control and (reason := self.instructions.blocked_label(control.name)):
+                raise Miss(reason)
             self._flash(control, x, y)
             if not (control and control.focused):
                 self.hands.click(x, y)
@@ -1121,6 +1157,8 @@ class Runner(Reflex):
                         return Result("fail", f'could not put the cursor in "{control.name}"')
                     self.hands.press(keys.SELECT_ALL)  # a one-line field gets replaced, like retyping it by hand
         before = self.eyes.scene()
+        if before.focused and (reason := self.instructions.blocked_label(before.focused.name)):
+            raise Miss(reason)
         if not a.target and re.fullmatch(r"https?://\S+\n", a.text) and not (before.focused and before.focused.role in TEXT_FIELDS and before.focused.role != "document"):
             return self._open_url(a.text.strip())    # no address bar has the cursor, so the page would get the keys
         if before.focused and before.focused.role in NOT_TEXT:

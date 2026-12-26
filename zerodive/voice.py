@@ -625,6 +625,8 @@ class Sentence:
         self.sound, self.draft = sound, draft
         self.text: str | None = None
         self.talking = self.taken = False
+        self.planning = False
+        self.early = False
         self.version = 0
         self.wanted = [True]             # turns False when the request for these words is out of date
         self.ended = time.perf_counter()
@@ -656,19 +658,21 @@ class Sentence:
                 self.text = text
                 self._lock.notify_all()
 
-    def take(self, seconds: float = 30, quiet: float = 0) -> str:
+    def take(self, seconds: float = 30, quiet: float = 0, cancelled=None) -> str:
         """The exact words, as soon as they are there and the user was silent for `quiet` seconds, longer when the
         sentence cannot be over yet. After this, more words are a new sentence."""
         end = time.perf_counter() + seconds
         with self._lock:
             while (now := time.perf_counter()) < end:
+                if cancelled and cancelled():
+                    return ""
                 if self.text is None or self.talking:
-                    self._lock.wait(end - now)
+                    self._lock.wait(min(0.1, end - now) if cancelled else end - now)
                     continue
                 rest = self.ended + (max(quiet, 2.0) if unfinished(self.text) else quiet) - now
                 if rest <= 0:
                     break
-                self._lock.wait(rest)
+                self._lock.wait(min(0.1, rest) if cancelled else rest)
             self.taken = True
             return self.draft if self.text is None else self.text
 
@@ -686,7 +690,6 @@ class Ear:
     EARLY = 0.45                 # start writing it down this early, so the text is ready when the silence is up
     LEAD, LONGEST, SHORTEST = 0.50, 25.0, 0.20
     PEEK, BREATH = 0.35, 0.25    # `quick` listens in this often, and at a pause this short
-    PEEK_MOST = 8.0              # only the start of a request can be acted on while it is still being spoken
     JOIN = 2.0                   # speaking on this soon after a sentence makes it longer, unless ZeroDive already acts on it
 
     def __init__(self, heard, partial=lambda text: None, live: Live | None = None, public=None, careful: Careful | None = None,
@@ -701,6 +704,7 @@ class Ear:
         self.started = lambda: None      # somebody begins to speak
         self.quick: OnPC | None = None   # writes down the words so far on this PC, again and again while the user speaks
         self.peeked = lambda text, paused: False  # gets those words. True: that was all it needs of this sentence
+        self.preview = None            # optional early planning callback, same Sentence as the final transcript
         self._peeker, self._peeking = ThreadPoolExecutor(1), None
         self.trouble = lambda problem: None       # nobody could write down what was said
         self.wrote = lambda **entry: None         # who wrote down what, for the log
@@ -764,7 +768,7 @@ class Ear:
         if final and unfinished(text):
             self._more = (self._ticket, self._early_at)
         self._so_far(text)
-        self._tell_peek(self._ticket, text, final)
+        self._tell_peek(self._ticket, text, final, live=True)
 
     def _so_far(self, text: str) -> None:
         over = self._over
@@ -786,27 +790,57 @@ class Ear:
         self._blocks.put(None)
 
     # --- the words so far -------------------------------------------------------------------
-    def _tell_peek(self, ticket: int, text: str | None, paused: bool) -> None:
-        """Only the first words of a new sentence count, and never ZeroDive's own voice."""
-        if text and ticket == self._ticket and not (self._peek_over or self._goes_on or self._over or self.saying):
-            if self.peeked(text, paused) and ticket == self._ticket:
+    def _tell_peek(self, ticket: int, text: str | None, paused: bool, live: bool = False) -> None:
+        """Keep showing words after the first action. Only one plan per utterance."""
+        sentence = self._preview
+        if not sentence or not text or ticket != self._ticket or self._over or self.saying:
+            return
+        if not live and not self.live:
+            self._so_far(text)
+        if self._goes_on or sentence.planning:
+            return
+        words = plain(text)
+        previous, self._previous = self._previous, words
+        stable = bool(previous and (words == previous or words.startswith(previous + " ")))
+        if not self._peek_over and self.peeked(text, paused or stable and words == previous):
+            sentence.early = True
+            if ticket == self._ticket:
                 self._peek_over = True
+        if not self.preview or self._offered or ticket != self._ticket or words in PHANTOMS:
+            return
+        # Prepare a plan during speech. Dispatch still waits for the final words.
+        if not self._peek_over and re.search(r"\b(?:open|launch|start|scroll|hover)\b", words) and not paused:
+            return   # allow the local recognizer to finish the first target
+        clause = re.split(r"\s+(?:and|then)\b", text, maxsplit=1, flags=re.I)[0].strip()
+        if (stable and clause != text and len(plain(clause).split()) >= 4 and previous.startswith(plain(clause))
+                and not unfinished(clause)):
+            text, words = clause, plain(clause)
+        if re.search(r"\b(.{4,}?) \1(?: |$)", words) or re.search(r"\b(?:open|type|send|press|search|click|which|is|are|please|just)$", words):
+            return   # local recognition sometimes repeats a fragment as the next word starts
+        if len(words.split()) >= 3 and not unfinished(text) and (paused or stable and len(previous.split()) >= 4):
+            self._offered = True
+            self.preview(text, sentence)
 
     def _peek(self, quiet: float) -> None:
         """The user is still speaking. Have the words so far written down on this PC, which takes a few hundredths of a second."""
         length, paused = len(self._sound), quiet >= self.BREATH
         if not quiet:
             self._peek_paused = False
-        if (not self.quick or self.live or self._peek_over or self._goes_on or self._over or self.saying or length * BLOCK / RATE > self.PEEK_MOST
+        if (not self.quick or self.live or self._over or self.saying
                 or self._peeking and not self._peeking.done()):
             return
-        if paused and not self._peek_paused or not quiet and (length - self._peek_at) * BLOCK / RATE >= self.PEEK:
+        interval = self.PEEK if length * BLOCK / RATE < 6 else 0.6
+        if paused and not self._peek_paused or not quiet and (length - self._peek_at) * BLOCK / RATE >= interval:
             self._peek_at, self._peek_paused = length, paused
             sound, ticket = np.concatenate(self._sound), self._ticket
             self._peeking = self._peeker.submit(lambda: self._tell_peek(ticket, self.quick(sound, (), lambda: ticket == self._ticket), paused))
 
     # --- sentences ------------------------------------------------------------------------
     def _reset(self) -> None:
+        if getattr(self, "_preview", None) is not None:
+            self._preview.write(0, "")   # mic closed or input discarded
+        self._preview = Sentence(np.empty(0, dtype="float32"), "")
+        self._previous, self._offered = "", False
         self._peek_at, self._peek_paused, self._peek_over = 0, False, False
         self.gate.reset()
         self._lead: deque = deque(maxlen=int(self.LEAD * RATE / BLOCK))
@@ -917,7 +951,8 @@ class Ear:
             before.wanted[0] = False
             sentence, version = before, before.more(sound, before.draft)
         else:
-            sentence, version = Sentence(sound, ""), 0
+            sentence, self._preview, version = self._preview, None, 0
+            sentence.sound, sentence.ended = sound, time.perf_counter()
         self._goes_on, self._last = None, sentence
         sentence.wanted = wanted = self._exact[3] if ready else [True]
         exact = self._exact[2] if ready else self._pool.submit(self.careful, sound, self._terms(), lambda: wanted[0]) if self.careful else None
@@ -936,6 +971,11 @@ class Ear:
                    seconds=round(time.perf_counter() - sentence.ended + self.QUIET, 2), **({"problem": problem} if problem else {}))
         if text is None and not draft:
             self.trouble(problem)
+        # A batch transcript can arrive after the microphone has advanced to
+        # another chunk. It can still identify the first step of this sentence.
+        if (self._last is sentence and not (over or sentence.taken or sentence.planning or sentence.early or self.saying)
+                and unfinished(final) and self.peeked(final, True)):
+            sentence.early = True
         sentence.write(version, "" if plain(final) in PHANTOMS else final)
 
     def _once_more(self, sound: np.ndarray, wanted) -> tuple[str | None, str, str]:
