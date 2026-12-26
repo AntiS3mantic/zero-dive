@@ -120,20 +120,86 @@ How requests are routed (`zerodive/generalist.py`):
   `zerodive/win32.py` (RegisterHotKey, stoppable and restartable) and `zerodive/mac.py` (Quartz polling),
   `App._summon` / `set_hotkey` in `zerodive/app.py`, and the shortcuts page in `zerodive/panel.py`.
 - The settings main page was tidied at the same time: the generalist plate became one row, the thinking-effort note is
-  one line, and the whole main page now fits without scrolling (640 px view cap, no scrollbar on the default layout).
+  one line, and the whole main page now fits without scrolling (660 px view cap, no scrollbar on the default layout).
   The painted rounded backdrop behind the card (`ink.Canvas` in `zerodive/app.py`) was made tall enough for any page
   (710 units plus margins), so a fully expanded main page stays inside its rounded box and shadow.
+
+### 4. First-action benchmark (triggered from the settings)
+
+- **What it measures:** "work → first action": from the moment a task starts to the moment the first acting line of the
+  model's reply is complete and understood (`open`, `click`, `type`, `scroll`, `press`, …). Lines that only steer the
+  loop or talk to the user (`look`, `say`, `ask`, `goal`, `ignore`, `done`) do not count; a `press escape` before the
+  work does count, exactly as in a real task.
+- **Protocol `first-action-v1`:** 4 standard tasks on fixed synthetic Windows screens — open Notepad, click Save,
+  type "hello world" into a Name field, scroll a message list — 3 rounds, plus 1 uncounted warm-up request that fills
+  the connection and the provider's prompt cache.
+- **Each request is the real first turn:** the same system prompt as the agent (`agent.system_prompt`), the screen as
+  text built by `agent.describe(..., others=False)` on a built-in scene (so no real desktop is read) and the same user
+  message as `agent.prompt_for`; `think=False` like the agent's quick first step. No mouse or keyboard input is sent
+  and nothing is opened, so it is safe on every PC and repeatable after a change.
+- **In the GUI:** right-click the bar → **Benchmark** row (shows `Not run`, `Running… 4/13`, or the last median and
+  round count) → the Benchmark page shows the median first action in large type with p90, median time-to-first-token,
+  cached prompt share and how many runs produced an action. One blue button runs it (`Run 3 rounds` / `Run again`).
+  Every round and task appears live as it finishes; the run continues in the background if you go back to the main
+  page, the last finished run is saved to `logs/benchmark.json` and restored at startup. While a real task is running
+  the button waits until it is finished.
+- **Measured on the development PC (26 Dec 2026, OpenCode Go, thinking Off, 3 rounds):**
+
+  | Model | Median first action | Per round | p90 | TTFT | Valid | Prompt cached |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | DeepSeek V4.1 Flash (saved choice) | 1.52 s | 1.63 / 1.33 / 1.52 s | 2.44 s | 1.42 s | 12/12 | 95% (46.8k of 49.1k) |
+  | DeepSeek V4.1 Flash Fast | 0.67 s | 0.67 / 0.73 / 0.58 s | 0.75 s | 0.67 s | 12/12 | 97% (47.9k of 49.2k) |
+
+  Three live GUI runs of the saved base model gave medians of 1.27 s, 1.35 s and 1.52 s (the last is in the
+  screenshots); the Fast run was one live run through the same protocol. Run-to-run spread on one PC is a few
+  tenths of a second, so compare medians of whole runs, not single tasks.
+
+- **Code:** `zerodive/benchmark.py` (new: protocol, scenes, timing, summary, save/load), `App.start_benchmark` in
+  `zerodive/app.py`, the Benchmark row and page in `zerodive/panel.py`, `tests/test_benchmark.py` (14 tests).
+
+### 5. Provider handling and system-prompt caching
+
+- **One system prompt, built in one place.** `agent.system_prompt(model, screen_reader)` is the single source used by
+  the agent loop, the cache warmer and the benchmark. Its text depends only on the calibrated coordinate scale,
+  swapped axes and screen-reader mode, and it is always the first message; nothing volatile (clock, session, task,
+  screen) is put into it. The user message with the task and the screen follows, so the system prompt stays the same
+  bytes request after request and remains a cacheable prefix.
+- **Cache breakpoints only where they are needed.** `Model._system_message` adds OpenRouter's explicit
+  `cache_control: {"type": "ephemeral"}` breakpoint to the system message for `anthropic/*` and `google/gemini*`
+  models. OpenAI, DeepSeek, OpenCode Go, Groq and local servers get the plain string (they cache a repeated prefix by
+  themselves). If an endpoint refuses the content-part form (HTTP 400/422 mentioning cache/content/system/text),
+  `_drop_unsupported` retries once with the plain text, so a picky gateway cannot break a task.
+- **Cache warming before the first request.** `Model.prime(system, ttl=240 s)` sends one tiny non-streaming request
+  (32 tokens, user message `ok`) whose first message is that exact system prompt, on a background thread: at startup
+  after the connection warm-up, after switching the model in the settings, and when the microphone starts while no
+  task is running. It is skipped when the same prompt was primed or used within `CACHE_TTL`; a real `stream()` request
+  also marks the prompt as warm; a cold cache after the TTL is refilled by the next `prime()`. Network failures are
+  swallowed and the agent's timing/thinking state is never touched. Effect: the provider writes the prompt prefix
+  into its cache before the first task, and a warm cache that would expire is kept alive.
+- **Cached tokens are read from every provider's field.** `prompt_tokens_details.cached_tokens` (OpenRouter, OpenAI),
+  `prompt_cache_hit_tokens` (DeepSeek) and `cache_read_input_tokens` (Anthropic-style gateways); the count shows in the
+  Benchmark page and in the run logs (`"cached"`).
+- **Provider handling on every PC.** The model comes from the saved settings (`window.json` → `brain`), else `.env`,
+  else the first configured key, else the keyless local OpenCode Go bridge (short-timeout health check, clean
+  fallback when it is down). Saved model capabilities (title, thinking levels, vision, token room) are passed into
+  `Model` so switching and startup work without a lookup; a model that rejects the thinking switch or another
+  optional field has just that field dropped and is retried (`_drop_unsupported`). The benchmark builds its own
+  `Model` from the same captured spec/capabilities, so it runs with the current provider and model without sharing
+  the agent's request state.
 
 ### Fork layout
 
 - `git remote -v`: `upstream` is `https://github.com/ZeroTheGOAT/zero-dive.git`. This working copy is a local fork;
   add your own GitHub repository as `origin` when you want to push it.
-- Added/changed files: `zerodive/generalist.py`, `zerodive/shortcuts.py` (new), `zerodive/models.py` (OpenCode Go
-  provider), `zerodive/panel.py` (single-row bridge entry + bridge page, shortcut page, keyless provider rows),
-  `zerodive/app.py` (routing/hand-off, summon shortcut, hotkey re-registration), `zerodive/win32.py` + `zerodive/mac.py`
-  (configurable, stoppable hotkey listener), `tests/test_generalist.py` (63 tests), `tests/test_shortcuts.py`
-  (74 tests), `.env.example`, `README.md`.
-- Tests: `.venv\Scripts\python -m pytest -q tests` (571 tests: 434 upstream + 137 fork).
+- Added/changed files: `zerodive/generalist.py`, `zerodive/shortcuts.py`, `zerodive/benchmark.py` (new),
+  `zerodive/models.py` (OpenCode Go provider, `_system_message`, `prime`, cached-token parsing, `_drop_unsupported`
+  fallback), `zerodive/agent.py` (`system_prompt`, `describe(..., others=)` for synthetic scenes),
+  `zerodive/panel.py` (single-row bridge entry + bridge page, shortcut page, Benchmark row + page, keyless provider
+  rows), `zerodive/app.py` (routing/hand-off, summon shortcut, hotkey re-registration, `start_benchmark`,
+  `_prime_prompt`), `zerodive/win32.py` + `zerodive/mac.py` (configurable, stoppable hotkey listener),
+  `tests/test_generalist.py` (63 tests), `tests/test_shortcuts.py` (74 tests), `tests/test_benchmark.py` (14 tests),
+  `tests/test_prompt_cache.py` (14 tests), `.env.example`, `README.md`, `docs/guide.md`.
+- Tests: `.venv\Scripts\python -m pytest -q tests` (599 tests: 434 upstream + 165 fork).
 
 ## Quick start
 
