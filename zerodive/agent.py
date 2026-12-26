@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .eyes import ACTIONABLE, Eyes, Scene, changed_fraction, hides, labels, shrink, tells_nothing
 from .hands import Hands, Stopped
+from .live import SceneStream
 from .models import CONFIG, COORDS, ROOT, Model, ModelError, lines
 from .runner import Denied, Runner, View
 from .script import Action, BadLine, parse, place_named
@@ -99,6 +100,8 @@ done "It's a recipe for lemon cake."
 click #33 #35 #31
 click "Continue"
 look
+- Speed: start with the first action the task needs. Do not open with press escape or look unless a dialog, menu or other window is in the way, the user asks for it, or you need pixels the list cannot give (a picture, photo, map or video). Every reply you add costs seconds.
+- When the list names what you need, put every step you are sure of in the same reply, in order, up to done: the lines run one after another without asking you in between. Do not stop after one step to see the screen again when names and keys are enough. Use expect for an outcome you know, to prove the work at the end.
 - A typing test or game listens to the keys themselves: use type "text" without a target, exactly the text shown, with no Enter. The address bar is only for web addresses.
 - "Press it" means exactly one click on the thing the chat is about, then done. Nothing before it.
 - A #number is only a place in the list below. It has nothing to do with numbers in the task or in names: for "item 17" write click "Item 17".
@@ -400,8 +403,10 @@ class Agent:
     QUICK_SHOTS = 3                      # and how many of them go along with a quick step; each one costs time and money
     MAX_TURNS_GOAL = 80                  # a game has many rounds
 
-    def __init__(self, model: Model | None, eyes: Eyes, hands: Hands, confirm=None, ask=None, show=print, overlay=None, say=None):
+    def __init__(self, model: Model | None, eyes: Eyes, hands: Hands, confirm=None, ask=None, show=print, overlay=None, say=None,
+                 live: bool = False):
         self.model, self.eyes, self.hands = model, eyes, hands
+        self.live_on, self.live_running, self._live = bool(live), False, None   # background scene observer, see live.py
         self.runner = Runner(eyes, hands, confirm, overlay=overlay)
         self.use(model)
         self.chat: list[Turn] = []       # this session, oldest first; gone when ZeroDive closes
@@ -473,7 +478,10 @@ class Agent:
                     raise Stopped(NEW_WORDS)
             if exact and (simple_command(task) or means_the_mark(task)):
                 self._heard_exactly()    # it runs without a model, so there is nothing to get ready
-            if self.exact or not self._quick(self.task, marked) or self._goes_on():
+            run_loop = self.exact or not self._quick(self.task, marked) or self._goes_on()
+            if run_loop and self.live_on:
+                self._start_live()
+            if run_loop:
                 self._loop(marked)
         except Stopped as e:
             self.out.status, self.out.answer = "stopped", str(e)
@@ -486,6 +494,11 @@ class Agent:
             self.out.status, self.out.answer = "failed", str(e)
         finally:
             self.hands.disarm()
+            if self._live is not None and self.live_running:
+                self._live.pause()
+                self.live_running = False
+                if self.log:
+                    self._write(live={**self._live.stats(), "enabled": True})
             self.out.seconds = time.perf_counter() - self.start
             if self.out.answer not in (NO_REQUEST, NOT_MEANT):
                 self._last = self._words, time.perf_counter()
@@ -494,6 +507,18 @@ class Agent:
             if self.log:
                 self.log.close()
         return self.out
+
+    def _start_live(self) -> None:
+        """Begin the background screen observer for this task. Best effort: a failure leaves the turns on direct reads."""
+        try:
+            if self._live is None:
+                self._live = SceneStream()
+            self._live.start()
+            self._live.resume()
+            self.live_running = True
+        except Exception:  # noqa: BLE001 - watching the screen is only an optimization
+            self._live = None
+            self.live_running = False
 
     def _set_task(self, task: str) -> None:
         self.task = self.runner.task = self._words = task
@@ -583,11 +608,18 @@ class Agent:
             self.out.first_action = time.perf_counter() - self.start
         self.out.actions += 1
         waited = self.hands.waited
+        live = self._live if self.live_running else None
+        if live is not None:
+            live.invalidate()            # a snapshot begun before this input is not the screen after it
         try:
-            result = self.runner.run(action)
-        except Stopped:
-            self._write(action=action.raw, status="cut off")
-            raise
+            try:
+                result = self.runner.run(action)
+            except Stopped:
+                self._write(action=action.raw, status="cut off")
+                raise
+        finally:
+            if live is not None:
+                live.invalidate()        # ... nor is one that began while the action was still being carried out
         if self.hands.waited > waited:
             self._write(user_had_the_mouse=round(self.hands.waited - waited, 1))
         self._write(action=action.raw, status=result.status, note=result.note, ms=round(result.ms))
@@ -659,13 +691,21 @@ class Agent:
         self._must_see = False
         settle = False                # wait until the window stands still before the next step
         checked = asked = False       # it was reminded of the goal and has done nothing since; it was told to decide for itself
+        live = self._live if self.live_running else None   # background scene observer, see live.py
         while turns < (self.MAX_TURNS_GOAL if self._pursuing else self.MAX_TURNS):
             turns += 1
             self.hands.check()
+            did_settle = False
             if turns > 1 and (want_image or settle or self._pursuing):
                 self.runner.settle()
+                did_settle = True
             settle = False
-            scene = self.runner.look()
+            if live is not None and did_settle:
+                live.invalidate()        # only a read that began after the screen stood still counts
+            snap = live.latest() if live is not None else None
+            scene = self.runner.look(prefetched=snap.scene) if snap is not None else self.runner.look()
+            if live is not None and self.runner.used_prefetched:
+                live.use(self.runner.used_prefetched)
             if self.runner.missed:
                 note = f"{note}. {self.runner.missed}" if note else self.runner.missed
                 self.runner.missed = ""
@@ -745,6 +785,7 @@ class Agent:
                     if action.verb == "look":
                         want_image = True
                         if image and not acted and not more or not self.model.vision:
+                            want_image = False       # a refused look must not settle or ask for a picture on the retry by itself
                             note, failed = 'look brings nothing new: what you see is the screen right now. If it shows that the task is finished, write done "short answer". If not, act on it, or ask the user', True
                         break
                     if action.verb == "say":
@@ -786,7 +827,7 @@ class Agent:
                         one = action.verb in ONE_STEP and result.status == "ok" and self.out.actions == 1 and not self._pursuing
                         proven = result.proves or one
                         checked = asked = False
-                    if action.verb == "expect" and result.status == "ok" and self.runner.is_news(action):
+                    if action.verb == "expect" and result.status == "ok" and self.runner.is_news(action, result.scene):
                         proven = True
                     if result.taken:             # not a mistake: look at what the user left, and go on
                         note = (f"The user used the mouse or keyboard themselves just now, so this was not done or not finished: {action.raw}. "

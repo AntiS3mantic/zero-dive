@@ -184,6 +184,64 @@ def test_round_medians_and_the_summary_are_plain_medians_and_p90():
     assert empty and benchmark.summarize({"rounds": []})["total"] == 0
 
 
+# --- the desktop profile --------------------------------------------------------------------
+def _real_scene():
+    from zerodive.eyes import Scene
+    from zerodive.window import Window
+    win = Window(**{f: {"hwnd": 7, "title": "Real window - Notes", "exe": "notepad.exe", "cls": "Notepad", "pid": 5, "rect": (0, 0, 1200, 800)}[f]
+                     for f in Window.__dataclass_fields__})
+    return Scene(win, [], truncated=False, readable=True, taken=0.0)
+
+
+def test_the_desktop_profile_reads_the_real_scene_and_counts_that_time(monkeypatch):
+    monkeypatch.setattr(agent.desktop, "windows", lambda minimized=False: [])
+    scene, reads = _real_scene(), []
+
+    def reader():
+        reads.append(1)
+        time.sleep(0.03)
+        return scene
+    m = Fake()
+    state = benchmark.run(m, rounds=1, cases=[case(0)], profile="desktop", reader=reader)
+    first = state["rounds"][0]["cases"][0]
+    assert state["profile"] == "desktop" and len(reads) == 2          # warm-up + round 1
+    assert first["scene_ms"] >= 30 and first["first_ms"] >= first["scene_ms"] and first["valid"] is True
+    assert 'Window in front: "Real window - Notes"' in m.calls[0]["text"]
+    assert "Other windows:" not in m.calls[0]["text"]
+    s = state["summary"]
+    assert s["scene_median_ms"] >= 30 and s["model_median_ms"] <= s["median_ms"] and s["total"] == 1
+    assert state["warmup"]["scene_ms"] >= 30
+
+
+def test_the_desktop_profile_uses_a_control_only_reader_and_closes_it(monkeypatch):
+    monkeypatch.setattr(agent.desktop, "windows", lambda minimized=False: [])
+    made = []
+
+    class FakeEyes:
+        def __init__(self, screen=True):
+            self.screen, self.closed, self.calls = screen, False, 0
+            made.append(self)
+
+        def scene(self, *a, **kw):
+            self.calls += 1
+            return _real_scene()
+
+        def close(self):
+            self.closed = True
+    monkeypatch.setattr(benchmark, "Eyes", FakeEyes)
+    state = benchmark.run(Fake(), rounds=1, cases=[case(0), case(1)], profile="desktop")
+    assert len(made) == 1 and made[0].screen is False and made[0].closed is True and made[0].calls == 3
+    assert state["summary"]["valid"] == 2 and state["error"] == ""
+
+
+def test_the_model_profile_does_not_read_a_screen_and_unknown_profiles_are_rejected():
+    state = benchmark.run(Fake(), rounds=1, cases=[case(0)])
+    assert state["profile"] == "model" and state["rounds"][0]["cases"][0]["scene_ms"] == 0.0
+    assert state["summary"]["scene_median_ms"] == 0.0 and state["summary"]["model_median_ms"] == state["summary"]["median_ms"]
+    with pytest.raises(ValueError):
+        benchmark.run(Fake(), rounds=1, cases=[case(0)], profile="elsewhere")
+
+
 # --- saved results ------------------------------------------------------------------------
 def test_results_are_saved_and_loaded_and_other_files_are_ignored(tmp_path):
     state = benchmark.run(Fake(), rounds=1, cases=[case(0), case(1)])

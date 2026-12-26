@@ -6,7 +6,7 @@ import time
 import tkinter as tk
 from tkinter import font as tkfont
 
-from . import benchmark, generalist, models, natural, shortcuts
+from . import benchmark, codex_bridge, generalist, models, natural, shortcuts
 from .look import BACK, KEY, NEXT, REFRESH, TICK, font, on_canvas
 from .models import CONFIG, EARS, KEYLESS, PC_EARS, PROVIDERS, SPEECH, TITLES, ModelError, Offer, provider_of
 from .system import MAC, PC, desktop
@@ -30,6 +30,8 @@ class Panel:
         self.hotkey_note, self.hotkey_bad = "", False   # the line under the shortcut
         self.hotkey_busy, self.hotkey_trying = False, ""  # the shortcut that is being registered
         self._keys_bottom = 0
+        self.bridge_busy, self.bridge_report = False, None   # Codex subscription bridge check (codex_bridge page)
+        self.bridge_note, self.bridge_bad = "", False
         self.ears = False                   # the pages are about the transcription model
         self.provider = ""                  # the one whose models are listed
         self.offers: dict[tuple, list[Offer]] = {}     # by what they are for and the provider
@@ -171,6 +173,8 @@ class Panel:
             self.main()
         elif self.page == "main":
             self.close()
+        elif self.page == "codex":
+            self.providers()
         elif self.page in ("providers", "voices", "mic", "bridge", "bench"):
             self.main()
         else:
@@ -441,6 +445,8 @@ class Panel:
         s = (b or {}).get("summary") if isinstance(b, dict) else None
         if s and s.get("median_ms") is not None:
             return f"{s['median_ms'] / 1000:.2f} s \u00b7 {len(b.get('rounds') or [])} rounds"
+        if s and s.get("total"):
+            return "No action"                     # the run finished but not one task produced an action
         return "Failed" if isinstance(b, dict) and b.get("error") else "Not run"
 
     def bench_page(self) -> None:
@@ -461,6 +467,18 @@ class Panel:
         rounds = [dict(r) for r in (state.get("rounds") or [])]
         s = benchmark.summarize({**state, "rounds": rounds}) if rounds else {}
         y, side = px(4), self.wide
+        current_profile = getattr(app, "bench_profile", "model")
+        shown_profile = state.get("profile") or "model"
+
+        # What each case's prompt is built from: the built-in test screens, or this desktop's front window.
+        label, tag = ("Screen: This desktop" if current_profile == "desktop" else "Screen: Built-in"), "bench-profile"
+        pill_w, pill_h = self.fonts["small"].measure(label) + px(20), px(24)
+        pill_x, pill_y = side - px(6) - pill_w, px(7)
+        pill, pill_bright = self._on(pill_w, pill_h, pill_h // 2, PLATE, BG), self._on(pill_w, pill_h, pill_h // 2, OVER, BG)
+        plate = self.head.create_image(pill_x, pill_y, anchor="nw", image=pill, tags=tag)
+        self.head.create_text(pill_x + pill_w / 2, pill_y + pill_h / 2, text=label, fill=DIM, font=self.fonts["small"], tags=tag)
+        self._press(self.head, tag, self._toggle_profile, (plate, pill, pill_bright),
+                    f"Benchmark screen: {'this desktop' if current_profile == 'desktop' else 'built-in test screens'}. Activate to switch")
 
         # The summary plate: the median first action in large type, with the spread and the details around it.
         high = px(84)
@@ -470,6 +488,8 @@ class Panel:
             c.create_text(side - px(14), y + px(16), anchor="e", text=f"p90 {self._seconds(s['p90_ms'])}", fill=DIM, font=self.fonts["small"])
         c.create_text(px(14), y + px(42), anchor="w", text=self._seconds(s.get("median_ms")), fill=INK, font=self.fonts["big"])
         bits = []
+        if shown_profile == "desktop" and s.get("scene_median_ms") is not None:
+            bits.append(f"screen {self._seconds(s['scene_median_ms'])}")
         if s.get("ttft_median_ms") is not None:
             bits.append(f"TTFT {self._seconds(s['ttft_median_ms'])}")
         if s.get("cached_pct") is not None:
@@ -507,24 +527,32 @@ class Panel:
                 msg = "Warming up the connection and the prompt cache\u2026"
             else:
                 msg = f"Round {min(rounds_n, (done - 2) // cases_n + 1)} of {rounds_n} \u00b7 {done} of {total} requests done"
-        elif state.get("summary") and state.get("summary", {}).get("median_ms") is not None:
+        elif state.get("summary") and state.get("summary", {}).get("total"):
             used = str(state.get("title") or state.get("model") or "Unknown model")
             when = str(state.get("when") or "")
-            msg = f"Last run: {used}" + (f" \u00b7 stopped: {str(state['error'])[:60]}" if state.get("error") else "")
-            bad = bool(state.get("error"))
+            if state["summary"].get("median_ms") is not None:
+                msg = f"Last run: {used}" + (f" \u00b7 stopped: {str(state['error'])[:60]}" if state.get("error") else "")
+                bad = bool(state.get("error"))
+            else:                                # it finished, but no task produced an action
+                why = ((state["summary"].get("errors") or [""])[0]) or str(state.get("error") or "")
+                msg = f"Last run: {used} \u00b7 no action taken" + (f" \u00b7 {why[:70]}" if why else "")
+                bad = True
             if when:
                 stamp = when[11:16] if when[:10] == time.strftime("%Y-%m-%d") else when[5:16]      # today: just the time
         elif state.get("error"):
             msg, bad = "Run ended early: " + str(state["error"]), True
+        elif current_profile == "desktop":
+            msg = f"Runs with {model.title if model else 'no model'} on this desktop's front window. Nothing is opened, clicked or typed."
         else:
             msg = f"Runs with {model.title if model else 'no model'}. Nothing is opened, clicked or typed."
         item = c.create_text(px(14), y, anchor="nw", width=side - px(28) - (px(42) if stamp else 0), text=msg, font=self.fonts["small"], fill=BAD if bad else FAINT)
         if stamp:
             c.create_text(side - px(14), y, anchor="ne", text=stamp, fill=FAINT, font=self.fonts["small"])
         y = c.bbox(item)[3] + px(6)
-        if not running and state.get("summary") and model is not None and state.get("model") != model.spec:
+        if not running and state.get("summary") and (shown_profile != current_profile or model is not None and state.get("model") != model.spec):
+            now_on = f"{model.title if model else 'this model'} on {'this desktop' if current_profile == 'desktop' else 'the built-in screens'}"
             item = c.create_text(px(14), y, anchor="nw", width=side - px(28), fill=DIM, font=self.fonts["small"],
-                                 text=f"Now using {model.title}. Run again to compare.")
+                                 text=f"Now using {now_on}. Run again to compare.")
             y = c.bbox(item)[3] + px(6)
         y += px(4)
 
@@ -584,9 +612,18 @@ class Panel:
     def _run_bench(self) -> None:
         if self.app.bench_running or self.app.busy:
             return
-        self.app.start_benchmark(benchmark.ROUNDS)
+        self.app.start_benchmark(benchmark.ROUNDS, getattr(self.app, "bench_profile", "model"))
         if self.page == "bench":
             self.bench_page()
+
+    def _toggle_profile(self) -> None:
+        """Switch between the built-in test screens and this desktop's real front window for the next run."""
+        if self.app.bench_running:
+            return
+        self.app.bench_profile = "desktop" if getattr(self.app, "bench_profile", "model") == "model" else "model"
+        if self.page == "bench":
+            self.bench_page()
+            self.app._announce("Benchmark screen: " + ("this desktop" if self.app.bench_profile == "desktop" else "built-in test screens"))
 
     # --- the summon shortcut ----------------------------------------------------------------
     def hotkey_page(self) -> None:
@@ -777,14 +814,118 @@ class Panel:
         current, ready = self._spec().partition(":")[0], self._has_key
         for name in sorted(SPEECH if ears else PROVIDERS, key=lambda n: (n != current, not ready(n), n in LOCAL, n == "custom")):
             state = ("No key needed" if name == "pc" else f"On this {PC}" if name in LOCAL else
-                     "Local bridge" if name == "opencodego" else "Key saved" if ready(name) else
+                     "Local bridge" if name in ("opencodego", "codex") else "Key saved" if ready(name) else
                      "Add an address" if name == "custom" else "Add a key")
             if name == "custom" and CONFIG.get("ZERODIVE_BASE_URL"):
                 state = "Address saved"
             has = name in LOCAL or name in KEYLESS or state.endswith("saved")
-            y = self._row(self.body, y, f"p-{name}", TITLES[name], lambda n=name, h=has: self._try_ears(PC_EARS, models.speech_title(PC_EARS)) if n == "pc" else self.models(n) if h else self.key(n), state,
+            y = self._row(self.body, y, f"p-{name}", TITLES[name], lambda n=name, h=has: self._pick_provider(n, h), state,
                           mark=TICK if name == current else NEXT)
         self._end(head, y)
+
+    def _pick_provider(self, name: str, has: bool) -> None:
+        """A provider row: the Codex subscription opens its bridge check; the others the models, or the key page."""
+        if not self.ears and name == "codex":
+            return self.codex_bridge_page()
+        if name == "pc":
+            return self._try_ears(PC_EARS, models.speech_title(PC_EARS))
+        return self.models(name) if has else self.key(name)
+
+    # --- Codex subscription through a local bridge ----------------------------------------------
+    def codex_bridge_page(self) -> None:
+        """Codex subscription as ZeroDive's brain through a local bridge (127.0.0.1:8792). One Quick bridge
+        button checks the Codex CLI login, starts the bridge and lists the models, so a first install is one click."""
+        self._begin("codex")
+        self.ears = False
+        app, c, px = self.app, self.body, self.px
+        head = self._title(models.TITLES["codex"])
+        busy = self.bridge_busy
+        report = dict(self.bridge_report) if isinstance(self.bridge_report, dict) else None
+        if not busy and report is None:
+            try:
+                found = codex_bridge.health(timeout=0.3)
+            except Exception:  # noqa: BLE001 - a health check must never break the page
+                found = None
+            if found:
+                report = {"ok": True, "code": "ready", "message": "Codex bridge is already running.",
+                          "models": list(found.get("models") or []), "base_url": codex_bridge.base_url()}
+        title, note, bad = "Not connected yet", "Press Quick bridge to check Codex and start the bridge.", False
+        ready = False
+        if busy:
+            title, note = "Checking Codex\u2026", self.bridge_note or "Looking for Codex and starting the bridge\u2026"
+        elif report is not None:
+            ready, bad = bool(report.get("ok")), not report.get("ok")
+            note = self.bridge_note or str(report.get("message") or "")
+            title = "Ready" if ready else {"no-codex": "Codex CLI not found", "not-logged-in": "Codex is not signed in",
+                                           "bridge-down": "Bridge did not start"}.get(str(report.get("code")), "Bridge not ready")
+        shown_models = len(report.get("models") or []) if report is not None else 0
+
+        y = px(4)
+        words = c.create_text(px(14), y, anchor="nw", width=self.wide - px(28), font=self.fonts["small"], fill=FAINT,
+                              text="Use your signed-in Codex subscription (the ChatGPT login of the Codex CLI) as ZeroDive's brain. "
+                                   "A small bridge on this PC talks to Codex; no API key is needed. The Generalist bridge stays separate.")
+        y = c.bbox(words)[3] + px(8)
+        high = px(66)
+        self._plate(c, 0, y, self.wide, high, px(11), PLATE)
+        c.create_text(px(14), y + px(15), anchor="w", text="Codex bridge", fill=FAINT, font=self.fonts["small"])
+        c.create_text(px(14), y + px(35), anchor="w", text=title, fill=BAD if bad else BLUE if ready else INK, font=self.fonts["bold"])
+        where = codex_bridge.base_url() + (f" \u00b7 {shown_models} model{'' if shown_models == 1 else 's'}" if ready and shown_models else "")
+        c.create_text(px(14), y + px(53), anchor="w", text=self._short(where, self.wide - px(28), "small"), fill=FAINT, font=self.fonts["small"])
+        y += high + px(10)
+
+        tag, high = "codex-go", px(38)
+        if busy:
+            label, colour, text_colour, disabled = "Checking\u2026", PLATE, DIM, True
+        elif ready:
+            label, colour, text_colour, disabled = "Choose a Codex model", BLUE, DARK, False
+        else:
+            label, colour, text_colour, disabled = "Quick bridge", BLUE, DARK, False
+        usual, bright = self._on(self.wide - px(8), high, px(10), colour, BG), self._on(self.wide - px(8), high, px(10), "#b6dbfc", BG)
+        plate = c.create_image(px(4), y, anchor="nw", image=usual, tags=tag)
+        c.create_text(self.wide / 2, y + high / 2, text=label, fill=text_colour, font=self.fonts["bold"], tags=tag)
+        if not disabled:
+            self._press(c, tag, (lambda: self.models("codex")) if ready else self._bridge_check, (plate, usual, bright),
+                        "Choose a Codex model" if ready else "Quick bridge: check Codex and start the local bridge")
+        y += high + px(10)
+        if note:
+            item = c.create_text(px(14), y, anchor="nw", width=self.wide - px(28), text=note, font=self.fonts["small"], fill=BAD if bad else FAINT)
+            y = c.bbox(item)[3] + px(8)
+        if ready and not busy:
+            y = self._row(c, y, "codex-check", "Check the bridge again", self._bridge_check)
+        codex = codex_bridge.codex_path()
+        need = ("Codex CLI: found" if codex else "Codex CLI: not found (install: npm install -g @openai/codex)") + " \u00b7 sign in with: codex login"
+        item = c.create_text(px(14), y + px(2), anchor="nw", width=self.wide - px(28), text=need, font=self.fonts["small"], fill=FAINT)
+        self.about = f"Codex subscription bridge. {title}." + (f" {note}" if note else "") + " Quick bridge checks Codex and starts the bridge."
+        self._end(head, c.bbox(item)[3] + px(8), 420)
+
+    def _bridge_check(self) -> None:
+        """Quick bridge: check Codex and its login, start the local bridge (if it is not already running) and load the models."""
+        if self.bridge_busy:
+            return
+        self.bridge_busy, self.bridge_report = True, None
+        self.bridge_note, self.bridge_bad = "Checking Codex and starting the bridge\u2026", False
+        if self.page == "codex":
+            self.codex_bridge_page()
+        self.app._announce("Checking the Codex bridge.")
+
+        def work():
+            try:
+                report = codex_bridge.quick_bridge()
+            except Exception as e:  # noqa: BLE001 - show what went wrong instead of staying busy
+                report = {"ok": False, "code": "error", "message": f"{type(e).__name__}: {str(e)[:160]}",
+                          "base_url": codex_bridge.base_url(), "models": []}
+
+            def show():
+                self.bridge_busy, self.bridge_report = False, report
+                self.bridge_note, self.bridge_bad = str(report.get("message") or ""), not report.get("ok")
+                if report.get("ok"):
+                    count = len(report.get("models") or [])
+                    self.bridge_note = f"{self.bridge_note} {count} model{'' if count == 1 else 's'} ready."
+                if self.page == "codex":
+                    self.codex_bridge_page()
+                    self.app._announce(self.bridge_note)
+            self.app.ui.put(show)
+        threading.Thread(target=work, daemon=True).start()
 
     def key(self, provider: str, problem: str = "") -> None:
         """The user pastes a key here. It is hidden, kept in .env on this PC, and sent to that provider only."""

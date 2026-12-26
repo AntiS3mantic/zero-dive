@@ -14,7 +14,7 @@ import tkinter as tk
 
 from PIL import Image, ImageDraw, ImageTk
 
-from . import benchmark, generalist, ink, models, shortcuts
+from . import benchmark, codex_bridge, generalist, ink, models, shortcuts
 from .agent import NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, Outcome, Turn, system_prompt, wants_answer
 from .allow import ALWAYS
 from .eyes import Eyes
@@ -77,6 +77,7 @@ class App:
         self._hotkey_stop, self._hotkey_thread = None, None
         self.bench = benchmark.load(BENCHMARK)     # last finished benchmark (shown on the page and the settings row)
         self.bench_running = False                # a benchmark run is in progress in its own thread
+        self.bench_profile = "model"              # "model": built-in test screens; "desktop": read this PC's front window
         self.pondering = False                     # the model is thinking before it writes
         self.permit_lasts = False                  # this may be allowed for the whole task
         self.paused = False                        # the user has the mouse, so ZeroDive waits
@@ -355,11 +356,12 @@ class App:
         self._save(place=None)
 
     # --- benchmark (the fixed first-action protocol, no desktop input) ---------------------------
-    def start_benchmark(self, rounds: int = benchmark.ROUNDS) -> None:
+    def start_benchmark(self, rounds: int = benchmark.ROUNDS, profile: str = "model") -> None:
         """Run the fixed first-action benchmark in the background with the current model.
 
         It sends real requests to the current provider, but no mouse or keyboard input and opens nothing
-        on the desk; a task that is running now must finish first. Results show on the Benchmark page."""
+        on the desk; a task that is running now must finish first. Results show on the Benchmark page.
+        `profile` is "model" (built-in test screens) or "desktop" (also read this PC's front window, no input)."""
         if self.bench_running:
             return
         if self.busy:
@@ -373,8 +375,9 @@ class App:
         known = {"title": model.title, "levels": model.levels, "vision": model.vision, "most": model.most}
         blind = bool(self.screen_reader)
         rounds = max(1, int(rounds))
+        profile = profile if profile in benchmark.PROFILES else "model"
         self.bench_running = True
-        self.bench = {"protocol": benchmark.PROTOCOL, "model": spec, "title": model.title, "effort": effort,
+        self.bench = {"protocol": benchmark.PROTOCOL, "profile": profile, "model": spec, "title": model.title, "effort": effort,
                       "rounds_requested": rounds, "warmup": None, "rounds": [], "summary": None, "error": "",
                       "when": time.strftime("%Y-%m-%d %H:%M:%S"), "seconds": 0.0, "done": 0,
                       "total": 1 + rounds * len(benchmark.CASES)}
@@ -418,9 +421,9 @@ class App:
             m = None
             try:
                 m = Model(spec, effort, known)
-                benchmark.run(m, rounds=rounds, progress=on_event, blind=blind, should_stop=lambda: self.closing)
+                benchmark.run(m, rounds=rounds, progress=on_event, blind=blind, should_stop=lambda: self.closing, profile=profile)
             except Exception as e:  # noqa: BLE001 - show the failure on the page instead of staying "running"
-                state = {"protocol": benchmark.PROTOCOL, "model": spec, "title": known["title"], "effort": effort,
+                state = {"protocol": benchmark.PROTOCOL, "profile": profile, "model": spec, "title": known["title"], "effort": effort,
                          "rounds_requested": rounds, "warmup": None, "rounds": [], "summary": None,
                          "error": f"{type(e).__name__}: {str(e)[:200]}", "when": time.strftime("%Y-%m-%d %H:%M:%S"), "seconds": 0.0}
                 on_event({"event": "done", "state": state})
@@ -1239,12 +1242,18 @@ class App:
         overlay.ready()
         eyes = Eyes()
         self.agent = Agent(self.model, eyes, Hands(), confirm=self._confirm, ask=self._ask, overlay=overlay,
-                           show=lambda s: self.ui.put(lambda: self._add("step", s, None)), say=self._tell)
+                           show=lambda s: self.ui.put(lambda: self._add("step", s, None)), say=self._tell,
+                           live=models.CONFIG.get("ZERODIVE_LIVE", "1") != "0")     # background screen observer (live.py)
         self.agent.hands.aside, self.agent.hands.on_bar = self._aside, self._on_bar
         self.agent.hands.on_pause, self.agent.hands.hold = self._pause, lambda: self.panel.shown or bool(self.typing)
         self.agent.on_ignore, self.agent.screen_reader = self._ignored, self.screen_reader
         self.agent.newer = lambda: any(self._is_request(job) for job in list(self.jobs.queue))
         self.overlay, self.eyes = overlay, eyes
+        if self.model and self.model.provider == "codex":
+            try:
+                codex_bridge.start()        # a saved Codex model must keep working after a restart
+            except Exception:  # noqa: BLE001 - the bridge page can still start it by hand
+                pass
         if self.model:
             self.model.warm()
             threading.Thread(target=self._prime_prompt, args=(self.model,), daemon=True).start()
@@ -1606,6 +1615,12 @@ class App:
             return
         self.closing = True
         desktop.let_go()
+        try:
+            stopper = threading.Thread(target=codex_bridge.stop, daemon=True)   # only a bridge this process started
+            stopper.start()
+            stopper.join(0.8)
+        except Exception:  # noqa: BLE001 - closing must never wait on the bridge
+            pass
         if self.agent:
             self.agent.hands.stop("ZeroDive was closed")
         self.answers.put(None)

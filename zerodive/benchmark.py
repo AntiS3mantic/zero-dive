@@ -19,12 +19,13 @@ import time
 from pathlib import Path
 
 from . import agent
-from .eyes import Control, Scene
+from .eyes import Control, Eyes, Scene
 from .models import ModelError, lines
 from .script import BadLine, parse
 from .window import Window
 
 PROTOCOL = "first-action-v1"
+PROFILES = ("model", "desktop")      # built-in test screens, or this desktop's front window read live (no input sent)
 ROUNDS = 3
 # Lines that are not an action yet: instructions to the loop or notes to the user rather than acting.
 META = {"ignore", "goal", "done", "look", "say", "ask"}
@@ -92,9 +93,13 @@ def scene_for(case_id: str) -> Scene:
     return _scene(case_id)
 
 
-def build_text(model, case: dict) -> str:
-    """The user message the agent would send on its first turn for this synthetic screen."""
-    screen = agent.describe(scene_for(case["id"]), image=False, others=False)
+def build_text(model, case: dict, scene: Scene | None = None) -> str:
+    """The user message the agent would send on its first turn. Without `scene` it is the case's built-in
+    test screen (no real desktop is read); with it, that scene exactly as the real agent describes it."""
+    if scene is None:
+        screen = agent.describe(scene_for(case["id"]), image=False, others=False)
+    else:
+        screen = agent.describe(scene, image=False)
     return agent.prompt_for("", case["task"], "", "", screen, False)
 
 
@@ -110,13 +115,23 @@ def p90(values: list[float]) -> float | None:
     return v[max(1, math.ceil(0.9 * len(v))) - 1]
 
 
-def run_case(model, system: str, case: dict) -> dict:
-    """One task: measure when the first acting line is complete and parses."""
+def run_case(model, system: str, case: dict, reader=None) -> dict:
+    """One task: measure when the first acting line is complete and parses. `reader`: optional function that
+    returns the real scene for this case; the clock starts before it, so `scene_ms` is part of `first_ms`."""
     started = time.perf_counter()
     out = {"id": case["id"], "label": case["label"], "task": case["task"], "first_ms": None, "ttft_ms": None,
-           "prompt_ms": 0.0, "action": "", "valid": False, "error": "", "tokens_in": 0, "cached": 0, "tokens_out": 0}
-    text = build_text(model, case)
-    out["prompt_ms"] = _round1((time.perf_counter() - started) * 1000)
+           "scene_ms": 0.0, "prompt_ms": 0.0, "action": "", "valid": False, "error": "", "tokens_in": 0, "cached": 0, "tokens_out": 0}
+    scene = None
+    if reader is not None:
+        try:
+            scene = reader()
+        except Exception as e:  # noqa: BLE001 - a failed screen read is an error of this case, not of the run
+            out["error"] = f"screen read failed: {type(e).__name__}: {str(e)[:120]}"
+            scene = Scene(None, readable=False, taken=time.perf_counter())
+        out["scene_ms"] = _round1((time.perf_counter() - started) * 1000)
+    mark = time.perf_counter()
+    text = build_text(model, case, scene)
+    out["prompt_ms"] = _round1((time.perf_counter() - mark) * 1000)
     stream = None
     try:
         stream = model.stream(system, text, "", max_tokens=1200, tries=4, earlier=(), think=False)
@@ -158,7 +173,8 @@ def summarize(state: dict) -> dict:
     """Adds state['summary'] from the measured rounds (warm-up is never counted)."""
     cases = [c for r in state.get("rounds", []) for c in r.get("cases", [])]
     good = [c["first_ms"] for c in cases if c.get("valid") and c.get("first_ms") is not None]
-    ttft = [c["ttft_ms"] for c in cases if c.get("valid") and c.get("ttft_ms")]
+    reads = [c.get("scene_ms") or 0.0 for c in cases if c.get("valid") and c.get("first_ms") is not None]
+    ttft = [c["ttft_ms"] for c in cases if c.get("valid") and c["ttft_ms"]]
     tin = sum(int(c.get("tokens_in") or 0) for c in cases if c.get("valid"))
     cached = sum(int(c.get("cached") or 0) for c in cases if c.get("valid"))
     errors = []                      # the same failure often repeats in every round: name each once
@@ -169,6 +185,9 @@ def summarize(state: dict) -> dict:
         "median_ms": _round1(statistics.median(good)) if good else None,
         "p90_ms": _round1(p90(good)),
         "ttft_median_ms": _round1(statistics.median(ttft)) if ttft else None,
+        "scene_median_ms": _round1(statistics.median(reads)) if reads else 0.0,
+        "model_median_ms": _round1(statistics.median([c["first_ms"] - (c.get("scene_ms") or 0.0) for c in cases
+                                                      if c.get("valid") and c.get("first_ms") is not None])) if good else None,
         "valid": len(good), "total": len(cases),
         "tokens_in": tin, "cached": cached,
         "cached_pct": round(100.0 * cached / tin, 1) if tin else None,
@@ -178,18 +197,29 @@ def summarize(state: dict) -> dict:
     return state["summary"]
 
 
-def run(model, rounds: int = ROUNDS, progress=None, blind: bool = False, cases=None, should_stop=None) -> dict:
+def run(model, rounds: int = ROUNDS, progress=None, blind: bool = False, cases=None, should_stop=None,
+        profile: str = "model", reader=None) -> dict:
     """Run the whole protocol: one warm-up request, then `rounds` rounds of every case.
     `progress(event: dict)` is called from this thread with:
-      start, warmup, case, round, done."""
+      start, warmup, case, round, done.
+    `profile`: "model" uses the built-in test screens (synthetic, no real desktop read). "desktop" reads
+    this desktop's front window for every case, as the real agent does, and counts that read in `first_ms`;
+    nothing is clicked or typed either way. `reader`: optional scene reader for tests."""
+    profile = profile or "model"
+    if profile not in PROFILES:
+        raise ValueError(f"unknown benchmark profile: {profile!r} (use {' or '.join(PROFILES)})")
     cases = list(cases or CASES)
     rounds = max(1, int(rounds))
     system = agent.system_prompt(model, blind)
     started = time.perf_counter()
     total = 1 + rounds * len(cases)
-    state = {"protocol": PROTOCOL, "model": model.spec, "title": model.title, "effort": getattr(model, "effort", "") or "",
+    state = {"protocol": PROTOCOL, "profile": profile, "model": model.spec, "title": model.title, "effort": getattr(model, "effort", "") or "",
              "rounds_requested": rounds, "warmup": None, "rounds": [], "summary": None, "error": "",
              "when": time.strftime("%Y-%m-%d %H:%M:%S"), "seconds": 0.0}
+    eyes = None
+    if profile == "desktop" and reader is None:
+        eyes = Eyes(screen=False)            # controls only: the benchmark never takes a screenshot
+        reader = lambda: eyes.scene()        # noqa: E731
 
     def emit(event: str, **kw):
         if progress:
@@ -200,39 +230,46 @@ def run(model, rounds: int = ROUNDS, progress=None, blind: bool = False, cases=N
 
     emit("start", rounds=rounds, cases=len(cases), total=total)
     done = 0
-    if should_stop and should_stop():
-        state["error"] = "Stopped."
+    try:
+        if should_stop and should_stop():
+            state["error"] = "Stopped."
+            summarize(state)
+            emit("done", state=state)
+            return state
+        # The warm-up is one uncounted request: it opens the connection and puts the system prompt into the
+        # provider's cache, so round 1 measures a warm system prompt as it is in real use.
+        res = run_case(model, system, cases[0], reader)
+        state["warmup"] = res
+        done = 1
+        emit("warmup", result=res, done=done, total=total)
+        for r in range(1, rounds + 1):
+            round_cases, stopped = [], False
+            for i, case in enumerate(cases):
+                if should_stop and should_stop():
+                    stopped = True
+                    break
+                res = run_case(model, system, case, reader)
+                round_cases.append(res)
+                done += 1
+                emit("case", round=r, index=i, result=res, done=done, total=total)
+            if round_cases:                      # a round stopped half way keeps what it measured
+                good = [c["first_ms"] for c in round_cases if c["valid"] and c["first_ms"] is not None]
+                round_summary = {"round": r, "cases": round_cases, "median_ms": _round1(statistics.median(good)) if good else None}
+                state["rounds"].append(round_summary)
+                emit("round", round=r, summary=round_summary, done=done, total=total)
+            if stopped:
+                state["error"] = "Stopped."
+                break
+        state["seconds"] = round(time.perf_counter() - started, 1)
         summarize(state)
         emit("done", state=state)
         return state
-    # The warm-up is one uncounted request: it opens the connection and puts the system prompt into the
-    # provider's cache, so round 1 measures a warm system prompt as it is in real use.
-    res = run_case(model, system, cases[0])
-    state["warmup"] = res
-    done = 1
-    emit("warmup", result=res, done=done, total=total)
-    for r in range(1, rounds + 1):
-        round_cases, stopped = [], False
-        for i, case in enumerate(cases):
-            if should_stop and should_stop():
-                stopped = True
-                break
-            res = run_case(model, system, case)
-            round_cases.append(res)
-            done += 1
-            emit("case", round=r, index=i, result=res, done=done, total=total)
-        if round_cases:                      # a round stopped half way keeps what it measured
-            good = [c["first_ms"] for c in round_cases if c["valid"] and c["first_ms"] is not None]
-            round_summary = {"round": r, "cases": round_cases, "median_ms": _round1(statistics.median(good)) if good else None}
-            state["rounds"].append(round_summary)
-            emit("round", round=r, summary=round_summary, done=done, total=total)
-        if stopped:
-            state["error"] = "Stopped."
-            break
-    state["seconds"] = round(time.perf_counter() - started, 1)
-    summarize(state)
-    emit("done", state=state)
-    return state
+    finally:
+        if eyes is not None:
+            try:
+                eyes.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 # ------------------------------------------------------------------ saved results

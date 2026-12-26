@@ -18,6 +18,8 @@ from typing import Iterator
 
 import httpx
 
+from . import codex_bridge
+
 ROOT = Path(__file__).resolve().parents[1]
 ENV = ROOT / ".env"
 WINDOW = ROOT / "window.json"       # holds what was chosen in the window, under "brain"
@@ -48,8 +50,24 @@ PROVIDERS = {
     # OpenCode Go through the local OpenCode Go bridge (no API key: the bridge holds the OpenCode login).
     # The fast, non-thinking Flash variant is the default computer-use brain.
     "opencodego": Provider("http://127.0.0.1:8791/v1", "", "deepseek-v4.1-flash-fast", {"reasoning_effort": "none"}),
+    # Codex subscription (the ChatGPT login of the Codex CLI) through a local bridge on 127.0.0.1:8792 (no API key).
+    # The model list, which models exist and their effort levels come from the bridge's own model list.
+    "codex": Provider("http://127.0.0.1:8792/v1", "", "gpt-6.1-terra", {"reasoning_effort": "low"}),
     "custom": Provider("", "ZERODIVE_API_KEY"),     # address in ZERODIVE_BASE_URL
 }
+
+# Friendly names and the order Codex models are listed in (the bridge's list is merged in, so newer ones show up too).
+CODEX_MODELS = [
+    ("gpt-6.1-terra", "GPT-6.1 Terra"),
+    ("gpt-6.2-sol", "GPT-6.2 Sol"),
+    ("gpt-6.3-astra", "GPT-6.3 Astra"),
+    ("gpt-6.2-astra", "GPT-6.2 Astra"),
+    ("gpt-6.1-sol", "GPT-6.1 Sol"),
+    ("gpt-6-astra", "GPT-6 Astra"),
+    ("gpt-6-sol", "GPT-6 Sol"),
+    ("gpt-6-luna", "GPT-6 Luna"),
+    ("gpt-5.6-luna", "GPT-5.6 Luna"),
+]
 
 # OpenCode Go models known to work through the bridge. The bridge's own /models list is merged in;
 # this keeps the fast Flash variant and friends visible even though /models only lists a subset.
@@ -64,7 +82,7 @@ OPENCODEGO_MODELS = [
     ("kimi-k3.2-flash", "Kimi K3.2 Flash"),
     ("minimax-m4", "MiniMax M4"),
 ]
-KEYLESS = {"opencodego"}         # needs no API key; nothing to paste on its key page
+KEYLESS = {"opencodego", "codex"}         # need no API key; nothing to paste on their key page
 
 
 SPEECH_ONLY = {"mistral": Provider("https://api.mistral.ai/v1", "MISTRAL_API_KEY"), "pc": Provider("", "")}
@@ -77,7 +95,8 @@ FREE_BACKUPS = ["google/gemma-4-31b-it:free", "google/gemma-4-26b-a4b-it:free"]
 
 TITLES = {"deepseek": "DeepSeek", "openrouter": "OpenRouter", "openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Google Gemini",
           "moonshot": "Moonshot (Kimi)", "fireworks": "Fireworks", "groq": "Groq", "ollama": "Ollama", "lmstudio": "LM Studio",
-          "opencodego": "OpenCode Go", "custom": "Other address", "mistral": "Mistral", "pc": "This Mac" if sys.platform == "darwin" else "This PC"}
+          "opencodego": "OpenCode Go", "codex": "Codex subscription", "custom": "Other address", "mistral": "Mistral",
+          "pc": "This Mac" if sys.platform == "darwin" else "This PC"}
 LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 # Thinking counts against the length of the reply, so it gets room of its own.
 ROOM = {"none": 0, "minimal": 2000, "low": 4000, "medium": 8000, "high": 12000, "xhigh": 24000, "max": 24000}
@@ -91,6 +110,9 @@ def levels_of(provider: str, model: str) -> list[str]:
     if provider == "opencodego":
         # The OpenCode Go bridge passes reasoning_effort through. DeepSeek V4.1 Flash takes none/low/high/max.
         return ["none", "low", "high", "max"] if "deepseek-v4.1-flash" in model.lower() else ["none", "low", "medium", "high"]
+    if provider == "codex":
+        # Codex models always think at some effort; the bridge's model list says which levels each one offers.
+        return ["low", "medium", "high", "xhigh", "max"]
     if provider == "openai":
         return ["none", "low", "medium", "high", "xhigh"]
     if provider == "gemini":
@@ -192,6 +214,8 @@ def pick(spec: str = "") -> tuple[str, str]:
     # No key anywhere: the local OpenCode Go bridge needs none. Use its fast default when it is running.
     if bridge_up():
         return "opencodego", PROVIDERS["opencodego"].model
+    if codex_bridge.health():
+        return "codex", PROVIDERS["codex"].model
     raise ModelError("no API key found. Put one in the .env file (see .env.example), or run the OpenCode Go bridge")
 
 
@@ -215,6 +239,8 @@ def address(provider: str) -> tuple[str, dict]:
         url = CONFIG.get("ZERODIVE_BASE_URL", "")
     elif provider == "opencodego":
         url = CONFIG.get("ZERODIVE_OPENCODEGO_URL") or p.url
+    elif provider == "codex":
+        url = CONFIG.get("ZERODIVE_CODEX_URL") or codex_bridge.base_url()
     else:
         url = p.url
     url = url.rstrip("/")
@@ -247,7 +273,15 @@ def _rows(provider: str, params: dict | None = None) -> list[dict]:
     try:
         r = httpx.get(url + "/models", headers=headers, params={"limit": 1000} if provider == "anthropic" else params, timeout=20)
     except httpx.HTTPError as e:
+        if provider == "codex":
+            raise ModelError("The Codex bridge is not running. Open Provider, choose Codex subscription and press Quick bridge.") from e
         raise ModelError(f"{title} is not running on this computer" if provider in ("ollama", "lmstudio") else f"could not reach {title}") from e
+    if provider == "codex" and r.status_code != 200:
+        try:
+            why = r.json()["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            why = f"status {r.status_code}"
+        raise ModelError(f"Codex bridge: {why}", r.status_code)
     if r.status_code in (400, 401, 403):
         raise ModelError(f"{title} did not accept the key", 401)
     try:
@@ -279,6 +313,8 @@ def model_title(provider: str, name: str) -> str:
     """A friendly name for a model, where this fork knows one."""
     if provider == "opencodego":
         return dict(OPENCODEGO_MODELS).get(name, name)
+    if provider == "codex":
+        return dict(CODEX_MODELS).get(name, name)
     return name.rpartition("/")[2]
 
 
@@ -330,9 +366,28 @@ def _opencodego_models() -> list[Offer]:
     return sorted(by_id.values(), key=lambda o: (order.get(o.id, len(order)), o.title.lower()))
 
 
+def _codex_models() -> list[Offer]:
+    """Models the signed-in Codex subscription offers, through the local bridge. Levels and vision come from
+    the bridge's own model list; nothing has an effort 'none', so quick mode is not used with them."""
+    by_id: dict[str, Offer] = {}
+    for m in _rows("codex"):
+        name = str(m.get("id") or "").strip()
+        if not name:
+            continue
+        levels = [str(x) for x in (m.get("levels") or []) if str(x) in LEVELS] or ["low", "medium", "high"]
+        by_id[name] = Offer(name, dict(CODEX_MODELS).get(name) or str(m.get("title") or name),
+                            vision=bool(m.get("vision", True)), levels=levels, most=0)
+    if not by_id:
+        raise ModelError("The Codex bridge listed no models. Check that Codex is signed in: run codex login.")
+    order = {name: i for i, (name, _) in enumerate(CODEX_MODELS)}
+    return sorted(by_id.values(), key=lambda o: (order.get(o.id, len(order)), o.title.lower()))
+
+
 def list_models(provider: str) -> list[Offer]:
     if provider == "opencodego":
         return _opencodego_models()
+    if provider == "codex":
+        return _codex_models()
     found = []
     for m in _rows(provider):
         name = str(m.get("id", "")).removeprefix("models/")

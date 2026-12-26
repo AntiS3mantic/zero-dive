@@ -382,8 +382,9 @@ def changed_fraction(a: np.ndarray, b: np.ndarray) -> float:
 
 
 class Eyes:
-    def __init__(self):
-        self.screen = Screen()
+    def __init__(self, screen: bool = True):
+        # `screen=False`: only the control reader, for a background observer that never takes pictures.
+        self.screen = Screen() if screen else None
         self.reader = ControlReader()
 
     def close(self) -> None:

@@ -27,6 +27,7 @@ class Result:
     proves: bool = False    # the runner saw the outcome itself, so no second look is needed
     taken: bool = False     # not done or not finished, because the user took the mouse or keyboard
     look: bool = False      # the model should see a picture of what is there now
+    scene: Scene | None = None   # the screen the runner itself saw when it proved this (if it did)
 
     @property
     def go_on(self) -> bool:
@@ -201,8 +202,11 @@ class Runner:
     STILL = 2.5      # a screen without any movement for this long is not loading any more
     REACT = 0.7      # how long an app gets to show a reaction
     FIND = 4.0       # how long to wait for a control to appear
+    FRESH = 1.2      # a scene read after the last input is reused for the next turn only while younger than this
 
     MARK_SECONDS = 120
+    proof: tuple[Scene, float] | None = None   # the freshest scene the runner itself read after an input
+    used_prefetched = ""                       # "stream" | "proof" when the last look reused a read instead of reading
 
     def __init__(self, eyes: Eyes, hands: Hands, confirm=None, log=None, overlay: Overlay | None = None):
         self.overlay = overlay
@@ -233,10 +237,17 @@ class Runner:
         hands.on_type = self.watch.typing
         self.steps = Steps(self)         # what was done, to take it back
         self.missed = ""                 # a question behind the window that the model is shown
+        self.proof, self.used_prefetched = None, ""     # see look(), _noted()
+
+    def _noted(self, scene: Scene) -> Scene:
+        """Remember the scene just read after an input; the next turn may use it instead of reading again."""
+        self.proof = (scene, time.perf_counter())
+        return scene
 
     # --- entry ----------------------------------------------------------------------------
     def run(self, action: Action) -> Result:
         start, first = time.perf_counter(), self.hands.sent
+        self.proof = None                # whatever is read or proven from here on belongs to this action
         was = self.steps.before(action)
         if action.verb not in ("expect", "wait"):
             self.watch.acts(action)
@@ -273,21 +284,52 @@ class Runner:
         result.ms = (time.perf_counter() - start) * 1000
         return result
 
-    def look(self) -> Scene:
-        """Fresh scene for the model. Chromium builds its control tree on first request, so give it a moment."""
+    @staticmethod
+    def _front_hwnd() -> int:
+        """The window the model should work in: the window in front, or the one behind ZeroDive's own card."""
+        hwnd = desktop.foreground()
+        if hwnd and desktop.pid_of(hwnd) in desktop.OWN_PIDS:
+            hwnd = next((x.hwnd for x in desktop.windows()), 0)
+        return hwnd
+
+    def _reusable(self, scene: Scene | None, now: float) -> bool:
+        """Can this earlier read stand in for a fresh one right now?"""
+        if scene is None or not scene.readable or not scene.window or now - scene.taken > self.FRESH:
+            return False
+        if scene.window.hwnd != self._front_hwnd():
+            return False
+        # A browser whose tree was never warmed still gets its normal first read, which builds it.
+        return not (scene.window.hwnd not in self._awake and scene.window.cls.startswith(("Chrome_WidgetWin", "Mozilla"))
+                    and sum(c.role in ACTIONABLE for c in scene.controls) < 12)
+
+    def look(self, prefetched: Scene | None = None) -> Scene:
+        """Scene for the model. Chromium builds its control tree on first request, so give it a moment.
+        `prefetched` is a scene another reader took after the last input; the runner's own proof scene is
+        used the same way. Either is taken only when it is fresh and still the window in front, so the
+        common case of "the action was just proven" skips a second, identical read; otherwise this reads."""
+        self.used_prefetched = ""
+        meddled = self.hands.meddled
         self.hands.give_way()
         self.hands.regain()
         self.hands.meddled = False
-        scene = self.eyes.scene(1.0)
-        end = time.perf_counter() + 1.2
-        while (scene.window and scene.window.hwnd not in self._awake
-               and scene.window.cls.startswith(("Chrome_WidgetWin", "Mozilla"))
-               and sum(c.role in ACTIONABLE for c in scene.controls) < 12 and time.perf_counter() < end):
-            self.hands.sleep(0.12)
-            newer = self.eyes.scene(1.0)
-            if len(newer.controls) == len(scene.controls) and len(newer.controls) > 25:
-                break
-            scene = newer
+        now = time.perf_counter()
+        scene, proof = None, self.proof
+        if not (meddled or self.hands.meddled):
+            if self._reusable(prefetched, now):
+                scene, self.used_prefetched = prefetched, "stream"
+            elif proof is not None and self._reusable(proof[0], now):
+                scene, self.used_prefetched = proof[0], "proof"
+        if scene is None:
+            scene = self.eyes.scene(1.0)
+            end = time.perf_counter() + 1.2
+            while (scene.window and scene.window.hwnd not in self._awake
+                   and scene.window.cls.startswith(("Chrome_WidgetWin", "Mozilla"))
+                   and sum(c.role in ACTIONABLE for c in scene.controls) < 12 and time.perf_counter() < end):
+                self.hands.sleep(0.12)
+                newer = self.eyes.scene(1.0)
+                if len(newer.controls) == len(scene.controls) and len(newer.controls) > 25:
+                    break
+                scene = newer
         if scene.window:
             self._awake.add(scene.window.hwnd)
         self.seen = scene
@@ -554,6 +596,7 @@ class Runner:
         if not window:
             return
         rect, end = desktop.frame_rect(window), time.perf_counter() + seconds
+        self.proof = None               # the screen is moving: whatever was read before is no longer the screen now
         last, calm = self.eyes.screen.thumb(rect), 0
         while time.perf_counter() < end and calm < 2:
             self.hands.sleep(0.12)
@@ -591,7 +634,7 @@ class Runner:
         while True:
             self.hands.sleep(0.015)
             self.hands.regain()          # a click by the user must not pass for our own success
-            scene = self.eyes.scene()
+            scene = self._noted(self.eyes.scene())
             if before.window and not desktop.shown(before.window.hwnd):
                 self.closed = (before.window.hwnd, before.window.title)
                 return Result("ok", f'that closed "{before.window.title[:60]}"; now in front: "{desktop.title(desktop.foreground())[:60]}"', proves=True)
@@ -995,7 +1038,8 @@ class Runner:
             end = time.perf_counter() + (0.3 if unseen else 1.0)
             while time.perf_counter() < end:
                 self.hands.sleep(0.03)
-                f = self.eyes.scene().focused
+                seen = self._noted(self.eyes.scene())
+                f = seen.focused
                 got = f.value if f and not page(f) else ""
                 if self.steps.field and f and f.key == before.focused.key:
                     self.steps.field.after = f.value
@@ -1160,9 +1204,9 @@ class Runner:
                     last, moved, window = now, time.perf_counter(), desktop.foreground()
                 elif time.perf_counter() - moved > still:
                     return Result("fail", bad + f", and nothing has moved for {still:g} seconds")
-            scene = self.eyes.scene()
+            scene = self._noted(self.eyes.scene())
             if scene.readable and test(scene):
-                return Result("ok", good)
+                return Result("ok", good, scene=scene)
             if watched and time.perf_counter() - looked > 0.25:
                 up = self.watch.check(watched, not self.hurry)
                 if up:
@@ -1214,8 +1258,9 @@ class Runner:
                     return True
         return False
 
-    def is_news(self, a: Action) -> bool:
-        """Was this not yet so on the screen the model was shown? Only then does it prove that the actions since did something."""
+    def is_news(self, a: Action, scene: Scene | None = None) -> bool:
+        """Was this not yet so on the screen the model was shown? Only then does it prove that the actions since did something.
+        `scene` is the read that just proved the expectation; without it, the screen is read once more."""
         if a.words[0] == "gone" and self._was_closed(a.text):
             return True
         if not self.seen or not self.holds(a, self.seen):
@@ -1225,7 +1270,7 @@ class Runner:
         # The word was there before, but perhaps not in this text: "2 guesses left" after "3 guesses left".
         want = norm(a.text)
         found = lambda scene: {_timeless(x) for c in scene.controls for x in (c.name, c.value) if want in norm(x)}
-        return bool(found(self.eyes.scene()) - found(self.seen))
+        return bool(found(scene if scene is not None else self.eyes.scene()) - found(self.seen))
 
     def _was_closed(self, name: str) -> bool:
         """Right after closing Calculator, gone "Calculator" means its window, not that word in the window behind it."""
