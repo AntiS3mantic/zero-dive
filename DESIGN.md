@@ -8,18 +8,22 @@ Draft, 24 December 2026. Research only: no clone was installed or run for this. 
 
 | Goal | Reachable? | Why |
 |---|---|---|
-| Skydive's **accuracy** | Yes, with a strong API model | OpenAI says Skydive's accuracy is "similar" to its older computer use with GPT-6.1 Terra. The gain was speed. |
-| Skydive's **speed** | No, not with "any model" | It depends on OpenAI's own servers streaming video into the model. Ordinary APIs take one image per request. |
+| Matching Skydive's accuracy | Unverified | Compare outcomes on the same tasks, including corrections and interruptions, with each model. |
+| Matching Skydive's speed | Unverified | Measure time to the first correct action and to a verified result. Both depend on the model, screen capture and transcription. |
 | About 1 second per step | Yes | MiniSkydive reports 1.1 s latency on OSWorld and 0.9 s to first response in live interaction. |
 | Fully local on this laptop (RTX 4060, 8 GB) | Short, simple tasks only | The small open models I could find scores for finish about 30% of tasks on a Windows benchmark (section 5). |
 
-## 2. How Skydive works
+## 2. Interaction behavior to aim for
 
-- **Live video instead of screenshots.** The older loop was screenshot, think, click, screenshot. Skydive streams the desktop continuously, so the model sees the result of a click without asking.
-- **Voice goes straight in** as audio, so it can start before you finish speaking.
+The comparison supplied for this project describes what Skydive can observe. Speech arrives in chunks. Screen snapshots may repeat or become stale. They can include dimensions, frame numbers, monotonic timestamps, cursor position and held inputs. Typed requests, task notes, recent commands, results and interruption notices give context for the next action. Complete command lines can run while the response is arriving.
+
+ZeroDive uses partial transcripts to recognize app openings and interrupt on clear corrections. It checks the final words before dispatching a replacement action. The agent tracks the latest request separately from the screen and earlier goals. It records results as commands run and can discard pending lines to observe the screen again.
+
+These observations do not establish a codec, transport, snapshot rate, speech recognizer or model-serving architecture. The research notes below predate this comparison.
+
+### Earlier research notes
 - **Model:** GPT-6.1 Terra, according to coverage of OpenAI's system card. It is not a special Skydive model.
 - **Speed:** seeing something new and clicking it takes about 276 ms, against 4,656 ms before (17x). The Pro 500 "Fastest" setting takes 178 ms (26x). The multipliers are OpenAI's; the millisecond values come from third-party research notes.
-- **Transport:** H.264 video and Opus audio over WebRTC, with commands coming back on a data channel. This is from third-party analysis of the Mac app, not from OpenAI.
 - **Safety:** checks run alongside the model, and it pauses before sending messages or permanently deleting files.
 - **Windows:** available since 18 December 2026. Plus users get one free hour a week until 2 January 2027.
 

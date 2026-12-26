@@ -43,6 +43,7 @@ class Hands:
         self._lock = threading.RLock()   # held while ZeroDive itself uses the mouse buttons
         self._front = 0                  # the window in front before the user clicked
         self._lost = 0                   # the window to bring back after that click
+        self._same_app = False           # also when the user went to another window of the same program
         self.meddled = False             # the user clicked or typed since ZeroDive last looked, so the screen may be another one
         self.sent = 0                    # clicks and keys sent so far; moving the mouse alone does not count
         self.waited = 0.0                # seconds spent waiting for the user to let go
@@ -183,6 +184,11 @@ class Hands:
         """True if a mouse button is down, or was since the last look."""
         return keys.buttons_down()
 
+    def go_back_to(self, window: int, even_same_app: bool = False) -> None:
+        """The user went to another window during a long wait, perhaps without a click. The next step returns to this one."""
+        with self._lock:
+            self._lost, self._same_app = window, even_same_app
+
     def regain(self) -> None:
         """If the user clicked into another program meanwhile, go back to the window ZeroDive was working in."""
         self._resting = None
@@ -195,9 +201,9 @@ class Hands:
             self.sleep(0.02)
         front = desktop.foreground()
         if front != lost and desktop.shown(lost) and not desktop.minimized(lost) \
-                and (not front or desktop.pid_of(front) != desktop.pid_of(lost)):
+                and (not front or self._same_app or desktop.pid_of(front) != desktop.pid_of(lost)):
             desktop.activate(lost)
-        self._lost = 0
+        self._lost, self._same_app = 0, False
 
     def _still_typing(self) -> None:
         self.check()
@@ -310,25 +316,57 @@ class Hands:
                 keys.post(there, keys.button(button, False, x, y, i + 1))      # also when the user stops us now
             self._forget_buttons()       # these presses were ours
 
-    def drag(self, x1: int, y1: int, x2: int, y2: int) -> None:
-        with self._working_at((x1, y1), (x2, y2)):
+    def keep_down(self, x: int, y: int, seconds: float) -> None:
+        """Keep the button down for so long. Esc and "stop" let go of it at once."""
+        with self._working_at((x, y)):
+            self.move(x, y)
+            self.sleep(0.012)
+            self._send(self._at(x, y), keys.button("left", True, x, y))
+            try:
+                self.sleep(seconds)
+            finally:
+                keys.post(self._at(x, y), keys.button("left", False, x, y))
+                self._forget_buttons()
+
+    def drag(self, x1: int, y1: int, x2: int, y2: int, *through: tuple[int, int]) -> None:
+        """From the first place to the second, by way of the places in `through`."""
+        with self._working_at((x1, y1), *through, (x2, y2)):
             self.move(x1, y1)
             self.sleep(0.03)
             self._send(self._at(x1, y1), keys.button("left", True, x1, y1))
             end = x1, y1
             try:
-                steps = max(8, int(max(abs(x2 - x1), abs(y2 - y1)) / 40))
-                for i in range(1, steps + 1):
-                    x, y = x1 + (x2 - x1) * i // steps, y1 + (y2 - y1) * i // steps
-                    keys.pin(x, y)
-                    self._send(self._at(x, y))
-                    self.on_move(x, y)
-                    self.sleep(0.01)
+                for x2, y2 in (*through, (x2, y2)):
+                    x1, y1 = end
+                    far = max(abs(x2 - x1), abs(y2 - y1))
+                    steps = max(2, int(far / 14)) if through else max(8, int(far / 40))        # around corners in small steps
+                    for i in range(1, steps + 1):
+                        x, y = x1 + (x2 - x1) * i // steps, y1 + (y2 - y1) * i // steps
+                        keys.pin(x, y)
+                        self._send(self._at(x, y))
+                        self.on_move(x, y)
+                        self.sleep(0.01)
+                    end = x2, y2
                 self.sleep(0.04)
-                end = x2, y2
             finally:
                 keys.post(self._at(*end), keys.button("left", False, *end))
                 self._forget_buttons()
+
+    @contextlib.contextmanager
+    def playing(self, x: int, y: int, *names: str):
+        """For a game that needs many quick moves and presses. `names`: the keys to press, or none for the mouse button. Esc still stops it."""
+        self._yield()
+        self.sent += 1
+        with self.aside((x, y)), self._lock:
+            self._known = desktop.cursor()
+            quick = Quick(self, names)
+            try:
+                yield quick
+            finally:
+                quick.let_go()
+                self._forget_buttons()
+                self._own_key = time.perf_counter()
+                self._known = desktop.cursor()
 
     def scroll(self, x: int, y: int, dx: int = 0, dy: int = 0) -> None:
         with self._working_at((x, y)):
@@ -386,3 +424,43 @@ class Hands:
             self._still_typing()
             self._send(*keys.text(text[start:start + size]))
             self.sleep(pause)
+
+
+class Quick:
+    """The mouse and a few keys, without the pauses that a click on a button takes. Only inside Hands.playing()."""
+
+    def __init__(self, hands: Hands, names: tuple[str, ...]):
+        self.hands = hands
+        self.keys = [parse_combo(n)[-1] for n in names]
+        self.count = max(len(self.keys), 1)
+        self.held: dict[int, float] = {}         # which one is down, and since when
+
+    def _event(self, n: int, down: bool):
+        return keys.key(self.keys[n], up=not down) if self.keys else keys.button("left", down, *desktop.cursor())
+
+    def move(self, x: int, y: int) -> bool:
+        """False when the user has the mouse; then everything is let go."""
+        h = self.hands
+        h._notice()
+        if h.taken:
+            self.let_go()
+            return False
+        h._send(h._at(x, y))
+        end = time.perf_counter() + 0.003
+        while max(abs(a - b) for a, b in zip(desktop.cursor(), (x, y))) > 1 and time.perf_counter() < end:
+            time.sleep(0)
+        h._known = desktop.cursor()
+        return True
+
+    def down(self, n: int) -> None:
+        self.up(n)
+        self.hands._send(self._event(n, True))
+        self.held[n] = time.perf_counter()
+
+    def up(self, n: int) -> None:
+        if self.held.pop(n, None) is not None:
+            keys.post(self._event(n, False))
+
+    def let_go(self) -> None:
+        for n in list(self.held):
+            self.up(n)

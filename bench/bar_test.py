@@ -1,4 +1,4 @@
-"""The bar under a real mouse and keyboard: speaker, typing, dragging, and the X that appears on hover. No microphone, no model."""
+"""The bar under a real mouse and keyboard: speaker, typing, dragging, and the X and stop buttons that appear on hover. No microphone, no model."""
 from __future__ import annotations
 
 import ctypes
@@ -50,6 +50,12 @@ def main() -> int:
         button(False)
         time.sleep(0.25)
 
+    def keys(text):
+        for ch in text:
+            user.keybd_event(ord(ch), 0, 0, 0)
+            user.keybd_event(ord(ch), 0, 2, 0)
+            time.sleep(0.02)
+
     def middle(widget):
         return widget.winfo_rootx() + widget.winfo_width() / 2, widget.winfo_rooty() + widget.winfo_height() / 2
 
@@ -83,6 +89,9 @@ def main() -> int:
 
                 def close(self):
                     self.on = False
+
+                def forget(self):
+                    pass
             app.ear, hands = Ear(), app.agent.hands
             under = (app.x + 60, app.y + app.high // 2)
             stopped = []
@@ -121,6 +130,18 @@ def main() -> int:
             click(*middle(app.button_mic))
             check("busy: and back", app.busy and app.ear.on)
             check("busy: the program in front keeps the keyboard", win32.foreground() == box.hwnd)
+            click(app.x + 90 * u, app.y + app.high / 2)       # the user types in the bar while ZeroDive types elsewhere
+            written = read("text")
+            check("busy: a click in the bar brings the keyboard there", win32.foreground() == app.hwnd and app.typing > 0)
+            keys("ZZZZ ZZZZ")
+            time.sleep(1.5)
+            check("busy: what the user types is in the bar and not in the program", app.entry.get().lower() == "zzzz zzzz" and "z" not in read("text").lower(), f"{app.entry.get()!r}")
+            check("busy: ZeroDive waits meanwhile", len(read("text")) - len(written) < 6, f"{len(written)} -> {len(read('text'))}")
+            keys("\x1b")
+            time.sleep(0.3)
+            keys("\x1b")
+            time.sleep(0.4)
+            check("busy: Esc clears the bar, then gives the keyboard back", not app.entry.get() and not app.typing and win32.foreground() == box.hwnd and not stopped, str(stopped))
             rest = middle(app.button_sound)
             move(*rest)                                       # the user waits with the pointer on the bar
             end = time.perf_counter() + 25
@@ -144,9 +165,11 @@ def main() -> int:
             app.ready.wait(15)
             move(app.x + app.wide / 2, app.y + app.high + 250 * u)
             check("no X while the mouse is elsewhere", not shown())
+            check("and no stop button", not app.button_stop.winfo_ismapped())
             click(*middle(app.button_sound))
             check("the speaker button turns the voice off", not app.speaker and '"speaker": false' in app_module.SETTINGS.read_text())
             check("the X appears on hover", shown())
+            check("and the stop button", app.button_stop.winfo_ismapped())
             click(*middle(app.button_sound))
             check("and on again", app.speaker)
             click(app.x + 90 * u, app.y + app.high / 2)
@@ -158,6 +181,14 @@ def main() -> int:
             user.keybd_event(13, 0, 2, 0)
             time.sleep(0.3)
             check("a click in the bar lets you type", [a.lower() for a in asked] == ["hello"], str(asked))
+            low = app.high
+            click(app.x + 90 * u, app.y + app.high / 2)
+            keys("THIS IS A MUCH LONGER REQUEST THAT DOES NOT FIT INTO ONE LINE OF THE BAR AT ALL")
+            time.sleep(0.2)
+            check("the bar grows with a long text", app.high >= low + 2 * app.line, f"{low} -> {app.high}")
+            keys("\r")
+            time.sleep(0.3)
+            check("and shrinks when it is sent", app.high == low and asked[-1].lower().endswith("bar at all") and "\n" not in asked[-1], asked[-1])
             before = (app.x, app.y)
             move(app.x + 90 * u, app.y + app.high / 2)
             button(True)
@@ -220,6 +251,24 @@ def main() -> int:
             check("also when said over the question", permission(say("Don't send, continue.", True)) == ["Don't send, continue."])
             check("a stray word changes nothing", permission(lambda: (say("Scrawny.")(), time.sleep(0.4), check("and is shown", "Scrawny" in app.permit_heard), press("button0"))) == [False])
             check("the question goes away", not app.card_high and not app.waiting)
+            ended = []
+
+            def long_task(_task, _during="", _exact=None, _spoken=False):
+                app.agent.hands.arm()
+                try:
+                    app.agent.hands.sleep(20)
+                except Exception as e:  # noqa: BLE001
+                    ended.append(str(e))
+                finally:
+                    app.agent.hands.disarm()
+                return Outcome("stopped", ended[-1] if ended else "nobody stopped it")
+            app.agent.run = long_task
+            app.ui.put(lambda: submit("Do something long."))
+            time.sleep(0.5)
+            move(app.x + 90 * u, app.y + app.high / 2)
+            click(*middle(app.button_stop))
+            time.sleep(0.3)
+            check("the stop button ends the task, and the bar stays", ended == ["you pressed stop"] and not app.busy and not app.closing and bool(user.IsWindowVisible(ctypes.c_void_p(app.hwnd))), str(ended))
             busy_checks()
             time.sleep(1.5)              # the X ends the main loop before this is over
         finally:
@@ -235,7 +284,7 @@ def main() -> int:
     check("the X closes ZeroDive", not forced and app.closing)
     user.SetCursorPos(*start)
     print(f"TOTAL {sum(checks)}/{len(checks)}")
-    return 0 if len(checks) == 35 and all(checks) else 1
+    return 0 if len(checks) == 44 and all(checks) else 1
 
 
 if __name__ == "__main__":

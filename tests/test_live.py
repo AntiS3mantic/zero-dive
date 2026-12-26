@@ -36,10 +36,21 @@ class FakeHands(Hands):
         return None
 
 
+class FakeScreen:
+    """No real pixels: painted shapes are not found, and text has no colour."""
+
+    def thumb(self, rect):
+        return None
+
+    def crop(self, rect, fresh=False):
+        import numpy as np
+        return np.zeros((max(1, rect[3] - rect[1]), max(1, rect[2] - rect[0]), 3), dtype=np.uint8), tuple(rect)
+
+
 class FakeEyes:
     def __init__(self, *scenes):
         self.queue, self.reads, self.read_times = list(scenes), 0, []
-        self.screen = type("Screen", (), {"thumb": lambda self, rect: None})()
+        self.screen = FakeScreen()
 
     def scene(self, timeout: float = 0.6, hwnd: int = 0):
         self.reads += 1

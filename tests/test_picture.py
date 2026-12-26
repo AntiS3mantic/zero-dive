@@ -8,7 +8,8 @@ from test_goal import control, make  # noqa: F401 - make is a fixture
 from zerodive import runner as runner_module
 from zerodive.agent import prompt_for
 from zerodive.eyes import Scene
-from zerodive.runner import Denied, Miss, Result, Runner, View, hides
+from zerodive.result import Miss
+from zerodive.runner import Denied, Result, Runner, View, hides
 from zerodive.script import parse
 
 BARE = [control(1, "button", "Minimize"), control(4, "button", "Close")]

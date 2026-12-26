@@ -5,14 +5,26 @@ import re
 from dataclasses import dataclass, field
 
 VERBS = {"open", "focus", "close", "minimize", "maximize", "click", "doubleclick", "rightclick", "type", "press", "scroll", "drag", "turn", "hover", "wait",
-         "expect", "mark", "draw", "write", "erase", "undo", "look", "goal", "say", "ask", "ignore", "done"}
-ALIASES = {"dblclick": "doubleclick", "double_click": "doubleclick", "right_click": "rightclick", "key": "press",
+         "expect", "mark", "draw", "write", "erase", "undo", "look", "goal", "say", "ask", "ignore", "done",
+         "catch", "hold", "set", "watch", "read", "steer", "think", "arrange", "slide", "pairs", "follow", "rhythm", "files", "show", "todo", "finished"}
+ALIASES = {"findfile": "files", "find": "files", "dblclick": "doubleclick", "double_click": "doubleclick", "right_click": "rightclick", "key": "press",
            "hotkey": "press", "launch": "open", "activate": "focus", "screenshot": "look", "answer": "done",
            "finish": "done", "point": "mark", "sketch": "draw", "clear": "erase", "minimise": "minimize", "maximise": "maximize", "quit": "close",
-           "exit": "close", "move": "hover", "mousemove": "hover"}
+           "exit": "close", "move": "hover", "mousemove": "hover", "longpress": "hold", "chase": "catch", "select": "set", "choose": "set", "record": "watch", "sort": "arrange", "reorder": "arrange"}
+
+
+def _seconds(words: str) -> int:
+    """"90", "90 s" or "10 min", at most an hour. 0: nothing was said."""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(m(?:in(?:ute)?s?)?\b)?", words, re.I)
+    return int(min(float(m[1]) * (60 if m[2] else 1), 3600)) if m else 0
+
+
+# What a painted thing may be called: click "red circle", catch blue squares 12
+THING = re.compile(r"(?:the |a |every |all )*(?:(?:moving|small|big|bright) )*(red|orange|yellow|green|cyan|blue|purple|violet|pink|magenta|brown|black|gr[ae]y)"
+                   r"(?:[ -](circle|disc|disk|ball|dot|box|square|rectangle|shape|thing|one|blob|button|area|field|apple|snake|target)s?)?", re.I)
 _TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|#(\d+)|(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)|(=+|[^\s"#=]+|\S)')
 _ROLES = {"button", "checkbox", "combobox", "edit", "link", "listitem", "menuitem", "radio", "slider", "spinner",
-          "tab", "treeitem", "cell", "document", "text", "image", "header", "seen", "taskbar", "minimize", "maximize", "close"}
+          "tab", "treeitem", "cell", "document", "text", "image", "header", "seen", "taskbar", "minimize", "maximize", "close", "shape"}
 _PLACES = re.compile(r"\b(?:(top|bottom|upper|lower)[\s-]*(left|right)|(top|bottom|left|right|middle|cent(?:er|re)|lowest|highest|upper|lower)|(task[\s-]?bar|dock))\b", re.I)
 
 
@@ -73,6 +85,10 @@ def place_named(words: str) -> str:
     return "taskbar" if m[4] else f"{name(m[1])} {name(m[2])}" if m[1] else name(m[3])
 
 
+def colour_of(word: str) -> str:
+    return {"grey": "gray", "violet": "purple", "magenta": "pink"}.get(word.lower(), word.lower())
+
+
 def _unescape(s: str) -> str:
     return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)), s)
 
@@ -88,6 +104,8 @@ def _tokens(rest: str) -> list[tuple[str, object]]:
         elif x is not None:
             out.append(("point", (float(x), float(y))))
         else:
+            if word == '"':
+                raise BadLine("unclosed quotation in command")
             out.append(("word", word))
     return out
 
@@ -107,6 +125,9 @@ def _target(tokens: list, verb: str) -> Target:
         return Target(name=colour, role="dot", point=near[1])
     if len(tokens) > 1 and tokens[0][0] == "word" and tokens[0][1].lower() in _ROLES and tokens[1][0] == "str":
         role = tokens.pop(0)[1].lower()
+    if len(tokens) > 1 and tokens[0][0] == tokens[1][0] == "word" and (m := THING.fullmatch(f"{tokens[0][1]} {tokens[1][1]}")) and m[2]:
+        del tokens[:2]                       # click red circle, without the quotes
+        return Target(name=m[0], role="shape")
     if not tokens or tokens[0][0] == "word":
         raise BadLine(f'{verb} needs a target such as #4, "Save" or 640,360')
     kind, value = tokens.pop(0)
@@ -161,6 +182,33 @@ def _drawing(verb: str, rest: str, raw: str) -> Action:
                   colour=colour, size=size, points=tuple(points) if shape == "path" else ())
 
 
+_TALKS = re.compile(r'^\s*(?:show|say|done)\s*:?\s*"', re.I)
+
+
+def whole(found):
+    """A text for the user may go over several lines, although one was asked for: put them together again. It ends with a quote mark
+    before the next action, because a line in the middle can end with one too."""
+    text = ""
+    closed = lambda: re.search(r'(?<!\\)"$', text) and text.count('"') > 1
+    for line in found:
+        if text:
+            head = re.match(r"\s*(\w+)", line)
+            if not closed() or line.strip() and not (head and head[1] == head[1].lower() and ALIASES.get(head[1], head[1]) in VERBS):
+                text += "\\n" + line.rstrip()
+                continue
+            yield text
+            text = ""
+        if _TALKS.match(line):
+            text = line.rstrip()
+            if closed() and re.match(r"\s*done", line, re.I):      # nothing comes after it
+                yield text
+                text = ""
+        else:
+            yield line
+    if text:
+        yield text if closed() else text + '"'
+
+
 def parse(line: str) -> Action | None:
     """Returns None for blank lines and chatter such as code fences."""
     raw = line.strip()
@@ -176,11 +224,28 @@ def parse(line: str) -> Action | None:
         raise BadLine(f"unknown action {head!r}")
     if verb in ("draw", "write", "mark"):
         return _drawing(verb, rest, raw)
-    tokens = _tokens(rest)
-
-    if verb in ("goal", "say", "ask", "done", "open", "focus"):
-        words = tokens[0][1] if len(tokens) == 1 and tokens[0][0] == "str" else rest.strip().strip('"')
+    # Spoken answers can include informal nested quotes. For executable
+    # commands an unmatched quote must never turn a fragment into a target.
+    if verb in ("show", "say", "done"):
+        words = _unescape(rest.strip().removeprefix('"').removesuffix('"'))
         if verb != "done" and not words:
+            raise BadLine(f"{verb} needs text")
+        return Action(verb, text=words, raw=raw)
+    tokens = _tokens(rest)
+    if verb in ("open", "focus", "close", "minimize", "maximize") and tokens and tokens[0][0] == "str" and len(tokens) > 1:
+        raise BadLine(f"unexpected text after the {verb} target. Use one command per line")
+
+    if verb == "todo":                       # todo "export the users" "export the menus"
+        parts = tuple(str(t[1]).strip() for t in tokens if t[0] == "str" and str(t[1]).strip())
+        return Action(verb, words=parts, raw=raw)
+    if verb == "finished":                   # finished 1 | finished 1 2
+        numbers = tuple(re.findall(r"\d+", rest))
+        if not numbers:
+            raise BadLine("finished needs the number of the subtask")
+        return Action(verb, words=numbers, raw=raw)
+    if verb in ("goal", "ask", "open", "focus"):
+        words = tokens[0][1] if len(tokens) == 1 and tokens[0][0] == "str" else rest.strip().strip('"')
+        if not words:
             raise BadLine(f"{verb} needs text")
         return Action(verb, text=str(words), raw=raw)
     if verb in ("close", "minimize", "maximize"):  # close "Brave" | close | minimize all
@@ -205,23 +270,96 @@ def parse(line: str) -> Action | None:
         return Action(verb, target=_target(tokens, verb), amount=slow, raw=raw)
     if verb in ("click", "doubleclick", "rightclick"):
         first = _target(tokens, verb)
-        rest_ids = [t for t in tokens if t[0] != "word"]
-        many = verb == "click" and first.id is not None and rest_ids and all(t[0] == "id" for t in rest_ids)     # click #7 #4 #9
-        return Action(verb, target=first, more=tuple(Target(id=t[1]) for t in rest_ids) if many else (), raw=raw)
+        tokens = [token for token in tokens if token != ("word", ",")]
+        many = verb == "click" and (first.id is not None or first.point and first.role != "dot") and all(t[0] in ("id", "point") for t in tokens)
+        if tokens and not many:
+            raise BadLine("unexpected text after the click target. Use one command per line")
+        # click #7 #4 #9 | click 100,200 300,200
+        return Action(verb, target=first, more=tuple(Target(id=v) if k == "id" else Target(point=v) for k, v in tokens) if many else (), raw=raw)
+    if verb == "catch":                      # catch red circle 12
+        m = THING.search(rest)
+        if not m:
+            raise BadLine("catch needs a colour, such as catch red circle 12")
+        number = re.search(r"\b(\d+)\b", rest)
+        return Action(verb, text=colour_of(m[1]), amount=min(int(number[1]), 100) if number else 0, raw=raw)
+    if verb == "rhythm":                     # rhythm rings z x | rhythm lanes d f j k | rhythm rings
+        from .hands import parse_combo
+        words = [w.strip('",').lower() for w in rest.split()]
+        kind = {"ring": "rings", "circles": "rings", "circle": "rings", "lane": "lanes", "columns": "lanes"}.get(words[0], words[0]) if words else ""
+        if kind not in ("rings", "lanes"):
+            raise BadLine("rhythm needs rings or lanes, such as rhythm rings z x or rhythm lanes d f j k")
+        names = tuple(w for w in words[1:] if w not in ("keys", "with", "and", "mouse", "click"))
+        for name in names:
+            try:
+                parse_combo(name)
+            except ValueError as e:
+                raise BadLine(str(e)) from None
+        if kind == "lanes" and not 2 <= len(names) <= 10 or len(set(names)) < len(names) or kind == "rings" and len(names) > 4:
+            raise BadLine("rhythm lanes needs the key of every column from left to right, such as rhythm lanes d f j k")
+        return Action(verb, words=(kind, *names), raw=raw)
+    if verb == "steer":                      # steer green -> red 5
+        found = [colour_of(m[1]) for m in THING.finditer(rest)]
+        if len(found) < 2:
+            raise BadLine("steer needs two colours, such as steer green -> red 5")
+        number = re.search(r"\b(\d+)\b", rest)
+        return Action(verb, words=(found[0], found[1]), amount=min(int(number[1]), 50) if number else 1, raw=raw)
+    if verb == "hold":                       # hold "Record" 2.5
+        first = _target(tokens, verb)
+        number = next((float(t[1]) for t in tokens if t[0] == "word" and re.fullmatch(r"\d+(?:\.\d+)?", t[1])), 1.0)
+        return Action(verb, target=first, amount=int(min(number, 30) * 1000), raw=raw)
+    if verb == "set":                        # set #5 37 | set "Town" "Oslo" | set #3 on
+        first = _target(tokens, verb)
+        value = next((t[1] for t in tokens if t[0] == "str"), None)
+        if value is None:
+            value = " ".join(t[1] for t in tokens if t[0] == "word" and t[1].lower() not in ("to", "=", "is", "at"))
+        if not value:
+            raise BadLine('set needs a value, such as set #5 37 or set "Town" "Oslo"')
+        return Action(verb, target=first, text=str(value), raw=raw)
+    if verb == "watch":                      # watch 10
+        number = re.search(r"\d+(?:\.\d+)?", rest)
+        return Action(verb, amount=int(min(float(number.group()), 60) if number else 10), raw=raw)
+    if verb == "pairs":                      # pairs #9 #10 #11 #12 | pairs 100,200 220,200 ...
+        cards = []
+        while any(t[0] in ("id", "point") for t in tokens):
+            cards.append(_target(tokens, verb))
+        if len(cards) < 4 or len(cards) % 2:
+            raise BadLine("pairs needs every card, an even number of them, such as pairs #9 #10 #11 #12")
+        return Action(verb, more=tuple(cards), raw=raw)
+    if verb == "follow":                     # follow "blue circle" -> "green box"
+        return Action(verb, target=_target(tokens, verb), target2=_target(tokens, verb), raw=raw)
+    if verb == "arrange":                    # arrange #4 #7 #5
+        things = []
+        while any(t[0] in ("id", "str") for t in tokens):
+            things.append(_target(tokens, verb))
+        if len(things) < 2:
+            raise BadLine("arrange needs all the things in the wanted order, such as arrange #4 #7 #5")
+        return Action(verb, more=tuple(things), raw=raw)
+    if verb == "slide":                      # slide 1 2 3 4 5 6 7 8 -
+        names = tuple(rest.replace('"', " ").replace(",", " ").split())
+        if sum(n == "-" for n in names) != 1 or len(set(names)) != len(names) or len(names) not in (4, 6, 8, 9, 12, 15, 16):
+            raise BadLine("slide needs every tile in the wanted order, row by row, with - for the gap, such as slide 1 2 3 4 5 6 7 8 -")
+        return Action(verb, words=names, raw=raw)
+    if verb == "read":
+        return Action(verb, raw=raw)
+    if verb == "think":
+        return Action(verb, text=rest.strip().strip('"'), raw=raw)
     if verb == "type":
         strings = [i for i, t in enumerate(tokens) if t[0] == "str"]
         if not strings:
             raise BadLine('type needs quoted text, such as type #3 "hello"')
         # type "text" | type #3 "text" | type "Field" "text" | type "text" into #3
         last = strings[-1]
-        after = [t for t in tokens[last + 1:] if t[0] in ("id", "point")]
-        if after:
-            return Action(verb, target=_target(after, verb), text=tokens[last][1], raw=raw)
-        if any(t[0] == "word" and t[1].lower() in ("into", "in") for t in tokens) and len(strings) == 2:
-            field_tokens = tokens[strings[0] + 1:]
-            return Action(verb, target=_target(field_tokens, verb), text=tokens[strings[0]][1], raw=raw)
-        before = tokens[:last]
-        return Action(verb, target=_target(before, verb) if before else None, text=tokens[last][1], raw=raw)
+        into = len(tokens) > 1 and tokens[1][0] == "word" and tokens[1][1].lower() in ("in", "into")
+        if strings[0] == 0 and (into or last == 0):
+            field, payload = tokens[1:], tokens[0][1]
+        else:
+            if last != len(tokens) - 1:
+                raise BadLine("unexpected text after type. Use one command per line")
+            field, payload = tokens[:last], tokens[last][1]
+        target = _target(field, verb) if field else None
+        if field:
+            raise BadLine("type needs a single field and one quoted value")
+        return Action(verb, target=target, text=payload, raw=raw)
     if verb == "press":
         combo = tokens[0][1] if len(tokens) == 1 and tokens[0][0] == "str" else rest.strip().strip('"')
         times = re.search(r"\s+x?(\d+)(?:\s+times)?$", str(combo))
@@ -251,14 +389,25 @@ def parse(line: str) -> Action | None:
         number = next((int(x) for x in words if x.isdigit()), 1)
         return Action(verb, text=direction, amount=max(1, min(number, 8)), raw=raw)
     if verb == "drag":
-        first = _target(tokens, verb)
-        return Action(verb, target=first, target2=_target(tokens, verb), raw=raw)
+        stops = [_target(tokens, verb), _target(tokens, verb)]
+        while any(t[0] in ("id", "point", "str") for t in tokens):       # drag 10,20 -> 90,20 -> 90,80: around corners, without letting go
+            stops.append(_target(tokens, verb))
+        return Action(verb, target=stops[0], target2=stops[-1], more=tuple(stops[1:-1]), raw=raw)
+    if verb == "files":                      # files "invoice march" | files
+        return Action(verb, text=next((t[1] for t in tokens if t[0] == "str"), rest.strip().strip('"')), raw=raw)
+    if verb == "wait" and re.match(r"(?:for )?(?:the )?(?:\w+ )?downloads?\b", rest, re.I):       # wait download 90
+        return Action(verb, words=("download",), amount=_seconds(rest), raw=raw)
+    if verb == "wait" and re.match(r"(?:for |until )?(?:it |the |is |to )*(?:finish(?:ed)?|done|over|ready|progress|timer|countdown)\b", rest, re.I):
+        about = next((t[1] for t in tokens if t[0] == "str"), "")        # wait finish | wait finish "report.zip" 10 min
+        return Action(verb, text=about, words=("finish",), amount=_seconds(re.sub(r'"[^"]*"', "", rest)), raw=raw)
     if verb == "wait":
         if tokens and tokens[0][0] == "str":
             longest = next((int(t[1]) for t in tokens[1:] if t[0] == "word" and t[1].isdigit()), 0)   # wait "Finished" 30
             return Action(verb, text=tokens[0][1], amount=min(longest, 120), raw=raw)
         number = re.search(r"\d+(?:\.\d+)?", rest)
         value = float(number.group()) if number else 500
+        if number and re.match(r"\s*(?:s|sec|seconds?|m|mins?|minutes?)\b", rest[number.end():], re.I):       # wait 45s
+            return Action(verb, amount=int(min(_seconds(rest), 600) * 1000) or int(value * 1000), raw=raw)
         ms = value * 1000 if value <= 20 and "ms" not in rest else value
         return Action(verb, amount=int(min(ms, 20000)), raw=raw)
     # expect window "Save As" | expect gone "Loading" | expect #3 = "text" | expect "Saved"

@@ -335,7 +335,7 @@ class Panel:
         waiting = bool(model and model.levels is None)
         note = self.note
         if not note and levels:
-            note = "Acts at once; thinks this hard only when stuck."
+            note = "Used for corrections, multi-step requests and retries."
         elif not note and waiting:
             note = "Looking up its thinking efforts\u2026"
         elif not note and model:
@@ -389,7 +389,7 @@ class Panel:
         """The second plate: who writes down speech."""
         c, px, spec = self.body, self.px, self.app.hearing()
         provider = spec.partition(":")[0]
-        note = self.ears_note or ("Words appear while you speak." if models.listens_live(spec) else f"Free, and your voice stays on this {PC}." if spec == PC_EARS else "Words appear when you finish speaking.")
+        note = self.ears_note or ("Words appear while you speak." if models.listens_live(spec) else f"Free, and your voice stays on this {PC}." if spec == PC_EARS else "Live local drafts, then the service checks the final words.")
         words = c.create_text(px(14), 0, anchor="nw", width=self.wide - px(28), text=note, font=self.fonts["small"], fill=BAD if self.ears_bad else FAINT)
         tall = c.bbox(words)[3] - c.bbox(words)[1]
         high = px(4) + 2 * px(34) + tall + px(10)

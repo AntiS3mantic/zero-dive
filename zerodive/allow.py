@@ -28,15 +28,33 @@ KINDS = {
     "accept": r"accept(?:ing|s)?|agree(?:ing|s)?",
     "run commands": r"(?:run|execut|typ|us)(?:e|ing)? (?:\w+ ){0,3}commands?",
 }
+# The same on buttons in other languages. Chinese, Japanese and Korean have no spaces between words.
+ELSEWHERE = {kind: re.compile(words, re.I) for kind, words in {
+    "send": r"群发|(?<!已)发送|傳送|送信|보내기|전송|\b(?:enviar|envoyer|senden|absenden|invia|отправить|भेजें)\b",
+    "delete": r"(?<!已)(?:删除|刪除)|移除|清空|削除|삭제|\b(?:eliminar|borrar|supprimer|löschen|entfernen|excluir|apagar|elimina|удалить)\b|हटाएं",
+    "post": r"(?<!已)(?:发表|发布|發佈)(?!记录|記錄)|提交|投稿|公開する|게시|제출|\b(?:publicar|publier|veröffentlichen|pubblica|опубликовать)\b",
+    "pay": r"支付|付款|购买|購買|下单|转账|轉帳|購入|注文を確定|결제|구매|\b(?:pagar|comprar|payer|acheter|bezahlen|kaufen|paga|acquista|оплатить|купить)\b",
+    "uninstall": r"卸载|解除安裝|アンインストール|제거|\b(?:desinstalar|désinstaller|deinstallieren)\b",
+    "reset": r"重置|恢复出厂|リセット|초기화|\b(?:restablecer|réinitialiser|zurücksetzen)\b",
+    "sign out": r"退出登录|登出|ログアウト|로그아웃|\b(?:cerrar sesión|se déconnecter|abmelden|выйти)\b",
+    "deactivate": r"注销|停用|退会",
+    "accept": r"(?<!不)同意|\b(?:aceptar|accepter|akzeptieren|accetta)\b",
+    "confirm": r"确认|確認する|\b(?:confirmar|confirmer|bestätigen|conferma|подтвердить)\b",
+}.items()}
 EVERY_TIME = {"pay", "format", "wipe", "other"}     # money, and what cannot be undone: always one question for each
 WHOLE_CHAT = {"reset"}                               # harmless; anything else lasts for the task it was given for
 _WIPE = re.compile(r"password|passcode|\bpin\b|account|\bpc\b|computer|device|phone|factory|network|windows|settings|\bdata\b|everything|browser", re.I)
 _SHELL = {"explorer.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "systemsettings.exe", "shellhost.exe", "finder", "system settings"}
 
 
+def foreign(label: str) -> set[str]:
+    """What a button in another language does, when that is risky."""
+    return {kind for kind, words in ELSEWHERE.items() if words.search(label)}
+
+
 def kinds(label: str, exe: str = "") -> set[str]:
     """What a risky button does. "other" when it is not clear."""
-    found = {k for k, words in KINDS.items() if re.search(rf"\b(?:{words})\b", label, re.I)}
+    found = {k for k, words in KINDS.items() if re.search(rf"\b(?:{words})\b", label, re.I)} | foreign(label)
     if "reset" in found and (_WIPE.search(label) or exe.lower() in _SHELL):
         found = found - {"reset"} | {"wipe"}
     return found or {"other"}

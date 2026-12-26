@@ -19,6 +19,8 @@ from pathlib import Path
 
 import AppKit
 import ApplicationServices as AS
+from ApplicationServices import AXUIElementPerformAction, AXUIElementSetAttributeValue
+from Foundation import NSOperationQueue
 import objc
 import Quartz
 
@@ -353,7 +355,9 @@ def maximized(hwnd: int) -> bool:
 
 
 def _set(target, name: str, value) -> bool:
-    return target is not None and AS.AXUIElementSetAttributeValue(target, name, value) == 0
+    # Resolve both write operations at import time. The UI and worker can race
+    # on PyObjC's first lazy lookup when they activate a window together.
+    return target is not None and AXUIElementSetAttributeValue(target, name, value) == 0
 
 
 def minimize(hwnd: int) -> None:
@@ -386,7 +390,7 @@ def ask_close(hwnd: int) -> None:
     target = element(hwnd) if hwnd > 0 else None
     cross = attribute(target, "AXCloseButton") if target is not None else None
     if cross is not None:
-        AS.AXUIElementPerformAction(cross, "AXPress")
+        AXUIElementPerformAction(cross, "AXPress")
 
 
 def corner(hwnd: int, which: str) -> tuple[int, int] | None:
@@ -411,7 +415,7 @@ def activate(hwnd: int, timeout: float = 1.0) -> bool:
             return True
         if target is not None:
             _set(target, "AXMain", True)
-            AS.AXUIElementPerformAction(target, "AXRaise")
+            AXUIElementPerformAction(target, "AXRaise")
         _set(app_element(pid), "AXFrontmost", True)
         if attempt % 3 == 2 and (app := _app(pid)):
             app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
@@ -648,13 +652,16 @@ def hotkey(pressed, shifted, taken, summon=None, spec="", report=None, stop=None
     Control+Option+G calls pressed(), with Shift as well it calls shifted(); `spec` (e.g.
     "Ctrl+Alt+Space", Option and Cmd on a Mac) calls summon(). report(ok, problem) says whether
     the summon shortcut can be watched here. Another program's hold on a shortcut cannot be
-    told apart by polling, so taken() is never called on a Mac.
-    """
+    told apart by polling, so taken() is never called on a Mac. Callbacks go to the Mac main
+    thread, even when Tk timers are delayed."""
     from . import shortcuts
+    from .mac_input import KEYS
+    main = NSOperationQueue.mainQueue()
     state = Quartz.kCGEventSourceStateCombinedSessionState      # as for Esc; on some Macs the other state misses keys
     cmd = Quartz.kCGEventFlagMaskCommand
     base = Quartz.kCGEventFlagMaskControl | Quartz.kCGEventFlagMaskAlternate
     shift = Quartz.kCGEventFlagMaskShift
+    mask = base | shift | cmd
     special, was_special = None, False
     if summon is not None:
         canon = shortcuts.normalize(spec or shortcuts.DEFAULT_SUMMON)
@@ -674,16 +681,18 @@ def hotkey(pressed, shifted, taken, summon=None, spec="", report=None, stop=None
     was = False
     while not (stop is not None and stop.is_set()):
         time.sleep(0.015)                # a quick press is down for only 50 ms
-        held = Quartz.CGEventSourceFlagsState(state) & (base | shift | cmd)
-        now = bool(held in (base, base | shift) and Quartz.CGEventSourceKeyState(state, 5))
+        now = Quartz.kCGEventSourceKeyState(state, KEYS["g"])
         if now and not was:
-            shifted() if held & shift else pressed()
+            flags = Quartz.CGEventSourceFlagsState(state) & mask
+            if flags in (base, base | shift):
+                main.addOperationWithBlock_(shifted if flags & shift else pressed)
         was = now
         if special is not None:
             want, code = special
+            held = Quartz.CGEventSourceFlagsState(state) & mask
             now = bool(held == want and Quartz.CGEventSourceKeyState(state, code))
             if now and not was_special:
-                summon()
+                main.addOperationWithBlock_(summon)
             was_special = now
 
 

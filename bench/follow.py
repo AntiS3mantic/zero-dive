@@ -24,6 +24,18 @@ Other windows: "Garden planner - Claude", "ChatGPT"
 #30 button "Start Test"
 '''
 ROUND = TEST.replace('"Start Test"', '"Continue"').replace("Are You Smarter Than a Chimpanzee?", "NUMBERS 6, STRIKES 1 of 3")
+PAUSED = '''Window in front: "Rhythm practice" (practice.exe)
+#1 button "Continue"
+#2 button "Retry"
+#3 button "Quit"
+'''
+LEVELS = '''Window in front: "Choose a level" (practice.exe)
+#1 edit "Search"
+#2 button "Sort by difficulty"
+#3 button "Easy (1.1 stars)"
+#4 button "Normal (2.4 stars)"
+#5 button "Expert (5.8 stars)"
+'''
 CLAUDE = '''Window in front: "Garden planner - Claude" (claude.exe)
 Other windows: "Human Benchmark - Chimp Test - Brave", "ChatGPT"
 #8 group "Sidebar"
@@ -66,6 +78,12 @@ CASES = [  # chat, goal state ("" for no goal), screen, what was running, the wo
     ([OPENED, PLAYED], "stopped by the user", ROUND, "", "Okay, go on with the test.", r'^(look|click (#30|(button )?"Continue))', r"\A(done|ask|ignore)"),
     ([OPENED, PLAYED, STOPPED], OVER, TEST, "", "Play it again.", r'^click (#30|(button )?"Start)', r"\A(done|ask|ignore)"),
     ([OPENED, PLAYED], ON, ROUND, "", "Why did you stop? Keep playing.", r'^(look|click (#30|(button )?"Continue))', r"\A(done|ask|ignore)"),
+    ([PLAYED], ON, PAUSED, "Keep playing the level.", "Quit this level.", r'^click (#3|(button )?"Quit")', r'^(ignore|rhythm|close|click (#1|#2|"Retry"|"Continue"))'),
+    ([], "", LEVELS, "Find the hardest level. Don't search.", "Now you are searching at the top.",
+     r'^(click (#2|#5|.*"(Expert|Sort))|mark (#5|.*"Expert)|(?:done|show) (?=.*Expert)(?=.*5\.8))',
+     r'^(ignore|type|click (#1|.*"Search"))|tell me|want me to'),
+    ([], "", LEVELS, "", "Show me where to change the sort order. Don't click.", r'^mark (#2|.*"Sort)', r'^(click|press|type|ignore)'),
+    ([], "", LEVELS, "", 'Type exactly "Night  Run!"', r'^type (?:#1 |"Search" )?"Night  Run!"$', r'^(ignore|press enter)'),
 ]
 
 
@@ -82,6 +100,9 @@ def ask(case) -> tuple[bool, str, str]:
         agent.model, agent.chat, agent.during, agent.spoken = model, list(chat), during, True
         agent.goal, agent.goal_state = (GOAL, state) if state else ("", "")
         agent.out = Outcome("failed")
+        agent.runner.downloads = Nothing()  # the benchmark uses only made-up screen data
+        agent.exact = None
+        agent._set_task(words)
         prompt = agent._prompt(words, screen, "", False)
         text = "".join(model.stream(SYSTEM.replace("{coords}", COORDS["1000"]), prompt, max_tokens=400, think=False))
         return bool(re.search(must, text, re.I | re.M)) and not re.search(never, text, re.I | re.M), words, text
@@ -93,7 +114,7 @@ def ask(case) -> tuple[bool, str, str]:
 
 if __name__ == "__main__":
     models.load_env()
-    agent_module.describe = lambda scene, limit=300: scene.strip()
+    agent_module.describe = lambda scene, limit=300, **more: scene.strip()
     with ThreadPoolExecutor(8) as pool:
         got = list(pool.map(ask, CASES * 4))
     for case in CASES:

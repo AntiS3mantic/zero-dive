@@ -17,6 +17,7 @@ import numpy as np
 from .system import MAC, desktop
 
 ROLES = {
+    50012: "progress",
     50000: "button", 50002: "checkbox", 50003: "combobox", 50004: "edit", 50005: "link", 50006: "image",
     50007: "listitem", 50008: "list", 50009: "menu", 50011: "menuitem", 50013: "radio", 50015: "slider",
     50016: "spinner", 50018: "tabs", 50019: "tab", 50020: "text", 50023: "tree", 50024: "treeitem",
@@ -120,7 +121,7 @@ def labels(controls: list[Control]) -> dict[int, str]:
 
 
 # --- reader process ---------------------------------------------------------------------------
-_PROPS = (30000, 30001, 30003, 30005, 30008, 30010, 30011, 30019, 30022, 30045, 30070, 30079, 30086)
+_PROPS = (30000, 30001, 30003, 30005, 30008, 30010, 30011, 30019, 30022, 30045, 30047, 30050, 30070, 30079, 30086)
 
 
 def _reader(conn) -> None:
@@ -144,7 +145,8 @@ def _reader(conn) -> None:
             return default
         return default if v is None or not isinstance(v, (str, int, float, bool, tuple)) else v
 
-    def walk(hwnd: int, limit: int, out: list) -> bool:
+    def walk(hwnd: int, limit: int, out: list, whole: bool = False) -> bool:
+        """`whole`: also what is scrolled out of sight."""
         root = uia.ElementFromHandleBuildCache(hwnd, cache)
         stack, seen = [root], 0
         while stack:
@@ -156,7 +158,7 @@ def _reader(conn) -> None:
             if kids:
                 stack.extend(kids.GetElement(i) for i in range(kids.Length - 1, -1, -1))
             r = el.CachedBoundingRectangle
-            if r.right - r.left < 2 or r.bottom - r.top < 2 or el.CachedIsOffscreen:
+            if not whole and (r.right - r.left < 2 or r.bottom - r.top < 2 or el.CachedIsOffscreen):
                 continue
             role = ROLES.get(el.CachedControlType, "")
             if not role:
@@ -167,8 +169,11 @@ def _reader(conn) -> None:
                 state = (state + " selected").strip()
             if exp in (0, 1) and role in ("combobox", "menuitem", "treeitem", "button"):
                 state = (state + (" expanded" if exp else " collapsed")).strip()
+            value = "(password)" if get(el, 30019) else str(get(el, 30045, "") or "")
+            if role == "progress" and "%" not in value and get(el, 30050):       # a bar, and how far it is
+                value = f"{100 * (get(el, 30047) or 0) / get(el, 30050):.0f}%"
             out.append(dict(role=role, name=(el.CachedName or "").strip(), rect=(r.left, r.top, r.right, r.bottom),
-                            value="(password)" if get(el, 30019) else str(get(el, 30045, "") or ""), state=state, enabled=bool(el.CachedIsEnabled),
+                            value=value, state=state, enabled=bool(el.CachedIsEnabled),
                             focused=bool(el.CachedHasKeyboardFocus), auto_id=el.CachedAutomationId or "",
                             key=tuple(get(el, 30000, ()) or ()), hwnd=hwnd))
         return False
@@ -182,7 +187,7 @@ def _reader(conn) -> None:
         truncated, ok = False, True
         for i, hwnd in enumerate(hwnds):
             try:
-                truncated |= walk(hwnd, limit, out)
+                truncated |= walk(hwnd, abs(limit), out, limit < 0)
             except Exception:
                 ok = ok and i > 0  # only the main window failing makes the scene unreadable
         conn.send((token, out, truncated, ok))
@@ -250,7 +255,12 @@ class Screen:
     def __init__(self):
         self._cam = None
         self._last: np.ndarray | None = None
+        self.count = 0                           # new frames so far
+        self.captured = 0.0                      # monotonic time of the pixels, unchanged on a cached grab
+        self.pointer = None
         self._origin = (0, 0)
+        self.shown: np.ndarray | None = None     # the pixels of the last screenshot for the model
+        self.covered = lambda: []                # where our own bar is, in screen pixels
         import mss
         self._mss = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
         if not MAC and len(self._mss.monitors) == 2:  # one real monitor: the fast path covers everything
@@ -266,27 +276,52 @@ class Screen:
                 new = self._cam.grab()
                 if new is not None:
                     self._last = new
+                    self.count += 1
+                    self.captured = time.perf_counter()
                 if self._last is not None:
                     return self._last
             except Exception:
                 self._cam = None  # display mode changed or the desktop was locked
+        return self._capture()
+
+    def _capture(self) -> np.ndarray:
         area = self._mss.monitors[0]
         self._origin = (area["left"], area["top"])
         shot = self._mss.grab(area)
         self._last = np.asarray(shot)[:, :, 2::-1].copy()
+        self.count += 1
+        self.captured = time.perf_counter()
         return self._last
 
-    def crop(self, rect: desktop.Rect) -> tuple[np.ndarray, desktop.Rect]:
+    def crop(self, rect: desktop.Rect, fresh: bool = False) -> tuple[np.ndarray, desktop.Rect]:
         if MAC:
             return self._part(rect)
+        before = self.count
         img = self.frame()
+        if fresh and before == self.count:
+            # DXGI returns no frame on an idle desktop, but it can also stall
+            # during a window switch. Verify with a direct grab for the model.
+            img = self._capture()
         ox, oy = self._origin
         h, wd = img.shape[:2]
         l, t = max(rect[0] - ox, 0), max(rect[1] - oy, 0)
         r, b = min(rect[2] - ox, wd), min(rect[3] - oy, h)
         if r - l < 2 or b - t < 2:
             l, t, r, b = 0, 0, wd, h
-        return img[t:b, l:r], (l + ox, t + oy, r + ox, b + oy)
+        actual = (l + ox, t + oy, r + ox, b + oy)
+        return self._blank(img[t:b, l:r], actual), actual
+
+    def _blank(self, img: np.ndarray, rect: desktop.Rect) -> np.ndarray:
+        """Grey out our own bar. Screen recorders see it, but ZeroDive must not read it or take its animation for a change."""
+        copied = False
+        for l, t, r, b in self.covered():
+            l, t = max(l - rect[0], 0), max(t - rect[1], 0)
+            r, b = min(r - rect[0], img.shape[1]), min(b - rect[1], img.shape[0])
+            if r > l and b > t:
+                if not copied:
+                    img, copied = img.copy(), True   # the kept frame stays as it was grabbed
+                img[t:b, l:r] = 88
+        return img
 
     def _part(self, rect: desktop.Rect) -> tuple[np.ndarray, desktop.Rect]:
         """A Mac copies the whole screen slowly, so only this part of it is asked for."""
@@ -295,14 +330,18 @@ class Screen:
         if r - l < 2 or b - t < 2:
             l, t, r, b = x, y, x + wd, y + h
         shot = self._mss.grab({"left": l, "top": t, "width": r - l, "height": b - t})
-        return np.asarray(shot)[:, :, 2::-1].copy(), (l, t, r, b)
+        self.count += 1
+        self.captured = time.perf_counter()
+        return self._blank(np.asarray(shot)[:, :, 2::-1].copy(), (l, t, r, b)), (l, t, r, b)
 
     def thumb(self, rect: desktop.Rect) -> np.ndarray:
         return self.crop(rect)[0][::3, ::3].astype(np.int16)
 
     def jpeg(self, rect: desktop.Rect, max_edge: int = 1280, quality: int = 80) -> tuple[str, tuple[int, int], desktop.Rect]:
         from PIL import Image
-        img, actual = self.crop(rect)
+        img, actual = self.crop(rect, fresh=True)
+        self.pointer = desktop.cursor()
+        self.shown = img
         im = Image.fromarray(img)
         if max(im.size) > max_edge:
             im.thumbnail((max_edge, max_edge), Image.Resampling.BILINEAR)
@@ -389,6 +428,11 @@ class Eyes:
 
     def close(self) -> None:
         self.reader.close()
+
+    def whole(self, hwnd: int) -> list[Control]:
+        """Everything in the window with a name, also what is scrolled out of sight. A Mac tells only about what is in sight."""
+        got = self.reader.read([hwnd], 4.0, 6000 if MAC else -6000)
+        return [Control(id=n, **c) for n, c in enumerate(got[0], 1)] if got else []
 
     def scene(self, timeout: float = 0.6, hwnd: int = 0) -> Scene:
         """The window in front, or the given one."""

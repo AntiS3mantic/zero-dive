@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import multiprocessing as mp
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -248,6 +249,7 @@ class Overlay:
         desktop.OWN_PIDS.add(self._proc.pid)
         self.hwnd = 0
         self._last: list = []
+        self._lock = threading.Lock()        # words may be written while a task moves the pointer
 
     def ready(self, timeout: float = 30) -> bool:      # the first start on a slow computer takes more than 10
         if not self.hwnd and self._conn.poll(timeout):
@@ -256,7 +258,8 @@ class Overlay:
 
     def _send(self, kind: str, value=None) -> None:
         try:
-            self._conn.send((kind, value))
+            with self._lock:
+                self._conn.send((kind, value))
         except OSError:
             pass  # drawing is a courtesy; never let it break an action
 
