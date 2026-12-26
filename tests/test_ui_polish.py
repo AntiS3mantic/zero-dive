@@ -92,21 +92,42 @@ def test_open_settings_or_card_keep_the_bar_full():
 def test_the_bar_folds_into_a_centred_pill_and_back_under_the_mouse():
     app = shrink_app()
     centre = app.x + app.wide / 2
-    for _ in range(4):                                  # 4 ticks of 0.25: full -> compact in ~180 ms
-        app._shrink_tick(1061.0)
-        assert app.x + app.wide / 2 == pytest.approx(centre)
+    t0 = 1061.0
+    app._shrink_tick(t0)                                # a fold starts: time-based cubic ease-out over FOLD_SECONDS
+    assert app.shrink == 0.0 and app.wide == 600 and app._shrink_anim is not None
+    app._shrink_tick(t0 + App.FOLD_SECONDS / 2)         # half-way in time is most of the way in distance (ease-out)
+    assert 0.7 < app.shrink < 0.95 and 232 < app.wide < 600
+    assert app.x + app.wide / 2 == pytest.approx(centre)
+    app._shrink_tick(t0 + App.FOLD_SECONDS)
     assert app.shrink == 1.0 and app.wide == 232 and app.x == 1184
-    assert app._compact_now is True and app.layouts[-1] is True
+    assert app._compact_now is True and app.layouts[-1] is True and app._shrink_anim is None
     before = len(app.places)
-    app._shrink_tick(1061.045)                          # nothing more to do while compact and idle
-    assert len(app.places) == before
+    app._shrink_tick(t0 + App.FOLD_SECONDS + 0.02)      # nothing more to do while compact and idle
+    assert len(app.places) == before and app._shrink_anim is None
     app.over = True                                     # the mouse reaches the pill: it opens again
-    for _ in range(4):
-        app._shrink_tick(1062.0)
-        assert app.x + app.wide / 2 == pytest.approx(centre)
+    t1 = 1062.0
+    app._shrink_tick(t1)
+    app._shrink_tick(t1 + App.FOLD_SECONDS / 2)
+    assert 0.05 < app.shrink < 0.3 and 232 < app.wide < 600
+    assert app.x + app.wide / 2 == pytest.approx(centre)
+    app._shrink_tick(t1 + App.FOLD_SECONDS)
     assert app.shrink == 0.0 and app.wide == 600 and app.x == 1000
-    assert app._compact_now is False and app.layouts[-1] is False
-    assert app.last_used == 1062.0                      # hovering counts as use: a fresh minute starts on leaving
+    assert app._compact_now is False and app.layouts[-1] is False and app._shrink_anim is None
+    assert app.last_used == t1 + App.FOLD_SECONDS       # hovering counts as use: a fresh minute starts on leaving
+
+
+def test_a_fold_reverses_smoothly_when_the_pointer_arrives_mid_way():
+    app = shrink_app()
+    app._shrink_tick(1061.0)
+    app._shrink_tick(1061.0 + App.FOLD_SECONDS / 2)
+    mid = app.shrink
+    assert 0.7 < mid < 0.95
+    app.over = True                                     # target changes from compact back to full mid-fold
+    app._shrink_tick(1061.0 + App.FOLD_SECONDS / 2 + 0.02)
+    assert app._shrink_anim is not None and app._shrink_anim[1] == 0.0
+    assert app.shrink == pytest.approx(mid)             # the new animation starts from where the fold was
+    app._shrink_tick(1061.0 + App.FOLD_SECONDS + 0.2)
+    assert app.shrink == 0.0 and app.wide == 600 and app._shrink_anim is None
 
 
 def test_the_compact_pill_is_centred_on_the_full_bar_even_when_it_was_moved_aside():

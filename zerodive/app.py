@@ -76,6 +76,7 @@ class App:
 
     MIC_MINUTES = (3, 5, 10, 30, 0)     # quiet minutes before the microphone turns itself off; 0 is never
     IDLE_SHRINK = 60.0                  # seconds without any use before the bar folds into its compact pill
+    FOLD_SECONDS = 0.22                 # duration of a full fold or unfold of the bar (cubic ease-out)
     SHRINK_UNITS = 132                  # width of the compact pill, in Tk units (the full bar is 300)
     CLOSE_DX, CLOSE_DY = 19.0, 18.0     # centre of the close button inside the bar's right end (units from its right edge / top)
     CLOSE_SIZE = 24.0                   # the close button's rounded hover plate and hit window (units)
@@ -169,6 +170,8 @@ class App:
         self.wide, self.high, self.card_wide, self.card_high = px(300), px(36), px(330), 0
         self.full_wide, self.small_wide = self.wide, px(self.SHRINK_UNITS)   # the bar's width now, and as a compact pill
         self.shrink, self.last_used, self._compact_now = 0.0, time.perf_counter(), False
+        self._shrink_anim = None                    # (from, to, started, seconds) while the bar is folding or unfolding
+        self._mic_state = ""                        # "mic" or "bars": what the mic button canvas shows right now
         # The round shapes and their shadow are painted in a window of their own; the parts you use lie on top of it.
         self.margin = px(22)
         self.low = self.high                       # with a single line of text
@@ -493,14 +496,25 @@ class App:
         return 1.0 if now - self.last_used >= self.IDLE_SHRINK else 0.0
 
     def _shrink_tick(self, now: float | None = None) -> None:
-        """Step the bar's width towards full or compact (a short, smooth fold instead of a jump)."""
+        """Move the bar smoothly towards full or compact: time-based cubic ease-out, so the fold looks the same
+        at any frame rate and reverses cleanly when the pointer arrives mid-fold."""
         now = time.perf_counter() if now is None else now
         target = self._shrink_wanted(now)
-        shrink = getattr(self, "shrink", 0.0)
-        if shrink == target:
-            return
-        step = 0.045 / 0.18                               # one _animate tick (45 ms) over a ~180 ms fold
-        self.shrink = min(target, shrink + step) if target > shrink else max(target, shrink - step)
+        anim = getattr(self, "_shrink_anim", None)
+        if anim is None or anim[1] != target:
+            shrink = getattr(self, "shrink", 0.0)
+            if shrink == target:
+                self._shrink_anim = None
+                return
+            # a full fold takes FOLD_SECONDS; a smaller correction or a mid-fold reversal takes proportionally less
+            duration = max(0.08, self.FOLD_SECONDS * abs(target - shrink))
+            anim = self._shrink_anim = (shrink, target, now, duration)
+        start, goal, t0, duration = anim
+        k = min(1.0, max(0.0, (now - t0) / duration)) if duration > 0 else 1.0
+        if k >= 1.0:
+            self.shrink, self._shrink_anim = goal, None
+        else:
+            self.shrink = start + (goal - start) * (1.0 - (1.0 - k) ** 3)     # cubic ease-out
         self._apply_shrink()
 
     def _apply_shrink(self) -> None:
@@ -1068,7 +1082,7 @@ class App:
     def _type_here(self, _event=None) -> None:
         self.collapsed = False                       # typing in the bar counts as opening it, even after a shortcut fold
         if getattr(self, "shrink", 0.0) > 0.0:       # waking a compact pill: open it now so the typing field is there
-            self.shrink = 0.0
+            self.shrink, self._shrink_anim = 0.0, None
             self._apply_shrink()
         self.root.focus_force()
         if MAC or self.typing:
@@ -1122,7 +1136,12 @@ class App:
             self.status.place(x=2, y=0, relheight=1, relwidth=1)
 
     def _animate(self) -> None:
-        """While ZeroDive listens, the microphone becomes a wave that moves with your voice."""
+        """The window's frame tick: microphone wave, hover, the bar fold and the task card's animations.
+
+        When something is moving it asks for an 8 ms timer: Tk rounds timer waits up to the Windows tick (~15.6 ms),
+        so 8 ms after a short frame still lands on the very next tick (~60 fps). Asking for 16 ms instead slips a
+        whole tick after the frame's paint and halves the frame rate; asking for 1 ms spins the loop far faster than
+        a screen can show. While everything is still it idles at a slower 45 ms tick."""
         if self.closing:
             return
         self._hover()
@@ -1134,19 +1153,25 @@ class App:
             self.pondering = pondering
             self._show_status()
         c, u, now = self.button_mic, self.unit, time.perf_counter()
-        c.delete("all")
-        if self.ear and self.ear.on:
+        listening = bool(self.ear and self.ear.on)
+        if listening:
+            c.delete("all")
             loud = min(1.0, (self.ear.level * 14) ** 0.6)
             for i in range(5):                     # five blue bars, never shorter than 3 units: visible even in silence
                 h = max(0.15, min(1.0, 0.15 + loud * (0.45 + 0.4 * math.sin(now * 13 + i * 1.7)))) * 10 * u
                 x = (4 + i * 4.5) * u
                 c.create_line(x, 13 * u - h, x, 13 * u + h, width=round(2.4 * u), capstyle="round", fill=BLUE)
-        else:
+            self._mic_state = "bars"
+        elif getattr(self, "_mic_state", "") != "mic":
+            c.delete("all")
             on_canvas(c, 13 * u, 13 * u, MIC, round(17 * u), DIM)
+            self._mic_state = "mic"
         if self.waiting == "confirm":
             left = max(0, math.ceil(self.permit_until - now))
             self.permit.itemconfigure("hint", text=(self.permit_heard or "Or say yes, no, or what to do instead") + f"  \u00b7  {left} s")
-        self.root.after(45, self._animate)
+        moving = bool(listening or getattr(self, "_shrink_anim", None) is not None or getattr(self, "_compact_now", False)
+                      or getattr(getattr(self, "tasks", None), "state", "") in ("done", "closing"))
+        self.root.after(8 if moving else 45, self._animate)
 
     def _partial(self, text: str) -> None:
         self.words = text if self.subtitles else ""
