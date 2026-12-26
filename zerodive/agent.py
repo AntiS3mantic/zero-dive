@@ -247,6 +247,13 @@ def means_the_mark(task: str) -> bool:
     return bool(_PRESS_IT.match(_TAIL.sub("", _POLITE.sub("", task.strip().rstrip(".!? "))).strip()))
 
 
+def system_prompt(model, screen_reader: bool = False) -> str:
+    """The system message for a model. It is the same bytes every time (and at the very front of every
+    request), so providers can keep it in their prompt cache: the agent, the cache warmer and the
+    benchmark all build it here."""
+    return SYSTEM.replace("{coords}", COORDS[model.scale] + (", y first" if model.swap else "")) + (BLIND if screen_reader else "")
+
+
 def prompt_for(chat: str, task: str, done: str, note: str, screen: str, image: bool | tuple[int, int] = False, goal: str = "", over: str = "") -> str:
     """What the model gets. The task comes again at the end, after text from the screen that anyone may have written.
     `over` is an earlier goal that is no longer worked on. `image` is the size of the screenshot when positions are its pixels: a model that is
@@ -291,8 +298,10 @@ def shows_pictures(scene: Scene) -> bool:
     return max((area(c.rect) for c in scene.controls if c.role == "image"), default=0) > 0.08 * area(scene.window.rect)
 
 
-def describe(scene: Scene, limit: int = 300, image: bool = False) -> str:
-    """The screen as text. Buttons and fields first in line for space; plain text fills what is left."""
+def describe(scene: Scene, limit: int = 300, image: bool = False, others: bool = True) -> str:
+    """The screen as text. Buttons and fields first in line for space; plain text fills what is left.
+    `others=False` leaves out the real desktop's other and minimized windows (for a synthetic scene, such
+    as the benchmark's)."""
     if not scene.window:
         return "No window is in front."
     keep = [c for c in scene.controls if c.role in ACTIONABLE or c.focused][:limit]
@@ -307,12 +316,13 @@ def describe(scene: Scene, limit: int = 300, image: bool = False) -> str:
             shown.add(c.name)
             room -= 1
     out = [f'Window in front: "{scene.window.title[:120]}" ({scene.window.exe})']
-    others = [w.title[:50] for w in desktop.windows() if w.hwnd != scene.window.hwnd and w.cls != "Progman"][:8]
     if others:
-        out.append("Other windows: " + ", ".join(f'"{t}"' for t in others))
-    hidden = [w.title[:50] for w in desktop.windows(minimized=True) if desktop.minimized(w.hwnd)][:8]
-    if hidden:
-        out.append("Minimized windows: " + ", ".join(f'"{t}"' for t in hidden))
+        listed = [w.title[:50] for w in desktop.windows() if w.hwnd != scene.window.hwnd and w.cls != "Progman"][:8]
+        if listed:
+            out.append("Other windows: " + ", ".join(f'"{t}"' for t in listed))
+        hidden = [w.title[:50] for w in desktop.windows(minimized=True) if desktop.minimized(w.hwnd)][:8]
+        if hidden:
+            out.append("Minimized windows: " + ", ".join(f'"{t}"' for t in hidden))
     if not scene.readable:
         out.append("(this app did not answer, so its controls are unknown)")
     elif not image and shows_pictures(scene):
@@ -644,7 +654,7 @@ class Agent:
     def _loop(self, marked: list = ()) -> None:
         if not self.model:
             raise ModelError("this task needs a model, and no API key is set")
-        system = SYSTEM.replace("{coords}", COORDS[self.model.scale] + (", y first" if self.model.swap else "")) + (BLIND if self.screen_reader else "")
+        system = system_prompt(self.model, self.screen_reader)
         want_image, failures, note, turns = self._must_see, 0, "", 0
         self._must_see = False
         settle = False                # wait until the window stands still before the next step

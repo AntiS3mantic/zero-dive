@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import threading
+import time
 import tkinter as tk
 from tkinter import font as tkfont
 
-from . import generalist, models, natural, shortcuts
+from . import benchmark, generalist, models, natural, shortcuts
 from .look import BACK, KEY, NEXT, REFRESH, TICK, font, on_canvas
 from .models import CONFIG, EARS, KEYLESS, PC_EARS, PROVIDERS, SPEECH, TITLES, ModelError, Offer, provider_of
 from .system import MAC, PC, desktop
@@ -170,7 +171,7 @@ class Panel:
             self.main()
         elif self.page == "main":
             self.close()
-        elif self.page in ("providers", "voices", "mic", "bridge"):
+        elif self.page in ("providers", "voices", "mic", "bridge", "bench"):
             self.main()
         else:
             self.providers(self.ears)
@@ -366,6 +367,7 @@ class Panel:
         y = self._row(c, y, "hotkey", "Shortcuts", self.hotkey_page, shortcuts.display(app.hotkey_spec), mark=NEXT)
         bridge = ("On" if app.generalist_on else "Off") + " \u00b7 " + generalist.TITLES[app.generalist_agent]
         y = self._row(c, y, "bridge", "Generalist bridge", self.bridge, bridge, mark=NEXT)
+        y = self._row(c, y, "bench", "Benchmark", self.bench_page, self._bench_value(), mark=NEXT)
         y = self._row(c, y, "voice", "Voice", self.voices, natural.VOICES.get(app.voice, ("Built-in",))[0], mark=NEXT)
         y = self._row(c, y, "mic", "Turn the mic off when quiet", self.mic, self._minutes(app.mic_minutes), mark=NEXT)
         y = self._row(c, y, "subtitles", "Subtitles when I ask something", lambda: (app.toggle_subtitles(), self.main()), "On" if app.subtitles else "Off")
@@ -377,7 +379,7 @@ class Panel:
         y = self._row(c, y, "new", "New chat", after(app.new_chat))
         y = self._row(c, y, "home", "Move back to the top centre", after(app.move_home))
         y = self._row(c, y, "quit", "Close ZeroDive", app.quit)
-        self._end(0, y, 640)                # the whole main page fits without scrolling on a normal screen
+        self._end(0, y, 660)                # the whole main page fits without scrolling on a normal screen
 
     def _hearing(self, top: int) -> int:
         """The second plate: who writes down speech."""
@@ -425,6 +427,166 @@ class Panel:
     def _choose_agent(self, name: str) -> None:
         self.app.set_generalist_agent(name)
         self.bridge()
+
+    # --- the first-action benchmark -----------------------------------------------------------
+    @staticmethod
+    def _seconds(ms: float | None) -> str:
+        return "\u2014" if ms is None else f"{ms / 1000:.2f} s"
+
+    def _bench_value(self) -> str:
+        """What the main settings row says about the benchmark: progress, the last median, or nothing yet."""
+        app, b = self.app, self.app.bench
+        if app.bench_running and isinstance(b, dict):
+            return f"Running\u2026 {b.get('done', 0)}/{b.get('total', 0)}"
+        s = (b or {}).get("summary") if isinstance(b, dict) else None
+        if s and s.get("median_ms") is not None:
+            return f"{s['median_ms'] / 1000:.2f} s \u00b7 {len(b.get('rounds') or [])} rounds"
+        return "Failed" if isinstance(b, dict) and b.get("error") else "Not run"
+
+    def bench_page(self) -> None:
+        """The fixed first-action benchmark: what it measured, round by round, and the button that runs it.
+        A run in progress repaints this page after every task, keeping the reader's place in the list."""
+        app, c, px = self.app, self.body, self.px
+        running, busy = bool(app.bench_running), bool(app.busy)
+        was = self.page == "bench" and self.shown
+        follow = was and running and self.length > self.view and self.body.canvasy(0) + self.view >= self.length - px(2)
+        keep = self.body.canvasy(0) if was else 0
+        self._begin("bench")
+        self.ears = False
+        head = self._title("Benchmark")
+        state = app.bench if isinstance(app.bench, dict) else {}
+        model = app.agent.model if app.agent and app.agent.model else app.model
+        rounds_n = int(state.get("rounds_requested") or benchmark.ROUNDS)
+        cases_n = len(benchmark.CASES)
+        rounds = [dict(r) for r in (state.get("rounds") or [])]
+        s = benchmark.summarize({**state, "rounds": rounds}) if rounds else {}
+        y, side = px(4), self.wide
+
+        # The summary plate: the median first action in large type, with the spread and the details around it.
+        high = px(84)
+        self._plate(c, 0, y, side, high, px(11), PLATE)
+        c.create_text(px(14), y + px(16), anchor="w", text="Median first action", fill=FAINT, font=self.fonts["small"])
+        if s.get("p90_ms") is not None:
+            c.create_text(side - px(14), y + px(16), anchor="e", text=f"p90 {self._seconds(s['p90_ms'])}", fill=DIM, font=self.fonts["small"])
+        c.create_text(px(14), y + px(42), anchor="w", text=self._seconds(s.get("median_ms")), fill=INK, font=self.fonts["big"])
+        bits = []
+        if s.get("ttft_median_ms") is not None:
+            bits.append(f"TTFT {self._seconds(s['ttft_median_ms'])}")
+        if s.get("cached_pct") is not None:
+            bits.append(f"cached {s['cached_pct']:.0f}%")
+        if s.get("total"):
+            bits.append(f"{s.get('valid', 0)}/{s.get('total', 0)} actions")
+        sub = " \u00b7 ".join(bits) if bits else "No run yet. Press Run to measure this model."
+        if state.get("error") and not running and not s.get("median_ms") and s.get("total") is None:
+            sub = str(state["error"])[:90] or sub
+        c.create_text(px(14), y + px(67), anchor="w", text=self._short(sub, side - px(28), "small"), fill=FAINT, font=self.fonts["small"])
+        y += high + px(8)
+
+        # The one button: blue when it can run now, grey while it is running or a task is in the way.
+        high, tag = px(38), "bench-run"
+        if running:
+            label, colour, text_colour, disabled = "Running\u2026", PLATE, DIM, True      # a run in progress: not clickable
+        elif busy:
+            label, colour, text_colour, disabled = "Finish the current task first", PLATE, DIM, True
+        else:
+            label, colour, text_colour, disabled = ("Run again" if state.get("rounds") else f"Run {rounds_n} rounds"), BLUE, DARK, False
+        usual = self._on(side - px(8), high, px(10), colour, BG)
+        bright = self._on(side - px(8), high, px(10), "#b6dbfc", BG)
+        plate = c.create_image(px(4), y, anchor="nw", image=usual, tags=tag)
+        c.create_text(side / 2, y + high / 2, text=label, fill=text_colour, font=self.fonts["bold"], tags=tag)
+        if not disabled:
+            self._press(c, tag, self._run_bench, (plate, usual, bright),
+                        f"Run the benchmark: {cases_n} tasks, {rounds_n} rounds, no clicks or typing")
+        y += high + px(10)
+
+        # One line about the run: progress, the last run (its time on the right), or what pressing the button will do.
+        bad, stamp = False, ""
+        if running:
+            done, total = int(state.get("done") or 0), int(state.get("total") or (1 + rounds_n * cases_n))
+            if done < 2:
+                msg = "Warming up the connection and the prompt cache\u2026"
+            else:
+                msg = f"Round {min(rounds_n, (done - 2) // cases_n + 1)} of {rounds_n} \u00b7 {done} of {total} requests done"
+        elif state.get("summary") and state.get("summary", {}).get("median_ms") is not None:
+            used = str(state.get("title") or state.get("model") or "Unknown model")
+            when = str(state.get("when") or "")
+            msg = f"Last run: {used}" + (f" \u00b7 stopped: {str(state['error'])[:60]}" if state.get("error") else "")
+            bad = bool(state.get("error"))
+            if when:
+                stamp = when[11:16] if when[:10] == time.strftime("%Y-%m-%d") else when[5:16]      # today: just the time
+        elif state.get("error"):
+            msg, bad = "Run ended early: " + str(state["error"]), True
+        else:
+            msg = f"Runs with {model.title if model else 'no model'}. Nothing is opened, clicked or typed."
+        item = c.create_text(px(14), y, anchor="nw", width=side - px(28) - (px(42) if stamp else 0), text=msg, font=self.fonts["small"], fill=BAD if bad else FAINT)
+        if stamp:
+            c.create_text(side - px(14), y, anchor="ne", text=stamp, fill=FAINT, font=self.fonts["small"])
+        y = c.bbox(item)[3] + px(6)
+        if not running and state.get("summary") and model is not None and state.get("model") != model.spec:
+            item = c.create_text(px(14), y, anchor="nw", width=side - px(28), fill=DIM, font=self.fonts["small"],
+                                 text=f"Now using {model.title}. Run again to compare.")
+            y = c.bbox(item)[3] + px(6)
+        y += px(4)
+
+        # The rounds: each one a plate of its four tasks, with its median beside its name.
+        for r in state.get("rounds") or []:
+            cases = [x for x in (r.get("cases") or []) if isinstance(x, dict)]
+            if not cases:
+                continue
+            c.create_text(px(14), y + px(11), anchor="w", text=f"Round {r.get('round')}", fill=INK, font=self.fonts["bold"])
+            med = r.get("median_ms")
+            if med is None:
+                shown = f"{len(cases)} of {cases_n} done\u2026" if r.get("live") else "no action"
+            else:
+                shown = f"median {self._seconds(med)}"
+            c.create_text(side - px(14), y + px(11), anchor="e", text=shown, fill=FAINT if med is None else DIM, font=self.fonts["small"])
+            y += px(24)
+            row = px(22)
+            self._plate(c, px(4), y, side - px(8), px(4) + row * len(cases), px(8), PLATE)
+            for res in cases:
+                self._bench_row(c, y + px(2), row, res)
+                y += row
+            y += px(14)
+
+        # The footer: what the protocol is and how long its uncounted warm-up took.
+        warm = state.get("warmup") if isinstance(state.get("warmup"), dict) else None
+        tail = f"{cases_n} tasks \u00d7 {rounds_n} rounds + 1 warm-up"
+        if warm is not None:
+            tail += f" ({self._seconds(warm.get('first_ms'))}, not counted)" if warm.get("valid") else " (failed, not counted)"
+        item = c.create_text(px(14), y + px(2), anchor="nw", width=side - px(28), fill=FAINT, font=self.fonts["small"],
+                             text=tail + ". Quick first turn, no clicks or typing.")
+        self.about = ("Benchmark. " + (f"Median first action {self._seconds(s.get('median_ms'))}." if s.get("median_ms") is not None
+                                       else "Running." if running else "Not run yet.")
+                      + f" {rounds_n} rounds of {cases_n} tasks." + (" Run button available." if not disabled else ""))
+        self._end(head, c.bbox(item)[3] + px(8), 660)
+        if self.length > self.view:
+            if follow and running:
+                self.body.yview_moveto(1.0)
+            elif keep:
+                self.body.yview_moveto(min(keep, self.length - self.view) / self.length)
+            self._thumb()
+
+    def _bench_row(self, c: tk.Canvas, y: int, row: int, res: dict) -> None:
+        """One task of a round: its name, the acting line it produced and how long until that line was complete."""
+        px, small = self.px, self.fonts["small"]
+        left, right, mid = px(14), self.wide - px(14), y + row / 2
+        ok = bool(res.get("valid")) and res.get("first_ms") is not None
+        label = str(res.get("label") or res.get("id") or "")
+        when = self._seconds(res.get("first_ms")) if ok else "no action"
+        c.create_text(left, mid, anchor="w", text=self._short(label, px(120), "small"), fill=DIM, font=small)
+        c.create_text(right, mid, anchor="e", text=when, fill=INK if ok else BAD, font=small)
+        start = left + small.measure(self._short(label, px(120), "small")) + px(10)
+        room = right - small.measure(when) - px(10) - start
+        said = res.get("action") if ok else (res.get("error") or "")
+        if room > px(36) and said:
+            c.create_text(start, mid, anchor="w", text=self._short(str(said), room, "small"), fill=FAINT if ok else BAD, font=small)
+
+    def _run_bench(self) -> None:
+        if self.app.bench_running or self.app.busy:
+            return
+        self.app.start_benchmark(benchmark.ROUNDS)
+        if self.page == "bench":
+            self.bench_page()
 
     # --- the summon shortcut ----------------------------------------------------------------
     def hotkey_page(self) -> None:

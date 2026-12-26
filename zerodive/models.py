@@ -9,6 +9,7 @@ import random
 import re
 import statistics
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -402,6 +403,7 @@ class Model:
         self.sleep = time.sleep          # the agent swaps in a sleep that Esc can interrupt
         self.http = httpx.Client(http2=True, headers=headers, timeout=httpx.Timeout(180 if self.room else 60, connect=10),
                                  limits=httpx.Limits(keepalive_expiry=300))
+        self._prime_lock, self._primed_at, self._primed_system = threading.Lock(), 0.0, ""   # see prime()
         saved = {}
         if SETTINGS.exists():
             saved = json.loads(SETTINGS.read_text(encoding="utf-8")).get(f"{self.provider}:{self.name}", {})
@@ -435,6 +437,43 @@ class Model:
         except httpx.HTTPError:
             pass
 
+    # How long a provider is assumed to keep a prompt cache warm without a request to that prompt.
+    CACHE_TTL = 240.0
+
+    def _system_message(self, system: str) -> dict:
+        """The system prompt as a message. The text is never altered, so it stays a stable cacheable prefix.
+        OpenRouter's Anthropic and Gemini models need an explicit cache breakpoint; every other provider
+        (OpenAI, DeepSeek, OpenCode Go, Groq, local servers, ...) caches a repeated prefix by itself."""
+        if self.provider == "openrouter" and re.match(r"^(anthropic/|google/gemini)", self.name.lower()):
+            return {"role": "system", "content": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]}
+        return {"role": "system", "content": system}
+
+    def prime(self, system: str, ttl: float | None = None) -> bool:
+        """Warm the connection and the provider's prompt cache for `system` in the background.
+
+        It sends one tiny request whose first message is the exact system prompt of a real task, so the
+        provider writes that prefix into its cache before the user's first request needs it. It does not
+        touch the agent's timing or request state. Skipped when this model already used the same system
+        prompt within the cache lifetime. Returns True when a priming request was started."""
+        ttl = self.CACHE_TTL if ttl is None else ttl
+        if not system:
+            return False
+        now = time.monotonic()
+        with self._prime_lock:
+            if self._primed_system == system and now - self._primed_at < ttl:
+                return False
+            self._primed_system, self._primed_at = system, now
+        body = {"model": self.name, "stream": False, "max_tokens": 32,
+                "messages": [self._system_message(system), {"role": "user", "content": "ok"}]}
+
+        def work():
+            try:
+                self.http.post(self.url + "/chat/completions", json={**body, **(self.quick or self.extra)}, timeout=30)
+            except Exception:  # noqa: BLE001 - warming is best effort and must never raise
+                pass
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
     def save_scale(self, scale: str, swap: bool) -> None:
         self.scale, self.swap, self.calibrated = scale, swap, True
         data = json.loads(SETTINGS.read_text(encoding="utf-8")) if SETTINGS.exists() else {}
@@ -453,8 +492,9 @@ class Model:
                 content += [{"type": "text", "text": words}] if words else []
                 content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + picture}})
         body = {"model": self.name, "stream": True, "max_tokens": max_tokens if quick else self._length(max_tokens), "stream_options": {"include_usage": True},
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
+                "messages": [self._system_message(system), {"role": "user", "content": content}]}
         self.timing = t = Timing()
+        self._primed_system, self._primed_at = system, time.monotonic()      # a real request keeps the prompt cache warm too
         for attempt in range(4):
             started, got_text, ended = time.perf_counter(), False, ""
             last = attempt >= tries - 1
@@ -494,7 +534,12 @@ class Model:
                             raise ModelError(f"{self.provider}: {str(chunk['error'])[:300]}")
                         if use := chunk.get("usage"):
                             t.tokens_in, t.tokens_out = use.get("prompt_tokens", 0), use.get("completion_tokens", 0)
-                            t.tokens_cached = (use.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0
+                            # Every provider names cached prompt tokens differently: OpenRouter and OpenAI
+                            # under prompt_tokens_details, DeepSeek as prompt_cache_hit_tokens, Anthropic-style
+                            # gateways as cache_read_input_tokens. Read all of them so cache hits show up everywhere.
+                            details = use.get("prompt_tokens_details") or {}
+                            t.tokens_cached = int(details.get("cached_tokens") or use.get("prompt_cache_hit_tokens")
+                                                  or use.get("cache_read_input_tokens") or 0)
                         for choice in chunk.get("choices") or []:
                             delta = choice.get("delta") or {}
                             piece = delta.get("content")
@@ -528,6 +573,9 @@ class Model:
     def _drop_unsupported(self, problem: str, body: dict, words: int = 1200) -> bool:
         """Some models reject the thinking switch or an optional field. Drop what is named and try again."""
         low = problem.lower()
+        if isinstance(body["messages"][0].get("content"), list) and any(w in low for w in ("cache", "content", "system", "text")):
+            body["messages"][0]["content"] = body["messages"][0]["content"][0].get("text", "")   # no cache breakpoint; try plain
+            return True
         for name in list(self.extra):
             if name in low or ("reasoning" in name and "reasoning" in low) or ("thinking" in name and "thinking" in low):
                 del self.extra[name]

@@ -14,8 +14,8 @@ import tkinter as tk
 
 from PIL import Image, ImageDraw, ImageTk
 
-from . import generalist, ink, models, shortcuts
-from .agent import NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, Outcome, Turn, wants_answer
+from . import benchmark, generalist, ink, models, shortcuts
+from .agent import NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, Outcome, Turn, system_prompt, wants_answer
 from .allow import ALWAYS
 from .eyes import Eyes
 from .hands import Hands
@@ -29,6 +29,7 @@ from .voice import means_stop, permission, plain
 
 BG, CARD, INK, DIM, HOT, BLUE = "#585858", "#6a6a6a", "#ffffff", "#d2d2d2", "#ffb27a", "#92c7f9"
 SETTINGS = ROOT / "window.json"          # the speaker button, subtitles, the chosen model, and where the bar was left
+BENCHMARK = ROOT / "logs" / "benchmark.json"   # the last finished first-action benchmark
 NEW_CHAT = {"new chat", "start a new chat", "clear the chat", "clear chat"}
 HOTKEY = "Control+Option+G" if MAC else "Ctrl+Alt+G"
 TYPE_KEY = "Control+Option+Shift+G" if MAC else "Ctrl+Alt+Shift+G"      # the typing bar, from anywhere
@@ -74,6 +75,8 @@ class App:
         self.hotkey_spec = saved_key if isinstance(saved_key, str) and shortcuts.check(saved_key)[0] else shortcuts.DEFAULT_SUMMON
         self.hotkey_ok, self.hotkey_problem = True, ""
         self._hotkey_stop, self._hotkey_thread = None, None
+        self.bench = benchmark.load(BENCHMARK)     # last finished benchmark (shown on the page and the settings row)
+        self.bench_running = False                # a benchmark run is in progress in its own thread
         self.pondering = False                     # the model is thinking before it writes
         self.permit_lasts = False                  # this may be allowed for the whole task
         self.paused = False                        # the user has the mouse, so ZeroDive waits
@@ -351,6 +354,84 @@ class App:
         self._go_home()
         self._save(place=None)
 
+    # --- benchmark (the fixed first-action protocol, no desktop input) ---------------------------
+    def start_benchmark(self, rounds: int = benchmark.ROUNDS) -> None:
+        """Run the fixed first-action benchmark in the background with the current model.
+
+        It sends real requests to the current provider, but no mouse or keyboard input and opens nothing
+        on the desk; a task that is running now must finish first. Results show on the Benchmark page."""
+        if self.bench_running:
+            return
+        if self.busy:
+            self._add("step", "Finish or stop the current task before running the benchmark.")
+            return
+        model = self.agent.model if self.agent and self.agent.model else self.model
+        if not model:
+            self._add("bad", "Choose a model before running the benchmark.")
+            return
+        spec, effort = model.spec, model.effort or ""
+        known = {"title": model.title, "levels": model.levels, "vision": model.vision, "most": model.most}
+        blind = bool(self.screen_reader)
+        rounds = max(1, int(rounds))
+        self.bench_running = True
+        self.bench = {"protocol": benchmark.PROTOCOL, "model": spec, "title": model.title, "effort": effort,
+                      "rounds_requested": rounds, "warmup": None, "rounds": [], "summary": None, "error": "",
+                      "when": time.strftime("%Y-%m-%d %H:%M:%S"), "seconds": 0.0, "done": 0,
+                      "total": 1 + rounds * len(benchmark.CASES)}
+
+        def on_event(ev: dict):
+            def apply():
+                if ev.get("event") == "done":
+                    state = dict(ev.get("state") or {})
+                    state.pop("done", None)
+                    state.pop("total", None)
+                    self.bench, self.bench_running = state, False
+                    benchmark.save(BENCHMARK, state)
+                    s = state.get("summary") or {}
+                    if s.get("median_ms") is not None:
+                        self._announce(f"Benchmark finished. Median first action {s['median_ms'] / 1000:.2f} seconds.")
+                    elif state.get("error"):
+                        self._announce("Benchmark stopped: " + str(state["error"])[:120])
+                elif self.bench_running and isinstance(self.bench, dict):
+                    b, kind = self.bench, ev.get("event")
+                    if "done" in ev:
+                        b["done"] = ev["done"]
+                    if kind == "warmup":
+                        b["warmup"] = ev.get("result")
+                    elif kind == "case":
+                        r = int(ev.get("round") or 1)
+                        while len(b["rounds"]) < r:
+                            b["rounds"].append({"round": len(b["rounds"]) + 1, "cases": [], "median_ms": None, "live": True})
+                        b["rounds"][r - 1]["cases"].append(ev.get("result"))
+                    elif kind == "round":
+                        r = int(ev.get("round") or 1)
+                        if 1 <= r <= len(b["rounds"]) and isinstance(ev.get("summary"), dict):
+                            b["rounds"][r - 1].update({"median_ms": ev["summary"].get("median_ms"),
+                                                       "cases": ev["summary"].get("cases") or b["rounds"][r - 1]["cases"], "live": False})
+                if self.panel.shown and self.panel.page == "bench":
+                    self.panel.bench_page()
+                elif self.panel.shown and self.panel.page == "main":
+                    self.panel.main()              # the Benchmark row shows live progress and the new result
+            self.ui.put(apply)
+
+        def work():
+            m = None
+            try:
+                m = Model(spec, effort, known)
+                benchmark.run(m, rounds=rounds, progress=on_event, blind=blind, should_stop=lambda: self.closing)
+            except Exception as e:  # noqa: BLE001 - show the failure on the page instead of staying "running"
+                state = {"protocol": benchmark.PROTOCOL, "model": spec, "title": known["title"], "effort": effort,
+                         "rounds_requested": rounds, "warmup": None, "rounds": [], "summary": None,
+                         "error": f"{type(e).__name__}: {str(e)[:200]}", "when": time.strftime("%Y-%m-%d %H:%M:%S"), "seconds": 0.0}
+                on_event({"event": "done", "state": state})
+            finally:
+                if m is not None:
+                    try:
+                        m.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        threading.Thread(target=work, daemon=True).start()
+
     # --- for people who do not see the bar ----------------------------------------------------
     def _announce(self, text: str, whole: bool = True) -> None:
         """Something that is only shown otherwise. The screen reader reads it while the keyboard is in our own window; elsewhere
@@ -528,6 +609,7 @@ class App:
                     CHOICE.update(brain)
                     self._save(brain=brain)
                     self.jobs.put(keep)            # the agent changes over between two tasks
+                    self._prime_prompt(keep)       # start filling the new model's prompt cache right away
                 done(words, bad)
             self.ui.put(show)
         threading.Thread(target=work, daemon=True).start()
@@ -1165,6 +1247,7 @@ class App:
         self.overlay, self.eyes = overlay, eyes
         if self.model:
             self.model.warm()
+            threading.Thread(target=self._prime_prompt, args=(self.model,), daemon=True).start()
         self.ready.set()
         self.ui.put(self._show_status)
         while True:
@@ -1343,11 +1426,23 @@ class App:
         with (ROOT / "logs" / "speech.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), **entry}, ensure_ascii=False) + "\n")
 
+    def _prime_prompt(self, model=None) -> None:
+        """Warm the model connection and the provider's prompt cache for the system prompt, in the background.
+        Best effort: a failure only means the next request is not cached."""
+        m = model or (self.agent.model if self.agent and self.agent.model else self.model)
+        if m is None:
+            return
+        try:
+            threading.Thread(target=m.prime, args=(system_prompt(m, self.screen_reader),), daemon=True).start()
+        except Exception:  # noqa: BLE001 - never at the cost of the window
+            pass
+
     def _warm(self) -> None:
-        """The user starts to speak: open the connection to the model now, so that it is ready when they finish."""
+        """The user starts to speak: open the connection to the model and keep its system-prompt cache warm,
+        so that the request starts with a cached prefix when the sentence is finished."""
         model = self.model if not self.agent else self.agent.model
         if model and not self.busy:
-            threading.Thread(target=model.warm, daemon=True).start()
+            self._prime_prompt(model)
 
     def _app_names(self) -> list[str]:
         """Names the user is likely to say, for the speech services: names of apps only, never titles of documents or pages."""
