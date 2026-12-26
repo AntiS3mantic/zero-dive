@@ -25,7 +25,11 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win3
 
 
 def port() -> int:
-    return int(os.environ.get("ZERODIVE_CODEX_BRIDGE_PORT", DEFAULT_PORT))
+    try:
+        value = int(os.environ.get("ZERODIVE_CODEX_BRIDGE_PORT", DEFAULT_PORT))
+    except (TypeError, ValueError):
+        return DEFAULT_PORT
+    return value if 0 < value < 65536 else DEFAULT_PORT
 
 
 def _url(p):
@@ -122,7 +126,7 @@ class Session:
                 result = self.rpc("model/list", {})
                 models = []
                 for item in result.get("data", []):
-                    levels = [v.get("reasoningEffort") for v in item.get("supportedReasoningEfforts", []) if v.get("reasoningEffort")]
+                    levels = [v.get("reasoningEffort") for v in item.get("supportedReasoningEfforts", []) if v.get("reasoningEffort")] or ["low", "medium", "high"]
                     models.append({"id": item.get("model") or item.get("id"), "object": "model", "created": 0, "owned_by": "openai", "title": item.get("displayName") or item.get("model") or item.get("id"), "levels": levels, "vision": "image" in item.get("inputModalities", [])})
                 self.models = [m for m in models if m["id"]]
                 if not self.models:
@@ -164,16 +168,23 @@ class Session:
                     raise BridgeError("Codex app-server is not running.")
                 self.process.stdin.write(json.dumps({"id": ident, "method": method, "params": params}, ensure_ascii=False) + "\n")
                 self.process.stdin.flush()
-            try:
-                response = target.get(timeout=timeout)
-            except queue.Empty as exc:
-                raise BridgeError(f"Codex {method} timed out.") from exc
+            deadline = time.monotonic() + timeout
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise BridgeError(f"Codex {method} timed out.")
+                try:
+                    response = target.get(timeout=min(left, 0.25))
+                    break
+                except queue.Empty:
+                    if not self.alive():
+                        raise BridgeError("Codex app-server exited.") from None
             if response.get("_closed"):
                 raise BridgeError("Codex app-server exited.")
             if "error" in response:
                 raise BridgeError(str(response["error"].get("message", "Codex request failed.")))
             return response.get("result") or {}
-        except (BrokenPipeError, OSError) as exc:
+        except (BrokenPipeError, OSError, ValueError) as exc:
             raise BridgeError("Codex app-server disconnected.") from exc
         finally:
             with self.lock:
@@ -182,16 +193,31 @@ class Session:
     def close(self):
         proc, self.process = self.process, None
         self.models = []
+        # Wake everyone waiting on this app-server at once instead of letting each RPC run into its timeout.
+        with self.lock:
+            for target in list(self.pending.values()) + list(self.threads.values()):
+                target.put({"_closed": True})
+            self.pending.clear()
+            self.threads.clear()
         if proc and proc.poll() is None:
-            if sys.platform == "win32":
-                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW, check=False)
-            else:
-                proc.terminate()
+            try:
+                if sys.platform == "win32":
+                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW, check=False, timeout=8)
+                else:
+                    proc.terminate()
+            except Exception:  # noqa: BLE001 - closing must still try the direct kill below
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=3)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except Exception:  # noqa: BLE001
+                    pass
         if proc:
             for stream in (proc.stdin, proc.stdout):
                 if stream:
@@ -437,7 +463,19 @@ def start(port: int | None = None, wait: float = 8.0) -> bool:
         if health(p):
             return True
         time.sleep(0.02)
-    return bool(health(p))
+    if health(p):
+        return True
+    # The server bound the port but never answered: drop it so a later attempt is not stuck behind a dead entry.
+    with _servers_lock:
+        if _servers.get(p) is server:
+            _servers.pop(p, None)
+    threading.Thread(target=server.shutdown, daemon=True).start()
+    try:
+        server.server_close()
+    except OSError:
+        pass
+    server.session.close()
+    return False
 
 
 def stop(port: int | None = None) -> None:
@@ -465,8 +503,9 @@ def quick_bridge(port: int | None = None) -> dict:
             if not start(p):
                 return result(False, "bridge-down", f"Could not start Codex bridge on port {p}; the port may be in use.")
         data = _get(url + "/models", timeout=35)
-        return result(True, "ready", "Codex bridge is running.", models=[m["id"] for m in data.get("data", [])])
-    except (OSError, ValueError, KeyError) as exc:
+        models = [m["id"] for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
+        return result(True, "ready", "Codex bridge is running.", models=models)
+    except Exception as exc:  # noqa: BLE001 - Quick bridge reports every failure as a readable result
         return result(False, "error", f"Could not load Codex models: {exc}")
 
 

@@ -313,9 +313,9 @@ class Reply:
 
 
 def _argv(path: str, args: list[str]) -> list[str]:
-    """On Windows a .cmd/.bat shim (npm's codex.cmd) has to go through cmd.exe."""
+    """On Windows a .cmd/.bat shim (npm's codex.cmd) has to go through cmd.exe, with every argument quoted."""
     if sys.platform == "win32" and path.lower().endswith((".cmd", ".bat")):
-        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", path, *args]
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", subprocess.list2cmdline([path, *args])]
     return [path, *args]
 
 

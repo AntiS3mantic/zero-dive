@@ -460,6 +460,7 @@ class App:
             self.entry_box.pack_forget()
             self.button_sound.pack_forget()
             self.close_slot.pack_forget()
+            self.button_stop.pack_forget()
             self.button_mic.pack_forget()
             self.button_expand.pack(side="right", padx=(0, px(8)))
             self.button_mic.pack(side="right", padx=(px(1), px(2)))
@@ -1065,6 +1066,7 @@ class App:
         self._announce(f"Generalist agent: {generalist.TITLES[name]}.")
 
     def _type_here(self, _event=None) -> None:
+        self.collapsed = False                       # typing in the bar counts as opening it, even after a shortcut fold
         if getattr(self, "shrink", 0.0) > 0.0:       # waking a compact pill: open it now so the typing field is there
             self.shrink = 0.0
             self._apply_shrink()

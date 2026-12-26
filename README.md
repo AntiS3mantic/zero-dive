@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/Windows-0078D4" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-new-000000?logo=apple&logoColor=white" alt="macOS, new">
   <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white" alt="Python 3.13">
-  <img src="https://img.shields.io/badge/unit_tests-952%2F952-2ea44f" alt="952 of 952 unit tests pass">
+  <img src="https://img.shields.io/badge/unit_tests-957%2F957-2ea44f" alt="957 of 957 unit tests pass">
   <img src="https://img.shields.io/badge/OpenDive_tasks-56%2F56-2ea44f" alt="56 of 56 OpenDive tasks in the latest run">
 </p>
 
@@ -208,7 +208,7 @@ How requests are routed (`zerodive/generalist.py`):
   prints the URL and serves `/health`, `/v1/models`, `/v1/chat/completions` until Ctrl+C. Port/address overrides:
   `ZERODIVE_CODEX_BRIDGE_PORT`, `ZERODIVE_CODEX_URL`, `ZERODIVE_CODEX` (CLI path). Code: `zerodive/codex_bridge.py`,
   the `"codex"` provider row and model list in `zerodive/models.py`, the bridge page and Quick bridge check in
-  `zerodive/panel.py`, startup auto-start and shutdown in `zerodive/app.py`, `tests/test_codex_bridge.py` (14 tests),
+  `zerodive/panel.py`, startup auto-start and shutdown in `zerodive/app.py`, `tests/test_codex_bridge.py` (16 tests),
   `tests/test_codex_provider.py` (10 tests).
 
 ### 7. Faster first actions without a live model (observer, proof reuse, prompt)
@@ -334,8 +334,8 @@ own checks stay in charge.
   and every other value stay grey. The Shortcuts page gained the **Stop listening on second press** toggle row
   (`On` green / `Off` grey) with a consequence line underneath, styled like the main-page rows. Verified live from
   the Tk canvas items and screenshots. Code: `zerodive/taskbubble.py`, `zerodive/app.py`, `zerodive/panel.py`,
-  `zerodive/shortcuts.py`, `zerodive/ink.py` + `zerodive/mac_ink.py`, `tests/test_ui_polish.py` (38 tests),
-  `tests/test_shortcuts.py` (80 tests), `tests/test_microphone.py` (25 tests).
+  `zerodive/shortcuts.py`, `zerodive/ink.py` + `zerodive/mac_ink.py`, `tests/test_ui_polish.py` (39 tests),
+  `tests/test_shortcuts.py` (81 tests), `tests/test_microphone.py` (25 tests).
 
 ### Fork layout
 
@@ -352,15 +352,15 @@ own checks stay in charge.
   re-registration, `start_benchmark`, `_prime_prompt`, Codex bridge auto-start/stop, `live=` agent flag, close button
   inside the bar's right end, quiet-minute fold, compact pill with Listening state, task card), `zerodive/ink.py` +
   `zerodive/mac_ink.py` (`Canvas.move`), `zerodive/win32.py` + `zerodive/mac.py` (configurable, stoppable hotkey
-  listener), `tests/test_generalist.py` (63 tests), `tests/test_shortcuts.py` (80 tests), `tests/test_benchmark.py`
+  listener), `tests/test_generalist.py` (64 tests), `tests/test_shortcuts.py` (81 tests), `tests/test_benchmark.py`
   (17 tests), `tests/test_prompt_cache.py` (14 tests), `tests/test_live.py` (18 tests), `tests/test_codex_bridge.py`
-  (14 tests), `tests/test_codex_provider.py` (10 tests), `tests/test_microphone.py` (25 tests), `tests/test_ui_polish.py`
-  (37 tests), `.env.example`, `README.md`, `docs/guide.md`. From upstream's main line (merged):
+  (16 tests), `tests/test_codex_provider.py` (10 tests), `tests/test_microphone.py` (25 tests), `tests/test_ui_polish.py`
+  (39 tests), `.env.example`, `README.md`, `docs/guide.md`. From upstream's main line (merged):
   `zerodive/instructions.py`, `reflex.py`, `result.py`, `shapes.py`, `rhythm.py`, `timer.py`, `files.py`, the updated
   launcher (`ZeroDive.exe`) and all upstream tests and docs (benchmarks, games, safety).
-- Tests: `.venv\Scripts\python -m pytest -q tests` (952 tests: 673 shared with upstream, including 239 that upstream added,
-  plus 279 fork-only: generalist 63, shortcuts 80, benchmark 17, prompt cache 14, live observer 18, Codex bridge 14,
-  Codex provider 10, microphone/close button 25, UI polish 38).
+- Tests: `.venv\Scripts\python -m pytest -q tests` (957 tests: 673 shared with upstream, including 239 that upstream added,
+  plus 284 fork-only: generalist 64, shortcuts 81, benchmark 17, prompt cache 14, live observer 18, Codex bridge 16,
+  Codex provider 10, microphone/close button 25, UI polish 39).
 
 
 ## See it
@@ -540,7 +540,7 @@ We measured the desktop tasks below on one Windows PC on 24 December 2026 and re
 
 | Test | Result |
 |---|---|
-| Unit tests on Windows | 952/952 on this fork (673 shared with upstream, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py), plus 279 fork tests for the benchmark, cache, live observer, Codex bridge, microphone choice, shortcuts and UI polish) |
+| Unit tests on Windows | 957/957 on this fork (673 shared with upstream, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py), plus 284 fork tests for the benchmark, cache, live observer, Codex bridge, microphone choice, shortcuts and UI polish) |
 | Earlier runs on [OpenDive](https://github.com/elreco/opendive)'s desktop tasks | 55/56, then 56/56 with a median of 4.8 s |
 | [Opensky](https://github.com/saadkamal/opensky/blob/main/docs/desktop-benchmarks.md)'s 23 everyday tasks, real model | 17/22, then after fixes 20/23 and 19/23 |
 | Clicking 100 web buttons by name | 100/100 |

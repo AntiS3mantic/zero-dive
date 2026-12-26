@@ -323,3 +323,15 @@ def test_no_key_falls_back_to_local_bridge(monkeypatch):
     key = models.PROVIDERS["deepseek"].key
     monkeypatch.setattr(models, "CONFIG", {key: "k"})
     assert models.pick("") == ("deepseek", models.PROVIDERS["deepseek"].model)
+
+
+def test_a_windows_cmd_shim_is_run_through_cmd_exe_with_quoted_arguments(monkeypatch):
+    monkeypatch.setattr(generalist.sys, "platform", "win32")
+    argv = generalist._argv(r"C:\Program Files\nodejs\codex.cmd", ["exec", "--json", "-C", r"C:\Temp\zerodive bridge", "-"])
+    assert argv[0].lower().endswith("cmd.exe") and argv[1:4] == ["/d", "/s", "/c"]
+    command = argv[4]
+    assert '"C:\\Program Files\\nodejs\\codex.cmd"' in command and '"C:\\Temp\\zerodive bridge"' in command
+    assert "exec --json -C" in command
+    # A real executable is started directly, without a shell.
+    monkeypatch.setattr(generalist.sys, "platform", "linux")
+    assert generalist._argv("/usr/bin/hermes", ["chat"]) == ["/usr/bin/hermes", "chat"]

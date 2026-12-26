@@ -19,7 +19,7 @@ DEFAULT_AGAIN = "stop"
 
 def again(value) -> str:
     """The second-press choice: 'stop' (default) or 'minimize'; anything else becomes the default."""
-    return value if value in AGAIN else DEFAULT_AGAIN
+    return value if isinstance(value, str) and value in AGAIN else DEFAULT_AGAIN
 
 # ZeroDive's own fixed shortcuts (see app.HOTKEY / app.TYPE_KEY).
 FIXED = {

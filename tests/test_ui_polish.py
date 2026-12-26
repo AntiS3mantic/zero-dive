@@ -117,6 +117,35 @@ def test_the_compact_pill_is_centred_on_the_full_bar_even_when_it_was_moved_asid
     assert app.wide == 324 and app.x == 2000 + 300 - 162
 
 
+def test_the_compact_layout_hides_every_full_bar_control_and_restores_the_close_slot():
+    app = App.__new__(App)
+    app.unit, app._compact_now, app.over = 2.0, False, False
+
+    class W:
+        def __init__(self, name):
+            self.name, self.log = name, []
+
+        def pack(self, **kw):
+            self.log.append(("pack", kw.get("side"), kw.get("after")))
+
+        def pack_forget(self):
+            self.log.append(("forget",))
+
+    (app.entry_box, app.button_sound, app.close_slot, app.button_stop, app.button_mic, app.button_expand,
+     app.compact_label) = (W(n) for n in ("entry", "sound", "slot", "stop", "mic", "expand", "label"))
+    widgets = (app.entry_box, app.button_sound, app.close_slot, app.button_stop, app.button_mic, app.button_expand, app.compact_label)
+    App._compact_layout(app, True)
+    assert app._compact_now is True
+    assert ("forget",) in app.button_stop.log and ("forget",) in app.close_slot.log      # nothing from the full bar stays
+    assert ("pack", "right", None) in app.button_expand.log and ("pack", "left", None) in app.compact_label.log
+    before = sum(len(w.log) for w in widgets)
+    App._compact_layout(app, True)                       # the same state again is a no-op
+    assert sum(len(w.log) for w in widgets) == before
+    App._compact_layout(app, False)
+    assert ("pack", "right", None) in app.close_slot.log and ("pack", "left", None) in app.entry_box.log
+    assert app.button_expand.log[-1] == ("forget",) and app.compact_label.log[-1] == ("forget",)
+
+
 # --- the ongoing-task bubble ------------------------------------------------------------------------
 def busy_app(**changes):
     app = SimpleNamespace(busy=True, general="", waiting="", doing="  Open   Notepad\tand type hello world ", task_since=100.0,

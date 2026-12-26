@@ -159,3 +159,21 @@ def test_concurrent_requests(server):
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(request, range(12)))
     assert len(set(results)) == 12
+
+
+def test_an_invalid_bridge_port_setting_falls_back_to_the_default(monkeypatch):
+    monkeypatch.setenv("ZERODIVE_CODEX_BRIDGE_PORT", "not-a-port")
+    assert b.port() == b.DEFAULT_PORT
+    monkeypatch.setenv("ZERODIVE_CODEX_BRIDGE_PORT", "70000")
+    assert b.port() == b.DEFAULT_PORT
+    monkeypatch.setenv("ZERODIVE_CODEX_BRIDGE_PORT", "9001")
+    assert b.port() == 9001
+
+
+def test_closing_a_session_wakes_rpc_callers_and_thread_readers_at_once():
+    s = b.Session()
+    pending, events = queue.Queue(), queue.Queue()
+    s.pending[1], s.threads["t1"] = pending, events
+    s.close()
+    assert pending.get_nowait() == {"_closed": True} and events.get_nowait() == {"_closed": True}
+    assert s.pending == {} and s.threads == {}

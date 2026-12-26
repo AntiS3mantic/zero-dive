@@ -211,6 +211,20 @@ def test_the_second_press_choice_defaults_to_stop_listening():
     from zerodive import shortcuts as sc
     assert sc.DEFAULT_AGAIN == "stop" and sc.again(None) == "stop" and sc.again("minimize") == "minimize"
     assert sc.again("something else") == "stop"
+    for broken in ([], {}, 1, True):              # a corrupt window.json value must not crash startup
+        assert sc.again(broken) == "stop"
+
+
+def test_typing_in_the_bar_clears_a_shortcut_fold(monkeypatch):
+    a = App.__new__(App)
+    a.calls, a.collapsed, a.shrink, a.typing, a.hwnd = [], True, 1.0, 0.0, 1
+    a.root = SimpleNamespace(focus_force=lambda: a.calls.append("root.focus"))
+    a.entry = SimpleNamespace(focus_set=lambda: a.calls.append("entry.focus"))
+    a._apply_shrink = lambda: a.calls.append(("apply", a.shrink))
+    monkeypatch.setattr(app_module.desktop, "take_keyboard", lambda hwnd: None)    # keep the test headless on a Mac too
+    App._type_here(a)
+    assert a.collapsed is False and a.shrink == 0.0 and ("apply", 0.0) in a.calls
+    assert a.calls[-2:] == ["root.focus", "entry.focus"]
 
 
 def test_summoned_already_follows_the_foreground_window(monkeypatch):
