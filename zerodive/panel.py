@@ -5,7 +5,7 @@ import threading
 import tkinter as tk
 from tkinter import font as tkfont
 
-from . import generalist, models, natural
+from . import generalist, models, natural, shortcuts
 from .look import BACK, KEY, NEXT, TICK, font, on_canvas
 from .models import CONFIG, EARS, KEYLESS, PC_EARS, PROVIDERS, SPEECH, TITLES, ModelError, Offer, provider_of
 from .system import MAC, PC, desktop
@@ -25,6 +25,10 @@ class Panel:
         self.trying = ""                    # the model that is being tried out
         self.ears_note, self.ears_bad = "", False      # the line under the transcription model
         self.voice_note, self.voice_bad = "", False    # the line under the voices
+        self.listening = False              # the shortcut page is waiting for the new keys to be pressed
+        self.hotkey_note, self.hotkey_bad = "", False   # the line under the shortcut
+        self.hotkey_busy, self.hotkey_trying = False, ""  # the shortcut that is being registered
+        self._keys_bottom = 0
         self.ears = False                   # the pages are about the transcription model
         self.provider = ""                  # the one whose models are listed
         self.offers: dict[tuple, list[Offer]] = {}     # by what they are for and the provider
@@ -47,15 +51,16 @@ class Panel:
         self.field = tk.Entry(self.head, bg=PLATE, fg=INK, insertbackground=INK, relief="flat", bd=0, highlightthickness=0, font=font(px(14)))
         self.field.bind("<KeyRelease>", self._typed)
         for key, step in (("<Down>", 1), ("<Up>", -1), ("<Tab>", 1), ("<Shift-Tab>", -1)):
-            app.card.bind(key, lambda _e, s=step: self._move(s))
+            app.card.bind(key, lambda e, s=step: self._move(s, e))
         app.card.bind("<Return>", self._enter)
-        app.card.bind("<space>", lambda e: None if e.widget is self.field else self._enter())
+        app.card.bind("<space>", self._space)
         app.card.bind("<Escape>", self._escaped)
+        app.card.bind("<KeyPress>", self._key_pressed)      # the shortcut page reads every other key itself
         app.card.bind("<MouseWheel>", self._wheel)
         if MAC and tk.TkVersion >= 8.7:     # two fingers on a trackpad are an event of their own there
             app.card.bind("<TouchpadScroll>", self._two_fingers)
         self.fonts = {name: tkfont.Font(root=app.root, font=font(px(size), bold)) for name, size, bold in
-                      (("text", 14, False), ("bold", 14, True), ("small", 12, False))}
+                      (("text", 14, False), ("bold", 14, True), ("small", 12, False), ("big", 17, True))}
 
     # --- open and close -------------------------------------------------------------------
     def toggle(self) -> None:
@@ -81,7 +86,10 @@ class Panel:
         self.app._give_back()               # before the task goes on
         if self.keys:
             self.app._return_keyboard()     # while the card is still there; afterwards Windows picks a window itself
-        self.shown, self.page = False, ""
+        was_listening = self.listening
+        self.shown, self.page, self.listening = False, "", False
+        if was_listening:
+            self.app.resume_hotkeys()               # closed while waiting for keys: shortcuts work again
         self.turn += 1
         self.field.delete(0, "end")
         self.app._show_part()
@@ -96,8 +104,10 @@ class Panel:
         tag = self.at.get(self.page)
         return next((i for i in self.items if i[1] == tag), None)
 
-    def _move(self, step: int) -> str | None:
+    def _move(self, step: int, event=None) -> str | None:
         """The arrow keys and Tab light up one choice after the other."""
+        if self.listening:                         # arrows and Tab are keys the user may want in a shortcut
+            return self._capture(event)
         if not (self.shown and self.app.screen_reader):
             return None
         found, here = self._choices(), self._here()
@@ -131,6 +141,8 @@ class Panel:
         """Enter or the space bar chooses what is lit up; otherwise Enter takes what was typed."""
         if not self.shown:
             return None
+        if self.listening:
+            return self._capture(_event)
         here, page = self._here(), self.page
         if here:
             here[2]()
@@ -144,12 +156,21 @@ class Panel:
         if self.shown:
             if self.app.agent:
                 self.app.agent.hands.ignore_esc()      # it must not stop the task as well
+            if self.listening:
+                self._stop_listening()                 # first Escape only cancels the capture
+                return
             self.back()
 
     def back(self) -> None:
-        if self.page == "main":
+        if self.page == "hotkey":
+            if self.listening:
+                self._stop_listening()
+                return
+            self.hotkey_note, self.hotkey_bad = "", False
+            self.main()
+        elif self.page == "main":
             self.close()
-        elif self.page in ("providers", "voices", "mic", "agents"):
+        elif self.page in ("providers", "voices", "mic", "bridge"):
             self.main()
         else:
             self.providers(self.ears)
@@ -220,6 +241,8 @@ class Panel:
             self.fresh, self.heading, self.about = True, "", ""
             if page in ("models", "key"):
                 self.at.pop(page, None)
+        if page != self.page:
+            self.listening = False                 # leaving the shortcut page ends a capture
         self.page = page
         self.turn += 1
         self.items.clear()
@@ -307,7 +330,7 @@ class Panel:
         waiting = bool(model and model.levels is None)
         note = self.note
         if not note and levels:
-            note = "ZeroDive acts at once, and thinks this hard only when it is stuck."
+            note = "Acts at once; thinks this hard only when stuck."
         elif not note and waiting:
             note = "Looking up its thinking efforts\u2026"
         elif not note and model:
@@ -337,10 +360,12 @@ class Panel:
         c.coords(words, px(14), y)
         c.tag_raise(words)
         y = self._hearing(group + px(6)) + px(6)
-        y = self._bridge(y) + px(6)
 
         def after(action):
             return lambda: (self.close(), action())
+        y = self._row(c, y, "hotkey", "Open ZeroDive", self.hotkey_page, shortcuts.display(app.hotkey_spec), mark=NEXT)
+        bridge = ("On" if app.generalist_on else "Off") + " \u00b7 " + generalist.TITLES[app.generalist_agent]
+        y = self._row(c, y, "bridge", "Generalist bridge", self.bridge, bridge, mark=NEXT)
         y = self._row(c, y, "voice", "Voice", self.voices, natural.VOICES.get(app.voice, ("Built-in",))[0], mark=NEXT)
         y = self._row(c, y, "mic", "Turn the mic off when quiet", self.mic, self._minutes(app.mic_minutes), mark=NEXT)
         y = self._row(c, y, "subtitles", "Subtitles when I ask something", lambda: (app.toggle_subtitles(), self.main()), "On" if app.subtitles else "Off")
@@ -352,7 +377,7 @@ class Panel:
         y = self._row(c, y, "new", "New chat", after(app.new_chat))
         y = self._row(c, y, "home", "Move back to the top centre", after(app.move_home))
         y = self._row(c, y, "quit", "Close ZeroDive", app.quit)
-        self._end(0, y, 580)
+        self._end(0, y, 640)                # the whole main page fits without scrolling on a normal screen
 
     def _hearing(self, top: int) -> int:
         """The second plate: who writes down speech."""
@@ -370,45 +395,148 @@ class Panel:
         c.tag_raise(words)
         return top + high
 
-    def _bridge(self, top: int) -> int:
+    def bridge(self) -> None:
         """The opt-in generalist bridge: off by default. While on, writing, research and code go to Hermes or Codex."""
-        c, px, app = self.body, self.px, self.app
+        self._begin("bridge")
+        self.ears = False
+        app, c, px = self.app, self.body, self.px
+        head = self._title("Generalist bridge")
         on, name = app.generalist_on, app.generalist_agent
-        found = generalist.available(name)
         title = generalist.TITLES[name]
+        found = generalist.available(name)
+        intro = ("Hand writing, research, code and general questions to a bigger agent. Clicking, typing and anything "
+                 "on the screen always stay with ZeroDive.")
+        words = c.create_text(px(14), px(2), anchor="nw", width=self.wide - px(28), text=intro, font=self.fonts["small"], fill=FAINT)
+        y = c.bbox(words)[3] + px(8)
+        y = self._row(c, y, "bridge-on", "Delegate bigger tasks", lambda: (app.toggle_generalist(), self.bridge()), "On" if on else "Off")
+        for agent in generalist.AGENTS:
+            here = "Installed" if generalist.available(agent) else "Not found"
+            y = self._row(c, y, f"agent-{agent}", generalist.TITLES[agent], lambda n=agent: self._choose_agent(n), here,
+                          under=generalist.ABOUT[agent], mark=TICK if agent == name else "")
         if not on:
-            note, bad = f"Off. Only controls this {PC}. Turn on to send writing, research and code to a bigger agent.", False
+            note, bad = (f"Off. ZeroDive only controls this {PC}." + (f" {title} is ready if you turn it on." if found else "")), False
         elif found:
             note, bad = f"On. Writing, research and code go to {title}. Desktop actions stay with ZeroDive.", False
         else:
-            note, bad = f"{title} was not found on this {PC}. Choose the other agent or turn this off.", True
-        words = c.create_text(px(14), 0, anchor="nw", width=self.wide - px(28), text=note, font=self.fonts["small"], fill=BAD if bad else FAINT)
-        tall = c.bbox(words)[3] - c.bbox(words)[1]
-        high = px(4) + 2 * px(34) + tall + px(10)
-        self._plate(c, 0, top, self.wide, high, px(11), PLATE)
-        y = self._row(c, top + px(4), "generalist", "Generalist bridge", lambda: (app.toggle_generalist(), self.main()),
-                      "On" if on else "Off", on=PLATE)
-        y = self._row(c, y, "generalist-agent", "Agent", self.agents, title, mark=NEXT, on=PLATE)
-        c.coords(words, px(14), y)
-        c.tag_raise(words)
-        return top + high
-
-    def agents(self) -> None:
-        """Which generalist agent the bridge hands bigger requests to."""
-        self._begin("agents")
-        self.ears = False
-        head, c, px, y = self._title("Generalist agent"), self.body, self.px, 0
-        for name in generalist.AGENTS:
-            here = "Installed" if generalist.available(name) else "Not found"
-            y = self._row(c, y, f"agent-{name}", generalist.TITLES[name], lambda n=name: self._choose_agent(n), here,
-                          under=generalist.ABOUT[name], mark=TICK if name == self.app.generalist_agent else "")
-        item = c.create_text(px(14), y + px(6), anchor="nw", width=self.wide - px(28), font=self.fonts["small"], fill=FAINT,
-                             text="Used only while the generalist bridge is on. Clicking, typing and anything on the screen stay with ZeroDive.")
+            note, bad = f"{title} was not found on this {PC}. Pick the other agent or turn this off.", True
+        item = c.create_text(px(14), y + px(6), anchor="nw", width=self.wide - px(28), text=note, font=self.fonts["small"], fill=BAD if bad else FAINT)
         self._end(head, c.bbox(item)[3] + px(8), 420)
 
     def _choose_agent(self, name: str) -> None:
         self.app.set_generalist_agent(name)
-        self.main()
+        self.bridge()
+
+    # --- the summon shortcut ----------------------------------------------------------------
+    def hotkey_page(self) -> None:
+        """The shortcut that opens ZeroDive from anywhere, and the place to change it."""
+        self._begin("hotkey")
+        self.ears = False
+        app, c, px = self.app, self.body, self.px
+        head = self._title("Open ZeroDive")
+        if self.listening:
+            self._keys_plate(px(4), "Press the keys\u2026", BLUE)
+            hint = self.hotkey_note or ("Hold Ctrl, Alt or Win with a key (Shift is optional), or press F1\u2013F24 on its own. Escape cancels.")
+            item = c.create_text(px(14), self._keys_bottom + px(10), anchor="nw", width=self.wide - px(28), text=hint,
+                                 font=self.fonts["small"], fill=BAD if self.hotkey_note else FAINT)
+            self.about = "Press the shortcut you want for opening ZeroDive. Escape cancels."
+            self._end(head, c.bbox(item)[3] + px(8), 420)
+            app._announce(self.about)
+            return
+        spec = app.hotkey_spec
+        self._keys_plate(px(4), shortcuts.display(spec), INK)
+        note, bad = self.hotkey_note, self.hotkey_bad
+        if self.hotkey_busy:
+            note, bad = f"Trying {shortcuts.display(self.hotkey_trying)}\u2026", False
+        elif not note and not app.hotkey_ok and app.hotkey_problem:
+            note, bad = f"{shortcuts.display(spec)} is not available: {app.hotkey_problem}", True
+        elif not note:
+            note, bad = "Press it anywhere to bring ZeroDive up, start listening and put the keyboard in the bar.", False
+        words = c.create_text(px(14), self._keys_bottom + px(9), anchor="nw", width=self.wide - px(28), text=note,
+                              font=self.fonts["small"], fill=BAD if bad else FAINT)
+        y = c.bbox(words)[3] + px(10)
+        y = self._row(c, y, "hotkey-change", "Change shortcut", self._listen, mark=NEXT)
+        if shortcuts.normalize(spec) != shortcuts.DEFAULT_SUMMON:
+            y = self._row(c, y, "hotkey-reset", "Reset to default", self._reset_hotkey, shortcuts.display(shortcuts.DEFAULT_SUMMON))
+        self.about = f"Current shortcut: {shortcuts.display(spec)}. Change shortcut, or reset to default."
+        self._end(head, y + px(4), 420)
+
+    def _keys_plate(self, y: int, text: str, colour: str) -> None:
+        """A wide plate with the shortcut written large in the middle."""
+        c, px = self.body, self.px
+        h = px(56)
+        self._plate(c, px(4), y, self.wide - px(8), h, px(12), PLATE)
+        c.create_text(self.wide / 2, y + h / 2, text=self._short(text, self.wide - px(44), "big"), fill=colour, font=self.fonts["big"])
+        self._keys_bottom = y + h
+
+    def _space(self, event) -> str | None:
+        if self.listening:
+            return self._capture(event)
+        if event.widget is not self.field:
+            return self._enter(event)
+        return None
+
+    def _key_pressed(self, event) -> str | None:
+        if self.listening:
+            return self._capture(event)
+        return None
+
+    def _listen(self) -> None:
+        """Wait for the user to press the new shortcut."""
+        if self.hotkey_busy:
+            return
+        self.listening = True
+        self.hotkey_note, self.hotkey_bad = "", False
+        self.app.pause_hotkeys()                    # pressed keys belong to the capture, not to other shortcuts
+        self.app.card.focus_force()
+        desktop.take_keyboard(self.app.parts[1])    # make sure Windows sends the keys to the card
+        self.hotkey_page()
+
+    def _stop_listening(self, announce: bool = True) -> None:
+        if not self.listening:
+            return
+        self.listening = False
+        self.app.resume_hotkeys()
+        self.hotkey_page()
+        if announce:
+            self.app._announce("Cancelled.")
+
+    def _capture(self, event) -> str:
+        """A key was pressed while waiting for the new shortcut."""
+        if event is None:
+            return "break"
+        keysym = str(getattr(event, "keysym", "") or "")
+        if keysym in shortcuts.MODIFIER_KEYSYMS or keysym in ("??", ""):
+            return "break"                         # a modifier on its own: wait for the rest of the combination
+        spec, problem = shortcuts.from_pressed(shortcuts.modifiers_held(event), keysym)
+        if not spec:
+            self.hotkey_note, self.hotkey_bad = problem, True
+            self.hotkey_page()
+            self.app._announce(problem)
+            return "break"
+        self.listening = False
+        self._try_hotkey(spec)
+        return "break"
+
+    def _reset_hotkey(self) -> None:
+        if not self.hotkey_busy:
+            self._try_hotkey(shortcuts.DEFAULT_SUMMON)
+
+    def _try_hotkey(self, spec: str) -> None:
+        """Ask the app to register this shortcut; it keeps the old one when the system refuses."""
+        self.hotkey_busy, self.hotkey_trying = True, spec
+        self.hotkey_note, self.hotkey_bad = "", False
+        self.hotkey_page()
+        self.app._announce(f"Trying {shortcuts.display(spec)}.")
+        self.app.set_hotkey(spec, self._hotkey_tried)
+
+    def _hotkey_tried(self, ok: bool, message: str) -> None:
+        self.hotkey_busy = False
+        self.hotkey_note, self.hotkey_bad = message, not ok
+        if self.page == "hotkey":
+            self.hotkey_page()
+            self.app._announce(message)
+        elif not ok:
+            self.app._add("bad", message)
 
     @staticmethod
     def _minutes(n: int) -> str:

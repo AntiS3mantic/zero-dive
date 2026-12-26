@@ -14,7 +14,7 @@ import tkinter as tk
 
 from PIL import Image, ImageDraw, ImageTk
 
-from . import generalist, ink, models
+from . import generalist, ink, models, shortcuts
 from .agent import NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, Outcome, Turn, wants_answer
 from .allow import ALWAYS
 from .eyes import Eyes
@@ -70,6 +70,10 @@ class App:
         self.last_over = 0.0
         self.generalist_on, self.generalist_agent = generalist.setting(self.settings)   # opt-in bridge, off by default
         self.general = ""                          # "Hermes is answering" while the generalist bridge works
+        saved_key = self.settings.get("hotkey")
+        self.hotkey_spec = saved_key if isinstance(saved_key, str) and shortcuts.check(saved_key)[0] else shortcuts.DEFAULT_SUMMON
+        self.hotkey_ok, self.hotkey_problem = True, ""
+        self._hotkey_stop, self._hotkey_thread = None, None
         self.pondering = False                     # the model is thinking before it writes
         self.permit_lasts = False                  # this may be allowed for the whole task
         self.paused = False                        # the user has the mouse, so ZeroDive waits
@@ -1396,11 +1400,109 @@ class App:
             self.toggle_mic()
         self._show_status()
 
+    def _summon(self) -> None:
+        """The summon shortcut: bring ZeroDive up, start listening, and put the keyboard in the bar."""
+        if self.closing:
+            return
+        if self.panel.shown:
+            self.panel.close()
+        self._partial("")
+        if (self.x, self.y) != self.home or self.away:
+            self._go_home()
+        self.typing = time.perf_counter()
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self._reachable()
+        self._type_here()
+        if self.ear and not self.ear.on and not self.busy and not self.waiting:
+            self.toggle_mic()                      # start listening right away, unless it already is
+        self._show_status()
+        if self.screen_reader:
+            self._announce("ZeroDive is ready." + (" Listening." if self.ear and self.ear.on else ""))
+
     def _hotkey(self) -> None:
+        self._listen_hotkeys(self.hotkey_spec)
+
+    def _listen_hotkeys(self, spec: str, report=None) -> None:
+        """(Re)start the listener for the fixed shortcuts and `spec` as the summon shortcut."""
+        self._stop_hotkeys()
+        stop = threading.Event()
+
         def taken(shifted: bool):
             words = f"{TYPE_KEY} is taken by another program." if shifted else f"{HOTKEY} is taken by another program; use the mic button."
             self.ui.put(lambda: (self._add("step", words), self._announce(words)))
-        desktop.hotkey(lambda: self.ui.put(self.toggle_mic), lambda: self.ui.put(self._call_keyboard), taken)
+
+        def done(ok: bool, problem: str):
+            if report is not None:
+                report(ok, problem)
+                return
+
+            def show():
+                self.hotkey_ok, self.hotkey_problem = bool(ok), ("" if ok else problem)
+                if not ok:
+                    words = f"{shortcuts.display(self.hotkey_spec)} did not register: {problem} Change it in the settings."
+                    self._add("step", words)
+                    self._announce(words)
+            self.ui.put(show)
+
+        thread = threading.Thread(
+            target=desktop.hotkey,
+            args=(lambda: self.ui.put(self.toggle_mic), lambda: self.ui.put(self._call_keyboard), taken),
+            kwargs=dict(summon=lambda: self.ui.put(self._summon), spec=spec, report=done, stop=stop),
+            daemon=True,
+        )
+        self._hotkey_stop, self._hotkey_thread = stop, thread
+        thread.start()
+
+    def _stop_hotkeys(self) -> None:
+        stop, thread = self._hotkey_stop, self._hotkey_thread
+        self._hotkey_stop = self._hotkey_thread = None
+        if stop is not None:
+            stop.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+
+    def pause_hotkeys(self) -> None:
+        """Stop listening for the global shortcuts while the shortcut page waits for new keys."""
+        self._stop_hotkeys()
+
+    def resume_hotkeys(self) -> None:
+        """Listen again for the fixed shortcuts and the current summon shortcut, unless already running."""
+        if self._hotkey_thread is None:
+            self._listen_hotkeys(self.hotkey_spec)
+
+    def set_hotkey(self, spec: str, done) -> None:
+        """Try another shortcut for opening ZeroDive. When it cannot be registered, the old one stays.
+        `done(ok, message)` is always called, on the window's thread."""
+        ok, problem = shortcuts.check(spec)
+        if not ok:
+            return done(False, problem)
+        canon = shortcuts.normalize(spec)
+        if canon == self.hotkey_spec and self.hotkey_ok:
+            return done(True, f"{shortcuts.display(canon)} is already the shortcut.")
+        old = self.hotkey_spec
+        settled = {"value": False}
+
+        def finish(ok2: bool, problem2: str):
+            if settled["value"]:
+                return
+            settled["value"] = True
+            if ok2:
+                self.hotkey_spec, self.hotkey_ok, self.hotkey_problem = canon, True, ""
+                self._save(hotkey=canon)
+                done(True, f"Ready. {shortcuts.display(canon)} opens ZeroDive.")
+                return
+            # The new one did not register: listen for the old shortcut again and keep it.
+            self.hotkey_spec = old
+
+            def restored(ok3: bool, problem3: str):
+                self.hotkey_ok, self.hotkey_problem = bool(ok3), ("" if ok3 else problem3)
+
+            self._listen_hotkeys(old, report=lambda ok3, p3: self.ui.put(lambda: restored(ok3, p3)))
+            done(False, problem2 or "That shortcut could not be registered. The old one is kept.")
+
+        self._listen_hotkeys(canon, report=lambda ok2, p2: self.ui.put(lambda: finish(ok2, p2)))
 
     def quit(self) -> None:
         if self.closing:
