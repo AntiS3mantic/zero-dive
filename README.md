@@ -134,9 +134,15 @@ How requests are routed (`zerodive/generalist.py`):
   type "hello world" into a Name field, scroll a message list — 3 rounds, plus 1 uncounted warm-up request that fills
   the connection and the provider's prompt cache.
 - **Each request is the real first turn:** the same system prompt as the agent (`agent.system_prompt`), the screen as
-  text built by `agent.describe(..., others=False)` on a built-in scene (so no real desktop is read) and the same user
-  message as `agent.prompt_for`; `think=False` like the agent's quick first step. No mouse or keyboard input is sent
-  and nothing is opened, so it is safe on every PC and repeatable after a change.
+  text built by `agent.describe(...)` and the same user message as `agent.prompt_for`; `think=False` like the agent's
+  quick first step. No mouse or keyboard input is sent and nothing is opened, so it is safe on every PC and repeatable
+  after a change.
+- **Two screen profiles** (the pill beside *Benchmark*, `Screen: Built-in` / `Screen: This desktop`): **Built-in**
+  reads `agent.describe(..., others=False)` on the fixed synthetic scenes (a pure model+provider measurement, fully
+  repeatable). **This desktop** reads the real front window through UI Automation before every task, exactly like the
+  real agent (control-list text of whatever window is in front, no screenshot), and counts that read in the result:
+  the summary then shows `screen 0.25 s · TTFT 0.66 s · …`. The four task names stay the same, so on a real window
+  that lacks, say, a Name field those rows honestly show `no action`.
 - **In the GUI:** right-click the bar → **Benchmark** row (shows `Not run`, `Running… 4/13`, or the last median and
   round count) → the Benchmark page shows the median first action in large type with p90, median time-to-first-token,
   cached prompt share and how many runs produced an action. One blue button runs it (`Run 3 rounds` / `Run again`).
@@ -154,8 +160,12 @@ How requests are routed (`zerodive/generalist.py`):
   screenshots); the Fast run was one live run through the same protocol. Run-to-run spread on one PC is a few
   tenths of a second, so compare medians of whole runs, not single tasks.
 
-- **Code:** `zerodive/benchmark.py` (new: protocol, scenes, timing, summary, save/load), `App.start_benchmark` in
-  `zerodive/app.py`, the Benchmark row and page in `zerodive/panel.py`, `tests/test_benchmark.py` (14 tests).
+- **Desktop profile, measured on the same PC (Fast, 3 rounds, this desktop's front window in Firefox):** scene read
+  median **0.25 s**, TTFT **0.66 s**, model part **0.67 s**, total first action median **0.91 s** (p90 0.98 s, 9/12
+  actions — the three misses are the "Type in a field" task: the real window has no Name field), prompt cached 76%.
+- **Code:** `zerodive/benchmark.py` (new: protocol, profiles, scenes, timing, summary, save/load),
+  `App.start_benchmark(rounds, profile)` in `zerodive/app.py`, the Benchmark row, profile pill and page in
+  `zerodive/panel.py`, `tests/test_benchmark.py` (17 tests).
 
 ### 5. Provider handling and system-prompt caching
 
@@ -187,19 +197,93 @@ How requests are routed (`zerodive/generalist.py`):
   `Model` from the same captured spec/capabilities, so it runs with the current provider and model without sharing
   the agent's request state.
 
+### 6. Codex subscription through a local bridge (Quick bridge)
+
+- **What it is:** a second brain for ZeroDive that uses the **Codex CLI's ChatGPT login** (your Codex subscription)
+  instead of an API key. A local OpenAI-compatible bridge bundled with this fork (`zerodive/codex_bridge.py`, stdlib
+  only) listens on `http://127.0.0.1:8792/v1`; it keeps one `codex app-server` child alive and runs each chat
+  completion as a fresh ephemeral, read-only, tool-free Codex thread (`isolatedDynamicTools`, no shell, no files, no
+  inherited tools), streaming its text back as ordinary OpenAI SSE chunks. It is separate from the Generalist bridge:
+  that one still hands non-desktop requests to the Codex CLI; this one lets Codex be ZeroDive's own model.
+- **First install is one button:** right-click the bar → **Provider** → **Codex subscription** → the Codex bridge page
+  shows *Not connected yet* and a blue **Quick bridge** button. Clicking it checks that the Codex CLI is installed
+  (`npm install -g @openai/codex`) and signed in (`codex login`), starts the bridge if it is not running, loads the
+  models your subscription offers (9 on this PC: GPT-6.1 Terra, GPT-6.2 Sol, GPT-6.3 Astra, …) and turns into
+  **Choose a Codex model**. The page names the exact command to run when something is missing. Once a Codex model is
+  chosen it is saved like any other model (`window.json` → `brain`), the bridge starts automatically at the next
+  launch, and the effort buttons come from the model's own levels (low … max; there is no "none", so Codex models
+  always think a little and quick mode is not used).
+- **What was verified live:** Quick bridge → ready → models list → choose GPT-6.1 Terra → answer + vision
+  calibration (12 synthetic pictures, data-URL JPEGs) → saved model. Through the same bridge, `Model.stream` works
+  unchanged (SSE, usage, cached-token fields), and a 1-round synthetic benchmark gave 4/4 valid actions, median
+  1.44 s (GPT-6.1 Terra, low effort); the desktop profile gave 10/12 valid, median 1.80 s.
+- **Limits:** Codex via app-server is slower than the Fast DeepSeek variant (about 1.3–1.8 s to the first token,
+  warm-up ~3 s) and bursts of requests can make the Codex backend reconnect (the app-server retries by itself;
+  "Reconnecting… 1/5" notices are ignored by the bridge, and a long burst showed rare ~53 s outliers in the
+  benchmark). It is a good quality/subscription option, not the fastest brain for rapid automation. Remote image URLs
+  and non-chat roles are rejected with a clear 400.
+- **Run it as a general local bridge** (for any OpenAI-compatible client): `.venv\Scripts\python -m zerodive.codex_bridge`
+  prints the URL and serves `/health`, `/v1/models`, `/v1/chat/completions` until Ctrl+C. Port/address overrides:
+  `ZERODIVE_CODEX_BRIDGE_PORT`, `ZERODIVE_CODEX_URL`, `ZERODIVE_CODEX` (CLI path). Code: `zerodive/codex_bridge.py`,
+  the `"codex"` provider row and model list in `zerodive/models.py`, the bridge page and Quick bridge check in
+  `zerodive/panel.py`, startup auto-start and shutdown in `zerodive/app.py`, `tests/test_codex_bridge.py` (14 tests),
+  `tests/test_codex_provider.py` (10 tests).
+
+### 7. Faster first actions without a live model (observer, proof reuse, prompt)
+
+This is the "Skydive-style harness" step that works with ordinary stateless chat models; a realtime model session
+would be the next step. Everything here is safe by construction: the observer never sends input, and the runner's
+own checks stay in charge.
+
+- **Live screen observer (`zerodive/live.py`, `SceneStream`).** While a task runs, a background reader reads the
+  front window's controls at a few hertz on its own control-only reader (no screen capture), independent of the
+  agent's reader. Every snapshot records when its read began and ended. The loop calls `invalidate()` whenever an
+  action starts or ends (and after settling), and `latest()` hands out a snapshot only if its read *began after* that
+  point and ended recently (`MAX_AGE` 0.9 s); otherwise the loop falls back to its normal fresh read, so the observer
+  can only save time, never feed a stale or mid-input screen. It pauses between tasks and resumes with a fresh
+  epoch. Enabled by default in the app (`ZERODIVE_LIVE=0` in `.env` turns it off); direct `Agent(...)` constructions
+  in tests keep it off unless `live=True`.
+- **Proof-scene reuse in the runner.** The runner already reads the screen to prove an action (reaction polling,
+  waits, typing read-back). It now remembers that read (`Runner.proof`) and `Runner.look(prefetched=…)` reuses it
+  (or the observer's newer snapshot) for the next model turn when it is fresh (≤ 1.2 s), readable, still the window
+  in front, not a never-warmed browser tree, and the user did not touch mouse or keyboard (`hands.meddled`). In the
+  common "action was just proven" case this removes a second, identical UI Automation read (about **0.35 s** per
+  turn measured on Firefox here, 57 controls; some windows read in ~0.25 s or take up to the 1 s timeout).
+- **No extra read for `expect` proof.** `Runner.is_news(action, scene)` uses the scene that proved the expectation
+  instead of reading the screen a second time, and `Result.scene` carries it.
+- **Prompt: start with the action, plan by name.** `SYSTEM` now says: begin with the first action the task needs;
+  never open with `press escape` or `look` unless a dialog/menu/window is in the way, the user asks, or pixels are
+  needed; put every step you are sure of in the same reply when names and keys are enough; use `expect` to prove a
+  known outcome. A refused `look` ("look brings nothing new" / no vision) now also clears the image intent, so it
+  cannot trigger a pixel settle or another screenshot by itself.
+- **Measured here (Fast, this PC):** observer cycle on a 57-control Firefox window ≈ 0.45 s (read 0.35 s + 0.10 s
+  pause), first snapshot ~0.55 s after a task starts; after an invalidation the next valid snapshot is ready in
+  ~0.45 s, and when it is not ready the loop reads directly. Desktop-profile benchmark: 0.25 s scene + 0.66 s TTFT =
+  **0.91 s median** first action (synthetic profile: 0.67 s). The remaining lower bound with stateless chat models
+  is one inference per new screen state: a state Skydive-class 0.2–0.4 s reaction needs a live/realtime model session
+  that is fed the screen continuously; `SceneStream` is the piece a later `LiveBrain` would plug into.
+- **Tests:** `tests/test_live.py` (17 tests: observer staleness/pause/error isolation/own-reader cleanup, proof and
+  stream reuse rules, refusal handling, prompt rules, agent wiring). Code: `zerodive/live.py`, `zerodive/runner.py`
+  (`_noted`, `look(prefetched)`, `is_news`), `zerodive/agent.py` (`_start_live`, `_do`, `_loop`, `SYSTEM`),
+  `zerodive/eyes.py` (`Eyes(screen=False)`), `zerodive/app.py` (passes `live=` to the agent).
+
 ### Fork layout
 
 - `git remote -v`: `upstream` is `https://github.com/ZeroTheGOAT/zero-dive.git`. This working copy is a local fork;
   add your own GitHub repository as `origin` when you want to push it.
-- Added/changed files: `zerodive/generalist.py`, `zerodive/shortcuts.py`, `zerodive/benchmark.py` (new),
-  `zerodive/models.py` (OpenCode Go provider, `_system_message`, `prime`, cached-token parsing, `_drop_unsupported`
-  fallback), `zerodive/agent.py` (`system_prompt`, `describe(..., others=)` for synthetic scenes),
-  `zerodive/panel.py` (single-row bridge entry + bridge page, shortcut page, Benchmark row + page, keyless provider
-  rows), `zerodive/app.py` (routing/hand-off, summon shortcut, hotkey re-registration, `start_benchmark`,
-  `_prime_prompt`), `zerodive/win32.py` + `zerodive/mac.py` (configurable, stoppable hotkey listener),
-  `tests/test_generalist.py` (63 tests), `tests/test_shortcuts.py` (74 tests), `tests/test_benchmark.py` (14 tests),
-  `tests/test_prompt_cache.py` (14 tests), `.env.example`, `README.md`, `docs/guide.md`.
-- Tests: `.venv\Scripts\python -m pytest -q tests` (599 tests: 434 upstream + 165 fork).
+- Added/changed files: `zerodive/generalist.py`, `zerodive/shortcuts.py`, `zerodive/benchmark.py`, `zerodive/live.py`,
+  `zerodive/codex_bridge.py` (new), `zerodive/models.py` (OpenCode Go + Codex subscription providers,
+  `_system_message`, `prime`, cached-token parsing, `_drop_unsupported` fallback), `zerodive/agent.py`
+  (`system_prompt`, `describe(..., others=)`, live observer session, prompt speed rules), `zerodive/runner.py`
+  (proof-scene reuse, `is_news` scene), `zerodive/eyes.py` (`Eyes(screen=False)`), `zerodive/panel.py` (single-row
+  bridge entry + bridge page, shortcut page, Benchmark row + page + profile pill, Codex bridge page + Quick bridge,
+  keyless provider rows), `zerodive/app.py` (routing/hand-off, summon shortcut, hotkey re-registration,
+  `start_benchmark`, `_prime_prompt`, Codex bridge auto-start/stop, `live=` agent flag), `zerodive/win32.py` +
+  `zerodive/mac.py` (configurable, stoppable hotkey listener), `tests/test_generalist.py` (63 tests),
+  `tests/test_shortcuts.py` (74 tests), `tests/test_benchmark.py` (17 tests), `tests/test_prompt_cache.py`
+  (14 tests), `tests/test_live.py` (17 tests), `tests/test_codex_bridge.py` (14 tests),
+  `tests/test_codex_provider.py` (10 tests), `.env.example`, `README.md`, `docs/guide.md`.
+- Tests: `.venv\Scripts\python -m pytest -q tests` (643 tests: 434 upstream + 209 fork).
 
 ## Quick start
 
