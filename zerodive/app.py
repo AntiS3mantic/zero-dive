@@ -33,7 +33,7 @@ from .timer import spell
 from .voice import means_stop, permission, plain, voice_wish
 
 BG, CARD, INK, DIM, HOT, BLUE = "#585858", "#6a6a6a", "#ffffff", "#d2d2d2", "#ffb27a", "#92c7f9"
-CLOSE_RED = "#ff5a50"                    # the red X inside the close bubble fused to the bar's top-right corner
+CLOSE_HOVER, CLOSE_PLATE = "#ffb4b4", "#6b6b6b"   # the X is a quiet grey icon; soft red on a grey plate when pointed at
 SETTINGS = ROOT / "window.json"          # the speaker button, subtitles, the chosen model, and where the bar was left
 BENCHMARK = ROOT / "logs" / "benchmark.json"   # the last finished first-action benchmark
 NEW_CHAT = {"new chat", "start a new chat", "clear the chat", "clear chat"}
@@ -75,10 +75,11 @@ class App:
     asides = 0                                     # counts up when what is being answered on the side is no longer wanted
 
     MIC_MINUTES = (3, 5, 10, 30, 0)     # quiet minutes before the microphone turns itself off; 0 is never
-    IDLE_SHRINK = 60.0                  # seconds without any use before the bar shrinks into its compact pill
-    SHRINK_UNITS = 116                  # width of the compact pill, in Tk units (the full bar is 300)
-    CLOSE_R, CLOSE_DX, CLOSE_DY = 13.0, 10.0, 4.5     # close bubble: radius, and centre offset from the bar's right edge / top (units)
-    CLOSE_EDGE = 0xA0A0A0               # lighter rim of the close bubble while the close button is shown
+    IDLE_SHRINK = 60.0                  # seconds without any use before the bar folds into its compact pill
+    SHRINK_UNITS = 132                  # width of the compact pill, in Tk units (the full bar is 300)
+    CLOSE_DX, CLOSE_DY = 19.0, 18.0     # centre of the close button inside the bar's right end (units from its right edge / top)
+    CLOSE_SIZE = 24.0                   # the close button's rounded hover plate and hit window (units)
+    CLOSE_RESERVE = 34                  # rightmost units kept for the close button so the other icons never move
 
     def __init__(self, model: Model | None, problem: str = "", voice: bool = True, listen: bool = True):
         self.model, self.want_voice, self.want_listen = model, voice, listen
@@ -113,6 +114,10 @@ class App:
         self.general = ""                          # "Hermes is answering" while the generalist bridge works
         saved_key = self.settings.get("hotkey")
         self.hotkey_spec = saved_key if isinstance(saved_key, str) and shortcuts.check(saved_key)[0] else shortcuts.DEFAULT_SUMMON
+        # Second press of the summon shortcut while ZeroDive is already in front: stop listening (default) or
+        # minimize to the compact pill. Toggled on the Shortcuts page.
+        self.shortcut_again = shortcuts.again(self.settings.get("shortcut_again"))
+        self.collapsed = False                     # folded by the shortcut's "minimize" choice until summoned again
         self.hotkey_ok, self.hotkey_problem = True, ""
         self._hotkey_stop, self._hotkey_thread = None, None
         self.bench = benchmark.load(BENCHMARK)     # last finished benchmark (shown on the page and the settings row)
@@ -172,6 +177,9 @@ class App:
         self.back = ink.Canvas(0, 0, self.card_wide + 2 * self.margin, self.high + px(22 * MOST_LINES + 8 + 710) + 2 * self.margin)
         r.configure(bg=BG)
         r.attributes("-topmost", True)
+        # The rightmost 34 units stay free for the close button, so the speaker and microphone never shift when it shows.
+        self.close_slot = tk.Frame(r, bg=BG, width=px(self.CLOSE_RESERVE), height=1)
+        self.close_slot.pack(side="right", fill="y")
         self.button_sound = self._icon(r, SOUND, self.toggle_speaker)
         self.button_sound.pack_configure(padx=(0, px(4)))
         self.button_mic = tk.Canvas(r, bg=BG, width=px(26), height=px(26), highlightthickness=0, cursor="hand2")
@@ -198,15 +206,23 @@ class App:
             self.entry.bind(key, lambda _e: self.screen_reader and (self.panel.open(keys=True) or "break"))
 
         self.card = tk.Toplevel(r, bg=BG)          # the last answer, or the whole chat
-        self.closer = tk.Toplevel(r, bg=BG)        # the red X in the bubble fused to the bar's top-right corner
+        self.closer = tk.Toplevel(r, bg=BG)        # the close X inside the bar's right end, shown while the mouse is on the bar
         self.card.title("ZeroDive card")           # a Mac finds the windows by these names
         self.closer.title("ZeroDive close")
-        x = tk.Label(self.closer, bg=BG, cursor="hand2", bd=0, padx=0, pady=0)
-        on_label(x, CLOSE, px(12), CLOSE_RED)
+        x = self.close_label = tk.Label(self.closer, bg=BG, cursor="hand2", bd=0, padx=0, pady=0)
+        self.close_plate = self._plate(px(self.CLOSE_SIZE), px(self.CLOSE_SIZE), px(self.CLOSE_SIZE / 2), CLOSE_PLATE)
+        on_label(x, CLOSE, px(11.5), DIM)
         x.pack(fill="both", expand=True)
         x.hint = "Close ZeroDive"
-        self._hints(x, self.quit)
+        x.bind("<Enter>", lambda _e: self._close_hover(True))
+        x.bind("<Leave>", lambda _e: self._close_hover(False))
+        x.bind("<ButtonRelease-1>", lambda _e: self.quit())
         self.compact_label = tk.Label(r, text="ZeroDive", bg=BG, fg=DIM, font=font(px(12)), anchor="w", bd=0, padx=0, pady=0)
+        self.compact_label.bind("<ButtonRelease-1>", lambda _e: self._expand_now())
+        self.button_expand = tk.Canvas(r, bg=BG, width=px(10), height=px(26), highlightthickness=0, cursor="hand2")
+        self.button_expand.create_line(px(2), px(10.5), px(5), px(13.5), px(8), px(10.5), fill=DIM, width=max(1.5, px(1.3)),
+                                       capstyle="round", joinstyle="round")
+        self.button_expand.bind("<ButtonRelease-1>", lambda _e: self._expand_now())
         for part in (self.card, self.closer):
             part.withdraw()
             part.protocol("WM_DELETE_WINDOW", self.quit)
@@ -281,31 +297,51 @@ class App:
         desktop.stack([self.back.hwnd, *self.parts])
 
     def _close_at(self) -> tuple[int, int]:
-        """Centre of the close bubble: a bulge fused into the bar's top-right corner, protruding a little to the top right."""
+        """Centre of the close button: inside the bar's right end, on the same vertical centre as the other icons."""
         px = lambda n: round(n * self.unit)
         return self.x + self.wide - px(self.CLOSE_DX), self.y + px(self.CLOSE_DY)
 
+    def _close_look(self, hot: bool) -> None:
+        """A quiet grey X while the bar is hovered; a soft red X on a rounded #6b6b6b plate when the pointer is on it."""
+        x, px = self.close_label, lambda n: round(n * self.unit)
+        if MAC:
+            on_label(x, CLOSE, px(11.5), CLOSE_HOVER if hot else DIM)
+            return
+        x.configure(image=self.close_plate if hot else "", compound="center")
+        on_label(x, CLOSE, px(11.5), CLOSE_HOVER if hot else DIM)
+
+    def _close_hover(self, inside: bool) -> None:
+        self._close_look(inside)
+        self.hint = self.close_label.hint if inside else ""
+        self._show_status()
+
+    def _expand_now(self) -> None:
+        """A click on a compact pill's label or chevron opens the bar and puts the typing field there."""
+        self.collapsed = False
+        self._type_here()
+        self._show_status()
+
     def _hover(self) -> None:
-        """The close and stop buttons are there only while the mouse is on the bar or on the close bubble at its corner."""
+        """The close, stop and fold controls are there only while the mouse is on the bar; the compact pill opens under it."""
         x, y = desktop.cursor()
         near = round(12 * self.unit) if self.over else 0
-        cx, cy = self._close_at()
-        reach = round((self.CLOSE_R + 2) * self.unit)
-        over = (self.x - near <= x < self.x + self.wide + near and self.y - near <= y < self.y + self.high + near) \
-            or ((x - cx) ** 2 + (y - cy) ** 2 <= reach * reach)      # the protruding part of the close bubble keeps it open
+        over = self.x - near <= x < self.x + self.wide + near and self.y - near <= y < self.y + self.high + near
         if over:
             self.last_over = self.last_used = time.perf_counter()
+            self.collapsed = False                     # the pointer opens a pill the shortcut folded
         elif self.busy and time.perf_counter() - self.last_over < 0.5:
             return                                 # the pointer may only be away for a click of our own
         if over != self.over:
             self.over = over
             self._place()
             if over:
+                self._close_look(False)
                 self.closer.deiconify()
                 self._stack()
                 self.button_stop.pack(side="right", fill="y", after=self.button_mic)
             else:
                 self.closer.withdraw()
+                self._close_look(False)
                 self.button_stop.pack_forget()
                 self.hint = ""
             self.root.update_idletasks()           # the words in the bar have less room, or more
@@ -331,7 +367,7 @@ class App:
     def _go_home(self, place: tuple[int, int] | None = None) -> None:
         """The top centre of the screen, or where the user dragged it. The home is always the full-width bar's place."""
         l, t, r, _ = desktop.monitor_rect(*desktop.cursor())
-        edge, top_edge = round(8 * self.unit), round(24 * self.unit)      # room above for the close bubble at the corner
+        edge, top_edge = round(8 * self.unit), round(24 * self.unit)      # screen edge margin and room above for the bar's shadow
         full = getattr(self, "full_wide", self.wide)
         place = place or ((l + r - full) // 2, t + top_edge)
         l, t, r, b = desktop.monitor_rect(place[0] + full // 2, place[1] + self.high // 2)
@@ -389,38 +425,33 @@ class App:
         px = lambda n: round(n * u)
         x, y, w, h = self.x, self.y, self.wide, self.high
         self.root.geometry(f"{w - 2 * px(7)}x{h - 2 * px(4)}+{x + px(7)}+{y + px(4)}")
-        cx, cy = self._close_at()
-        side = px(11)                                         # the X window sits well inside the bubble
+        cx, cy = self._close_at()                             # the close button sits inside the bar's right end
+        side = px(self.CLOSE_SIZE)
         self.closer.geometry(f"{side}x{side}+{cx - side // 2}+{cy - side // 2}")
         left, top = x + (w - self.card_wide) // 2, y + h + px(8)
         screen = desktop.monitor_rect(x + w // 2, y + h // 2)
         if self.card_high and top + self.card_high > screen[3] and y - px(8) - self.card_high >= screen[1]:
             top = y - px(8) - self.card_high                  # the bar is low on the screen, so the card goes above it
         self.card_top = top
-        shapes = [((x, y, x + w, y + h), min(h, self.low) / 2, 0x3E3E3E)]
-        if self.over:
-            # The close bubble shares the bar's own colour and overlaps its top-right corner: when both rims are drawn
-            # before both bodies, the two fills merge into one silhouette that bulges out to the top right.
-            r = px(self.CLOSE_R)
-            shapes.append(((cx - r, cy - r, cx + r, cy + r), r, self.CLOSE_EDGE))
+        shapes = [((x, y, x + w, y + h), min(h, self.low) / 2)]
         if self.card_high:
             self.card.geometry(f"{self.card_wide - 2 * px(7)}x{self.card_high - 2 * px(7)}+{left + px(7)}+{top + px(7)}")
-            shapes.append(((left, top, left + self.card_wide, top + self.card_high), 17 * u, 0x3E3E3E))
+            shapes.append(((left, top, left + self.card_wide, top + self.card_high), 17 * u))
         c.x, c.y = left - m, min(y, top) - m
         c.clear()
-        for (l, t, r, b), radius, _ in shapes:
+        for (l, t, r, b), radius in shapes:
             for n in range(9):                                # a soft shadow
                 k = px(n * 1.5)
                 c.fill((l - k, t - k + px(4), r + k, b + k + px(4)), 0, 7, radius + k)
-        for (l, t, r, b), radius, edge in shapes:             # rims first ...
-            c.fill((l - 1, t - 1, r + 1, b + 1), edge, 255, radius + 1)
-        for (l, t, r, b), radius, _ in shapes:                # ... then the bodies hide every inner rim line
+        for (l, t, r, b), radius in shapes:
+            c.fill((l - 1, t - 1, r + 1, b + 1), 0x3E3E3E, 255, radius + 1)
             c.fill((l, t, r, b), 0x585858, 255, radius)
         c.show()
 
     # --- the bar shrinks after a quiet minute, and opens again under the mouse --------------------------------
     def _compact_layout(self, compact: bool) -> None:
-        """The compact pill shows the name and the mic wave; the full bar shows the typing field and its buttons."""
+        """The compact pill shows the name or Listening, the mic wave and a fold chevron; the full bar shows the
+        typing field, its buttons and the close slot."""
         if getattr(self, "_compact_now", False) == compact:
             return
         self._compact_now = compact
@@ -428,12 +459,17 @@ class App:
         if compact:
             self.entry_box.pack_forget()
             self.button_sound.pack_forget()
+            self.close_slot.pack_forget()
             self.button_mic.pack_forget()
+            self.button_expand.pack(side="right", padx=(0, px(8)))
+            self.button_mic.pack(side="right", padx=(px(1), px(2)))
             self.compact_label.pack(side="left", fill="y", expand=True, padx=(px(13), 0))
-            self.button_mic.pack(side="right", padx=(px(2), px(11)))
         else:
             self.compact_label.pack_forget()
+            self.button_expand.pack_forget()
             self.button_mic.pack_forget()
+            self.button_sound.pack_forget()
+            self.close_slot.pack(side="right", fill="y")
             self.button_sound.pack(side="right", padx=(0, px(4)))
             self.button_mic.pack(side="right", padx=(px(2), px(2)))
             self.entry_box.pack(side="left", fill="both", expand=True, padx=(px(11), 0))
@@ -441,11 +477,15 @@ class App:
                 self.button_stop.pack(side="right", fill="y", after=self.button_mic)
 
     def _shrink_wanted(self, now: float) -> float:
-        """0.0 for the full bar, 1.0 for the compact pill: it shrinks after a minute without any use."""
-        active = (getattr(self, "over", False) or getattr(self, "busy", False) or getattr(self, "waiting", "")
+        """0.0 for the full bar, 1.0 for the compact pill: it folds after a quiet minute, or at once when the
+        shortcut's minimize choice was used (until the pointer or the shortcut opens it again)."""
+        over = getattr(self, "over", False)
+        if getattr(self, "collapsed", False) and not over:
+            return 1.0
+        active = (over or getattr(self, "busy", False) or getattr(self, "waiting", "")
                   or getattr(getattr(self, "panel", None), "shown", False) or getattr(self, "typing", 0.0)
                   or getattr(self, "draft", False) or bool(getattr(self, "card_high", 0))
-                  or bool(getattr(self, "words", "")) or bool(getattr(self, "hint", "")))
+                  or bool(getattr(self, "hint", "")))
         if active:
             self.last_used = now
             return 0.0
@@ -1037,6 +1077,10 @@ class App:
         """The line in the empty typing bar, and the icons."""
         on = bool(self.ear and self.ear.on)
         self.button_mic.hint = "Stop listening" if on else "Talk to ZeroDive"
+        if hasattr(self, "compact_label"):
+            # The compact pill says plainly whether ZeroDive is still listening: blue "Listening" (with the moving
+            # blue wave in the mic) while the microphone is on, the quiet grey name and mic icon when it is off.
+            self.compact_label.configure(text="Listening" if on else "ZeroDive", fg=BLUE if on else DIM)
         on_label(self.button_sound, SOUND if self.speaker else SOUND_OFF, round(16 * self.unit), DIM if self.speaker else HOT)
         self.button_sound.hint = "Turn my voice off" if self.speaker else "Turn my voice on"
         words, colour = self.words, INK
@@ -1091,8 +1135,8 @@ class App:
         c.delete("all")
         if self.ear and self.ear.on:
             loud = min(1.0, (self.ear.level * 14) ** 0.6)
-            for i in range(5):
-                h = max(0.14, min(1, 0.14 + loud * (0.5 + 0.4 * math.sin(now * 13 + i * 1.7)))) * 10 * u
+            for i in range(5):                     # five blue bars, never shorter than 3 units: visible even in silence
+                h = max(0.15, min(1.0, 0.15 + loud * (0.45 + 0.4 * math.sin(now * 13 + i * 1.7)))) * 10 * u
                 x = (4 + i * 4.5) * u
                 c.create_line(x, 13 * u - h, x, 13 * u + h, width=round(2.4 * u), capstyle="round", fill=BLUE)
         else:
@@ -1104,6 +1148,8 @@ class App:
 
     def _partial(self, text: str) -> None:
         self.words = text if self.subtitles else ""
+        if text:
+            self.last_used = time.perf_counter()       # words being heard are use; stale words do not block the fold
         self._show_status()
 
     def _poll(self) -> None:
@@ -1924,10 +1970,46 @@ class App:
             self.toggle_mic()
         self._show_status()
 
-    def _summon(self) -> None:
-        """The summon shortcut: bring ZeroDive up, start listening, and put the keyboard in the bar."""
+    def _summoned_already(self) -> bool:
+        """Is ZeroDive already in front, so the summon shortcut counts as pressed again?"""
+        if self.closing or getattr(self, "collapsed", False):
+            return False
+        parts = getattr(self, "parts", None)
+        if parts:
+            try:
+                return desktop.foreground() in (parts[0], parts[1])
+            except Exception:  # noqa: BLE001 - without a foreground check fall back to the keyboard state
+                pass
+        return bool(getattr(self, "typing", 0.0))
+
+    def _minimize(self) -> None:
+        """The shortcut's 'minimize' choice on its second press: fold the bar into its compact pill right away.
+        The microphone keeps its state (the pill shows Listening while it is on) and the keyboard goes back to the
+        window the user was in. The next press of the shortcut opens the bar again."""
         if self.closing:
             return
+        self.collapsed = True
+        self.last_used = time.perf_counter()
+        if self.typing:
+            self._return_keyboard()
+        if self.panel.shown:
+            self.panel.close()
+        self.hint = ""
+        self._show_status()
+
+    def _summon(self) -> None:
+        """The summon shortcut: bring ZeroDive up, start listening, and put the keyboard in the bar.
+        Pressed again while ZeroDive is already in front: stop listening (default), or minimize to the compact pill,
+        depending on the Shortcuts page toggle. Pressing it once more opens the bar again."""
+        if self.closing:
+            return
+        if self._summoned_already():
+            if getattr(self, "shortcut_again", shortcuts.DEFAULT_AGAIN) == "minimize":
+                if not getattr(self, "collapsed", False) and not getattr(self, "_compact_now", False) and getattr(self, "shrink", 0.0) < 1.0:
+                    return self._minimize()        # the first press folds it; the next one opens it again
+            elif self.ear and self.ear.on:
+                return self.toggle_mic()           # stop listening; the next press starts it again
+        self.collapsed = False                     # a fresh summon opens the bar again
         if self.panel.shown:
             self.panel.close()
         self._partial("")
@@ -2027,6 +2109,18 @@ class App:
             done(False, problem2 or "That shortcut could not be registered. The old one is kept.")
 
         self._listen_hotkeys(canon, report=lambda ok2, p2: self.ui.put(lambda: finish(ok2, p2)))
+
+    def set_shortcut_again(self, mode: str) -> None:
+        """What a second press of the summon shortcut does while ZeroDive is already in front:
+        "stop" (stop listening) or "minimize" (fold the bar into its compact pill, keeping the microphone as it is)."""
+        mode = shortcuts.again(mode)
+        self.shortcut_again = mode
+        self._save(shortcut_again=mode)
+        self._announce(f"Second press of the shortcut will {shortcuts.AGAIN[mode]}.")
+
+    def toggle_shortcut_again(self) -> None:
+        """The Shortcuts page toggle: Stop listening on second press (On) or Minimize (Off)."""
+        self.set_shortcut_again("minimize" if getattr(self, "shortcut_again", shortcuts.DEFAULT_AGAIN) == "stop" else "stop")
 
     def quit(self) -> None:
         if self.closing:

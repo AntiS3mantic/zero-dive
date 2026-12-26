@@ -115,6 +115,9 @@ def fake_app():
     app.x, app.y, app.home, app.away = 10, 10, (500, 14), True
     app.ear = SimpleNamespace(on=False)
     app.typing = 0.0
+    app.shortcut_again, app.collapsed, app.hint = "stop", False, ""
+    app._compact_now, app.shrink = False, 0.0
+    app.last_used = 0.0
 
     def home():
         app.x, app.y, app.away = app.home[0], app.home[1], False
@@ -128,7 +131,8 @@ def fake_app():
     app._type_here = lambda: calls.append("type_here")
     app._show_status = lambda: calls.append("status")
     app._announce = lambda *a: calls.append("announce")
-    app.toggle_mic = lambda: (setattr(app.ear, "on", True), calls.append("toggle_mic"))
+    app.toggle_mic = lambda: (setattr(app.ear, "on", not app.ear.on), calls.append("toggle_mic"))
+    app._return_keyboard = lambda: (setattr(app, "typing", 0.0), calls.append("return_keyboard"))
     return app
 
 
@@ -152,6 +156,76 @@ def test_summon_keeps_the_microphone_alone_when_listening_or_busy():
         a.busy, a.waiting = busy, waiting
         App._summon(a)
         assert "toggle_mic" not in a.calls and "type_here" in a.calls
+
+
+def test_second_press_stops_listening_by_default_and_the_next_press_starts_it_again():
+    a = fake_app()
+    App._summon(a)                                # first press: summon, start listening, keyboard in the bar
+    assert a.ear.on is True and a.typing > 0 and "type_here" in a.calls
+    a.calls.clear()
+    App._summon(a)                                # second press with ZeroDive in front: stop listening, bar stays
+    assert a.ear.on is False and a.calls == ["toggle_mic"] and a.typing > 0
+    a.calls.clear()
+    App._summon(a)                                # third press: listening starts again
+    assert a.ear.on is True and "toggle_mic" in a.calls and "type_here" in a.calls
+
+
+def test_second_press_minimizes_to_the_compact_pill_when_the_toggle_is_off():
+    a = fake_app()
+    a.shortcut_again = "minimize"
+    App._summon(a)
+    assert a.ear.on is True and a.typing > 0 and a.collapsed is False
+    a.calls.clear()
+    App._summon(a)                                # second press: fold to the compact pill; the mic keeps listening
+    assert a.collapsed is True and a.ear.on is True and a.typing == 0
+    assert "return_keyboard" in a.calls and "type_here" not in a.calls and "toggle_mic" not in a.calls
+    a.calls.clear()
+    App._summon(a)                                # next press opens the bar again, still listening
+    assert a.collapsed is False and a.ear.on is True and "type_here" in a.calls and "toggle_mic" not in a.calls
+
+
+def test_minimize_choice_opens_the_bar_when_it_is_already_folded():
+    a = fake_app()
+    a.shortcut_again, a.typing, a._compact_now = "minimize", 1.0, True   # idle auto-collapse with the pill in front
+    App._summon(a)
+    assert a.collapsed is False and "type_here" in a.calls and "return_keyboard" not in a.calls
+
+
+def test_set_and_toggle_shortcut_again_saves_and_announces():
+    a = App.__new__(App)
+    a.saved, a.said = [], []
+    a._save = lambda **kw: a.saved.append(kw)
+    a._announce = lambda text: a.said.append(text)
+    a.shortcut_again = "stop"
+    App.toggle_shortcut_again(a)
+    assert a.shortcut_again == "minimize" and a.saved == [{"shortcut_again": "minimize"}]
+    assert "minimize" in a.said[-1].lower()
+    App.toggle_shortcut_again(a)
+    assert a.shortcut_again == "stop" and a.saved[-1] == {"shortcut_again": "stop"}
+    assert "stop listening" in a.said[-1].lower()
+    App.set_shortcut_again(a, "nonsense")
+    assert a.shortcut_again == "stop"
+
+
+def test_the_second_press_choice_defaults_to_stop_listening():
+    from zerodive import shortcuts as sc
+    assert sc.DEFAULT_AGAIN == "stop" and sc.again(None) == "stop" and sc.again("minimize") == "minimize"
+    assert sc.again("something else") == "stop"
+
+
+def test_summoned_already_follows_the_foreground_window(monkeypatch):
+    from zerodive import app as app_module
+    a = fake_app()
+    a.parts = [101, 102]
+    monkeypatch.setattr(app_module.desktop, "foreground", lambda: 101)
+    a.typing = 0.0
+    assert App._summoned_already(a) is True       # ZeroDive is in front, even if typing was cleared
+    monkeypatch.setattr(app_module.desktop, "foreground", lambda: 999)
+    a.typing = time.perf_counter()
+    assert App._summoned_already(a) is False      # the user is in another program: this press summons the bar
+    a.collapsed = True
+    monkeypatch.setattr(app_module.desktop, "foreground", lambda: 101)
+    assert App._summoned_already(a) is False      # folded by the shortcut: the next press opens it again
 
 
 # ------------------------------------------------------------------ changing it while running

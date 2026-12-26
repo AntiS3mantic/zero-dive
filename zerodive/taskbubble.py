@@ -1,10 +1,11 @@
-"""The ongoing-task bubble: a translucent glass card at the bottom of the screen.
+"""The ongoing-task bubble: a restrained grey companion card at the bottom of the screen.
 
 It is painted on its own click-through ink canvas, so it never takes a click or the keyboard and is left out of
-ZeroDive's own screen reads. While a task runs it shows the request, its live status, how long it has been running,
-how many more requests wait, and the model's subtask list (todo) with finished items ticked off. When a task finishes
-successfully the bubble turns green, folds into a compact "Task completed" card with a tick, holds for a moment and
-then fades and slides away; tasks that were stopped or failed simply fade out the same way.
+ZeroDive's own screen reads. It follows the bar's own material instead of simulated glass: the same near-opaque
+grey surface, no sheen and no coloured body. While a task runs it shows a small blue dot with the live status, the
+elapsed time, the request and up to three relevant subtasks (finished ones ticked in mint, the active one marked in
+blue). When the task completes, the card folds in 0.28 s into a compact 158x36 grey pill with a mint tick and
+"Task completed", holds for 1.35 s and then fades and slides away; a stopped or failed task just fades out.
 """
 from __future__ import annotations
 
@@ -13,13 +14,23 @@ import time
 from . import ink
 from .system import desktop
 
-MAX_TODOS = 4
+SURFACE, WHITE, DIM, DONE_TEXT, NEXT_TEXT, BLUE, MINT = 0x585858, 0xFFFFFF, 0xD2D2D2, 0xAFAFAF, 0xBDBDBD, 0x92C7F9, 0x8EDBA5
 
 
 def clock(seconds: float) -> str:
     """Elapsed time as m:ss."""
     total = max(0, int(seconds))
     return f"{total // 60}:{total % 60:02d}"
+
+
+def visible_todos(todos, limit: int = 3) -> tuple[list[tuple[str, bool]], int]:
+    """The subtasks worth showing (at most `limit`) and how many are hidden. The active (first open) step stays in view."""
+    items = list(todos or [])
+    if len(items) <= limit:
+        return items, 0
+    first_open = next((i for i, (_, done) in enumerate(items) if not done), len(items))
+    start = max(0, min(first_open - limit // 2, len(items) - limit))
+    return items[start:start + limit], len(items) - limit
 
 
 def _status(app) -> str:
@@ -60,42 +71,35 @@ def snapshot(app, now: float | None = None) -> dict | None:
         return None
     now = time.perf_counter() if now is None else now
     agent = getattr(app, "agent", None)
-    todo = [(str(words), bool(done)) for words, done in (getattr(agent, "todo", None) or [])]
+    todo = [(str(words), bool(done)) for words, done in (getattr(agent, "todo", None) or [])][:30]
     task = " ".join(str(getattr(app, "doing", "") or "").split())
     since = getattr(app, "task_since", None)
     elapsed = max(0, int(now - since)) if isinstance(since, (int, float)) else 0
-    return {"task": task or "Working on your request\u2026", "status": _status(app), "todos": todo[:MAX_TODOS],
-            "more": max(0, len(todo) - MAX_TODOS), "queued": _queued(app), "elapsed": elapsed}
-
-
-def _mix(a: int, b: int, k: float) -> int:
-    """Blend two 0xRRGGBB colours."""
-    k = max(0.0, min(1.0, k))
-    return sum(round(((a >> s) & 255) + (((b >> s) & 255) - ((a >> s) & 255)) * k) << s for s in (16, 8, 0))
-
-
-def _ease(k: float) -> float:
-    k = max(0.0, min(1.0, k))
-    return k * k * (3 - 2 * k)
+    return {"task": task or "Working on your request\u2026", "status": _status(app), "todos": todo,
+            "queued": _queued(app), "elapsed": elapsed}
 
 
 def _out(k: float) -> float:
+    """Cubic ease-out."""
     k = max(0.0, min(1.0, k))
     return 1 - (1 - k) ** 3
 
 
 class TaskBubble:
-    """The glass bubble itself, painted with GDI+ (ink.Canvas) and repositioned as the bar's monitor changes."""
+    """The grey companion card, painted with GDI+ (ink.Canvas) and repositioned as the bar's monitor changes."""
 
-    UNITS = 320          # width of the bubble, in Tk units
-    MAX_HEIGHT = 176     # room for header, one task line and MAX_TODOS subtasks
-    MARGIN = 16          # transparent room around the bubble for its shadow
-    BOTTOM = 26          # distance from the bottom edge of the monitor
-    RADIUS = 18
-    MORPH = 0.42         # the running card folds into the "Task completed" card
-    HOLD = 1.35          # the completed card stays this long
-    FADE = 0.38          # then it fades and slides away
-    SLIDE = 12           # units it slides down while fading
+    UNITS = 300          # width of the running card, the same as the idle bar
+    DONE_UNITS = 158     # width of the "Task completed" pill
+    HEIGHT_DONE = 36     # height of the completed pill, the same as the idle bar
+    MAX_HEIGHT = 140     # room for the status row, the task line and three subtasks
+    MARGIN = 10          # transparent room around the bubble for its shadow
+    BOTTOM = 18          # distance from the bottom edge of the monitor area
+    RADIUS = 16
+    MAX_TODOS = 3        # subtasks shown at once (the active one always stays in view)
+    MORPH = 0.28         # the running card folds into the "Task completed" pill
+    HOLD = 1.35          # the completed pill stays this long
+    FADE = 0.20          # then it fades and slides away
+    SLIDE = 6            # units it slides down while fading
 
     def __init__(self, app):
         self.app = app
@@ -109,7 +113,7 @@ class TaskBubble:
         self.outcome = ""                # the status of the task that just ended ("done", "stopped", "failed", ...)
         self._key = None
         self._t0 = 0.0                   # when the completion / closing transition began
-        self._settled = False            # the completed card has been painted at full size
+        self._settled = False            # the completed pill has been painted at full size
 
     def _make(self) -> None:
         wide, high, m = self.px(self.UNITS), self.px(self.MAX_HEIGHT), self.px(self.MARGIN)
@@ -140,7 +144,7 @@ class TaskBubble:
                 self._frame(now)
             return
         self.outcome = ""
-        key = (snap["task"], snap["status"], tuple(snap["todos"]), snap["more"], snap["queued"], snap["elapsed"])
+        key = (snap["task"], snap["status"], tuple(snap["todos"]), snap["queued"], snap["elapsed"])
         if self.state == "task" and self.visible and key == self._key:
             return
         self.state, self.last, self._key = "task", snap, key
@@ -201,112 +205,107 @@ class TaskBubble:
         return (text[:lo].rstrip() or text[:1]) + "\u2026"
 
     def _paint(self, snap: dict, fade: float = 1.0, dy: float = 0.0, morph: float | None = None, now: float | None = None) -> None:
-        """Paint the bubble: the running card (morph is None) or the completed-card transition (0..1)."""
+        """Paint the bubble: the running card (morph is None) or the fold into the completed pill (0..1)."""
         if self.canvas is None:
             self._make()
         c, px = self.canvas, self.px
         fade = max(0.0, min(1.0, float(fade)))
-        w, hmax, m = px(self.UNITS), px(self.MAX_HEIGHT), px(self.MARGIN)
+        w_task, hmax, m = px(self.UNITS), px(self.MAX_HEIGHT), px(self.MARGIN)
+        w_done, h_done = px(self.DONE_UNITS), px(self.HEIGHT_DONE)
         mon = desktop.monitor_rect(self.app.x + self.app.wide // 2, self.app.y + self.app.high // 2)
-        left = (mon[0] + mon[2] - w) // 2
+        centre = (mon[0] + mon[2]) // 2
         bottom = mon[3] - px(self.BOTTOM)
-        c.move(left - m, bottom - m - hmax)              # the window never moves; the bubble inside it does
-        c.clear()                                        # every frame starts with a transparent canvas
-        radius = px(self.RADIUS)
-        x0, inner = left + px(17), w - 2 * px(17)
-        size_head, size_title, size_todo, size_sub = px(10.5), px(14.5), px(12), px(11.5)
-        _, head_h = c.measure("ONGOING TASK", size_head, 100000)
+        c.move(centre - w_task // 2 - m, bottom - m - hmax)   # the window never moves; the bubble inside it does
+        c.clear()                                             # every frame starts with a transparent canvas
+        pad_x, pad_y = px(14), px(9)
+        size_meta, size_title, size_todo, size_done = px(11), px(13), px(11.5), px(13)
+        _, meta_h = c.measure("Ag", size_meta, 100000)
         _, title_h = c.measure("Ag", size_title, 100000)
         _, todo_h = c.measure("Ag", size_todo, 100000)
-        _, sub_h = c.measure("Ag", size_sub, 100000)
-        gap, gap2, row_gap = px(5), px(8), px(4)
-        todos = snap["todos"]
-        n = len(todos)
-        high_task = px(12) + head_h + gap + title_h + ((gap2 + n * todo_h + max(0, n - 1) * row_gap) if n else 0) + px(12)
-        disc = px(24)
-        high_done = px(12) + title_h + px(3) + sub_h + px(12)
+        _, done_h = c.measure("Task completed", size_done, 100000)
+        todos = list(snap.get("todos") or [])
+        shown, hidden = visible_todos(todos, self.MAX_TODOS)
+        n = len(shown)
+        row_h = px(19)
+        high_task = pad_y + meta_h + px(4) + title_h + ((px(6) + n * row_h) if n else 0) + pad_y
 
         def A(alpha: float) -> int:
             return int(round(max(0.0, min(255.0, alpha)) * fade))
 
         completed = morph is not None
-        tint, old_alpha, new_alpha, collapse = 0.0, 1.0, 0.0, 0.0
+        old_alpha, new_alpha, geo = 1.0, 0.0, 0.0
         if completed:
             k = max(0.0, min(1.0, float(morph)))
-            tint = _ease(k / 0.45)                      # the glass picks up a green rim and body tint
-            old_alpha = max(0.0, 1.0 - k / 0.42)        # the running card fades out quickly ...
-            collapse = _ease((k - 0.22) / 0.62)         # ... then the bubble folds to the compact success card
-            new_alpha = max(0.0, min(1.0, (k - 0.28) / 0.5))
-            high = round(high_task + (high_done - high_task) * collapse)
+            old_alpha = max(0.0, 1.0 - k / 0.32)          # the running card fades out in the first ~90 ms
+            geo = _out((k - 0.26) / 0.74)                 # then the card folds (width and height) with cubic ease-out
+            new_alpha = max(0.0, min(1.0, (k - 0.5) / 0.5))   # the tick and "Task completed" arrive in the last ~140 ms
+            w = round(w_task + (w_done - w_task) * geo)
+            high = round(high_task + (h_done - high_task) * geo)
+            radius = min(px(self.RADIUS + 2 * geo), high / 2)
         else:
-            high = high_task
-        top = bottom - high + dy
+            w, high, radius = w_task, high_task, px(self.RADIUS)
+        left, top = centre - w // 2, bottom - high + dy
 
-        # glass: soft shadow, rim (green while completed), translucent body, top sheen
-        for i in range(7):
-            k = px(i * 1.5)
-            c.fill((left - k, top - k + px(4), left + w + k, bottom + k + px(4)), 0x000000, A(7), radius + k)
-        c.fill((left - px(1), top - px(1), left + w + px(1), bottom + px(1)), _mix(0xFFFFFF, 0x8FE3A0, tint),
-               A(66 + 72 * tint), radius + px(1))
-        c.fill((left, top, left + w, bottom), _mix(0x24242A, 0x223A2D, tint), A(172), radius)
-        c.fill((left + px(7), top + px(2), left + w - px(7), top + px(9)), 0xFFFFFF, A(18 + 16 * tint), px(4))
+        # The bar's own restrained material: near-opaque neutral grey, no sheen, no coloured body, a soft two-step shadow.
+        for grow, drop, strength in ((px(5), px(3), 9), (px(2), px(2), 18)):
+            c.fill((left - grow, top - grow + drop, left + w + grow, bottom + grow + drop), 0x000000, A(strength), radius + grow)
+        c.fill((left - px(1), top - px(1), left + w + px(1), bottom + px(1)), WHITE, A(18), radius + px(1))
+        c.fill((left, top, left + w, bottom), SURFACE, A(250), radius)
 
-        if old_alpha > 0.01:                            # the running card (fades out during the completion morph)
+        if old_alpha > 0.01:                              # the running card: status row, task, up to three subtasks
             ya = fade * old_alpha
-            y = top + px(12)
-            mid = y + head_h / 2
-            c.fill((x0, mid - px(3.2), x0 + px(6.4), mid + px(3.2)), 0x92C7F9, int(255 * ya), px(3.2))
-            label = "ONGOING TASK"
-            c.words(label, x0 + px(11), y, size_head, 100000, 0x9FD0FB, 0.95 * ya)
-            label_w = c.measure(label, size_head, 100000)[0]
-            tail = f"  \u00b7  {clock(snap['elapsed'])}"
-            tail_w = c.measure(tail, size_head, 100000)[0]
+            tx0, tinner = centre - w_task // 2 + pad_x, w_task - 2 * pad_x
+            y = top + pad_y
+            mid = y + meta_h / 2
+            c.fill((tx0, mid - px(3), tx0 + px(6), mid + px(3)), BLUE, A(255 * old_alpha), px(3))
             status = snap["status"]
-            if snap["more"]:
-                status += f" \u00b7 +{snap['more']} more"
-            if snap["queued"]:
+            if snap.get("queued"):
                 status += f" \u00b7 {snap['queued']} waiting"
-            status = self._fit(status, size_head, max(10, inner - label_w - px(21) - tail_w))
-            right = status + tail
-            rw = c.measure(right, size_head, 100000)[0]
-            c.words(right, left + w - px(17) - rw, y, size_head, rw + px(4), 0xE2E2E2, 0.95 * ya)
+            right_bits = []
+            if hidden:
+                right_bits.append(f"+{hidden} more")
+            right_bits.append(clock(snap["elapsed"]))
+            right = "  \u00b7  ".join(right_bits)
+            right_w = c.measure(right, size_meta, 100000)[0]
+            c.words(right, centre + w_task // 2 - pad_x - right_w, y, size_meta, right_w + px(4), DIM, 0.92 * ya)
+            status = self._fit(status, size_meta, max(10, tinner - px(11) - right_w - px(14)))
+            c.words(status, tx0 + px(11), y, size_meta, tinner - px(11), DIM, 0.92 * ya)
 
-            y += head_h + gap
-            title = self._fit(snap["task"], size_title, inner)
-            c.words(title, x0, y, size_title, inner + px(4), 0xFFFFFF, 0.97 * ya)
-            y += title_h + gap2
+            y += meta_h + px(4)
+            c.words(self._fit(snap["task"], size_title, tinner), tx0, y, size_title, tinner + px(4), WHITE, 0.97 * ya)
+            y += title_h
+            if n:
+                y += px(6)
+                first_open = next((i for i, (_, done) in enumerate(shown) if not done), -1)
+                for i, (words, done) in enumerate(shown):
+                    row_mid = y + row_h / 2
+                    if done:                               # mint tick, dim label
+                        c.line([(tx0 + px(1), row_mid + px(0.3)), (tx0 + px(3.3), row_mid + px(2.6)),
+                                (tx0 + px(9), row_mid - px(2.4))], MINT, max(1.8, px(1.7)), int(255 * ya))
+                        label_col, label_alpha = DONE_TEXT, 0.82
+                    elif i == first_open:                  # the active step: blue dot, white label
+                        c.fill((tx0 + px(1.5), row_mid - px(2.75), tx0 + px(7), row_mid + px(2.75)), BLUE,
+                               int(255 * ya), px(2.75))
+                        label_col, label_alpha = WHITE, 0.96
+                    else:                                  # upcoming: muted dot and text
+                        c.fill((tx0 + px(2.5), row_mid - px(1.75), tx0 + px(6), row_mid + px(1.75)), DIM,
+                               int(70 * ya), px(1.75))
+                        label_col, label_alpha = NEXT_TEXT, 0.72
+                    c.words(self._fit(words, size_todo, tinner - px(15)), tx0 + px(15), y + (row_h - todo_h) / 2,
+                            size_todo, tinner - px(15) + px(4), label_col, label_alpha * ya)
+                    y += row_h
 
-            box = px(9.5)
-            for words, done in todos:
-                mid = y + todo_h / 2
-                if done:
-                    c.fill((x0, mid - box / 2, x0 + box, mid + box / 2), 0x7AD890, int(255 * ya), px(2.4))
-                    c.line([(x0 + px(2.1), mid + px(0.2)), (x0 + px(3.9), mid + px(2.0)), (x0 + px(7.4), mid - px(2.3))],
-                           0x1C2B22, max(1.4, px(1.25)), int(255 * ya))
-                else:
-                    c.fill((x0, mid - box / 2, x0 + box, mid + box / 2), 0xFFFFFF, int(52 * ya), px(2.4))
-                text = self._fit(words, size_todo, inner - box - px(9))
-                c.words(text, x0 + box + px(9), y, size_todo, inner - box - px(5), 0xB9E7C4 if done else 0xFFFFFF,
-                        (0.78 if done else 0.94) * ya)
-                y += todo_h + row_gap
-
-        if completed and new_alpha > 0.01:              # the compact "Task completed" card fades and pops in
+        if completed and new_alpha > 0.01:                # the compact grey pill: mint tick and "Task completed"
             ya = fade * new_alpha
-            y = top + px(12)
-            pop = _out(max(0.0, min(1.0, (float(morph) - 0.3) / 0.5)))
-            r = disc / 2 * (0.72 + 0.28 * pop)
-            cx_d, cy_d = x0 + disc / 2, y + (title_h + px(3) + sub_h) / 2
-            c.fill((cx_d - r, cy_d - r, cx_d + r, cy_d + r), 0x7AD890, int(255 * ya), r)
-            c.line([(cx_d - r * 0.42, cy_d + r * 0.02), (cx_d - r * 0.1, cy_d + r * 0.36), (cx_d + r * 0.46, cy_d - r * 0.32)],
-                   0x17301F, max(1.7, px(2.1)), int(255 * ya))
-            tx = x0 + disc + px(10)
-            room = left + w - px(17) - tx
-            elapsed = clock(snap["elapsed"])
-            ew = c.measure(elapsed, size_head, 100000)[0]
-            c.words(elapsed, left + w - px(17) - ew, y + (title_h - head_h) / 2, size_head, ew + px(4), 0xC9EBD1, 0.9 * ya)
-            c.words("Task completed", tx, y, size_title, max(10, room - ew - px(8)), 0xFFFFFF, 0.98 * ya)
-            y += title_h + px(3)
-            c.words(self._fit(snap["task"], size_sub, room), tx, y, size_sub, room + px(4), 0xC8DCCB, 0.86 * ya)
+            cy = top + high / 2
+            label = "Task completed"
+            tw = c.measure(label, size_done, 100000)[0]
+            tick = px(14) * (0.85 + 0.15 * new_alpha)
+            gap = px(8)
+            start = centre - (tick + gap + tw) / 2
+            c.line([(start + tick * 0.06, cy + tick * 0.02), (start + tick * 0.36, cy + tick * 0.32),
+                    (start + tick * 0.94, cy - tick * 0.34)], MINT, max(2.0, px(2.2)), int(255 * ya))
+            c.words(label, start + tick + gap, cy - done_h / 2, size_done, tw + px(4), WHITE, 0.97 * ya)
 
         c.show()
         if not self.visible:

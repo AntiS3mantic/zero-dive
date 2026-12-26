@@ -1,5 +1,6 @@
 """UI polish: green "On" statuses in the settings, the bar's quiet-minute shrink, and the ongoing-task bubble."""
 import queue
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -28,7 +29,7 @@ def shrink_app():
     app.wide, app.x, app.y = 600, 1000, 100
     app.home, app.away, app.dragged = (1000, 100), False, False
     app.shrink, app.last_used = 0.0, 1000.0
-    app.over = app.busy = app.draft = False
+    app.over = app.busy = app.draft = app.collapsed = False
     app.waiting, app.typing, app.card_high, app.words, app.hint = "", 0.0, 0, "", ""
     app.panel = SimpleNamespace(shown=False)
     app.layouts, app.places = [], []
@@ -45,15 +46,37 @@ def test_the_bar_stays_full_until_a_quiet_minute_has_passed():
 
 
 @pytest.mark.parametrize("flag,value", [("over", True), ("busy", True), ("waiting", "ask"), ("typing", 1000.0),
-                                        ("draft", True), ("card_high", 120), ("words", "hello"), ("hint", "Talk to ZeroDive")])
+                                        ("draft", True), ("card_high", 120), ("hint", "Talk to ZeroDive")])
 def test_any_use_keeps_the_bar_full_and_restarts_the_minute(flag, value):
     app = shrink_app()
     setattr(app, flag, value)
     app.last_used = 0.0
     assert app._shrink_wanted(5000.0) == 0.0
     assert app.last_used == 5000.0
-    setattr(app, flag, False if flag not in ("waiting", "words", "hint") else "")
+    setattr(app, flag, False if flag not in ("waiting", "hint") else "")
     assert app._shrink_wanted(5059.0) == 0.0 and app._shrink_wanted(5060.0) == 1.0
+
+
+def test_stale_partial_words_do_not_stop_the_fold_but_fresh_words_restart_the_minute():
+    app = shrink_app()
+    app.words = "leftover transcript"
+    assert app._shrink_wanted(1061.0) == 1.0             # a partial word that never cleared does not hold the bar open
+    app.subtitles, app.words = True, ""
+    app._show_status = lambda: None
+    before = time.perf_counter()
+    App._partial(app, "half a sentence")
+    assert app.words == "half a sentence" and before <= app.last_used <= time.perf_counter()
+    fresh = app.last_used
+    App._partial(app, "")
+    assert app.words == "" and app.last_used == fresh    # clearing words is not new activity
+
+
+def test_the_shortcuts_minimize_choice_folds_the_bar_even_during_a_task_until_the_pointer_opens_it():
+    app = shrink_app()
+    app.collapsed, app.busy, app.last_used = True, True, 1000.0
+    assert app._shrink_wanted(1001.0) == 1.0             # folded at once, without waiting for the minute
+    app.over = True                                      # pointing at the pill opens it again
+    assert app._shrink_wanted(1001.0) == 0.0 and app.last_used == 1001.0
 
 
 def test_open_settings_or_card_keep_the_bar_full():
@@ -115,14 +138,22 @@ def test_the_bubble_shows_the_task_status_time_and_subtasks():
     assert snap["task"] == "Open Notepad and type hello world"     # whitespace tidied
     assert snap["status"] == "Working\u2026"
     assert snap["todos"] == [("Open Notepad", True), ("Type hello world", False)]
-    assert snap["more"] == 0 and snap["queued"] == 0 and snap["elapsed"] == 12
+    assert snap["queued"] == 0 and snap["elapsed"] == 12
 
 
-def test_only_four_subtasks_are_listed_and_the_rest_are_counted():
-    todo = [(f"Step {n}", n == 1) for n in range(1, 7)]
+def test_three_relevant_subtasks_are_shown_and_the_active_one_stays_in_view():
+    assert taskbubble.visible_todos([]) == ([], 0)
+    few = [("Open Notepad", True), ("Type hello world", False)]
+    assert taskbubble.visible_todos(few) == (few, 0)
+    todo = [("Step 1", True), ("Step 2", True), ("Step 3", True), ("Step 4", False), ("Step 5", False)]
+    shown, hidden = taskbubble.visible_todos(todo)
+    assert shown == [("Step 3", True), ("Step 4", False), ("Step 5", False)] and hidden == 2   # active Step 4 centred
+    shown, hidden = taskbubble.visible_todos([(f"Step {n}", False) for n in range(1, 7)])
+    assert shown == [("Step 1", False), ("Step 2", False), ("Step 3", False)] and hidden == 3  # active first stays
+    done = [(f"Step {n}", True) for n in range(1, 7)]
+    assert taskbubble.visible_todos(done) == (done[-3:], 3)       # all done: the last three
     snap = taskbubble.snapshot(busy_app(agent=SimpleNamespace(todo=todo)), 101.0)
-    assert [words for words, _ in snap["todos"]] == ["Step 1", "Step 2", "Step 3", "Step 4"]
-    assert snap["more"] == 2 and snap["elapsed"] == 1
+    assert snap["todos"] == todo and snap["elapsed"] == 1         # the snapshot keeps the whole list for the window
 
 
 def test_waiting_requests_behind_the_current_one_are_counted():

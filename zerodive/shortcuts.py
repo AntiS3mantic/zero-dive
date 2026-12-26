@@ -11,6 +11,16 @@ import sys
 
 DEFAULT_SUMMON = "Ctrl+Alt+Space"
 
+# What a second press of the summon shortcut does while ZeroDive is already in front. The settings toggle
+# "Stop listening on second press" is On for "stop" (default) and Off for "minimize" (fold into the compact pill).
+AGAIN = {"stop": "stop listening", "minimize": "minimize to the compact pill"}
+DEFAULT_AGAIN = "stop"
+
+
+def again(value) -> str:
+    """The second-press choice: 'stop' (default) or 'minimize'; anything else becomes the default."""
+    return value if value in AGAIN else DEFAULT_AGAIN
+
 # ZeroDive's own fixed shortcuts (see app.HOTKEY / app.TYPE_KEY).
 FIXED = {
     "Ctrl+Alt+G": "the microphone",

@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/Windows-0078D4" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-new-000000?logo=apple&logoColor=white" alt="macOS, new">
   <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white" alt="Python 3.13">
-  <img src="https://img.shields.io/badge/unit_tests-944%2F944-2ea44f" alt="944 of 944 unit tests pass">
+  <img src="https://img.shields.io/badge/unit_tests-951%2F951-2ea44f" alt="951 of 951 unit tests pass">
   <img src="https://img.shields.io/badge/OpenDive_tasks-56%2F56-2ea44f" alt="56 of 56 OpenDive tasks in the latest run">
 </p>
 
@@ -85,6 +85,14 @@ How requests are routed (`zerodive/generalist.py`):
   does not close the settings and `Ctrl + Alt + G` does not toggle the mic. `Escape` cancels.
 - **Reset:** once the shortcut differs from the default, a small round **reset arrow** appears to the right of the
   box; clicking it puts `Ctrl + Alt + Space` back and the arrow disappears again.
+- **Second press of the shortcut** (while ZeroDive is already in front): the toggle **Stop listening on second
+  press** on the Shortcuts page chooses what happens. **On** (default): the second press stops listening and leaves
+  the bar up; the next press starts listening again. **Off**: the second press minimizes ZeroDive into its compact
+  pill (the keyboard goes back to the window you were in; the microphone keeps its state, and the pill says
+  `Listening` in blue if it is on); the next press opens the bar again. The toggle row shows `On` in green or `Off`
+  in grey, with a line underneath saying what a second press will do, and is saved as `"shortcut_again"` in
+  `window.json`. `App._summoned_already` checks the foreground window, so the shortcut only counts as "again" when
+  ZeroDive itself is in front; coming from another program always summons the bar.
 - Allowed: Ctrl, Alt, Shift or Win with a letter, digit, `F1`–`F24`, Space, Tab, Enter, arrows or punctuation; a
   function key also works on its own. The fixed shortcuts (`Ctrl+Alt+G` microphone, `Ctrl+Alt+Shift+G` keyboard bar)
   and combinations Windows reserves (`Win+L`, `Alt+Tab`, …) are refused with the reason.
@@ -276,52 +284,58 @@ own checks stay in charge.
   listening made `watch()` unmute it without reopening the stream. Code: `zerodive/microphone.py` (new),
   `Ear.open` / `Ear.watch` in `zerodive/voice.py`, `_poll` / `toggle_mic` in `zerodive/app.py`,
   `tests/test_microphone.py` (25 tests).
-- **The close bubble is fused into the bar's top-right corner.** On hover the close button is no longer a dark disc
-  floating above the bar: a round bubble in the bar's own colour (`#585858`) overlaps the top-right corner and
-  protrudes slightly above and past it, as if it deformed the bar's silhouette. It is painted as rims first and
-  bodies second, so the two fills merge with only an outer edge (the bubble's rim is a little lighter, `#A0A0A0`,
-  while shown); the X window shares the bar's background, so only a red X (`#ff5a50`, 12 px) is visible. The hover
-  area is a circle around the bubble, the bar keeps 24 px of room above it at home and when dragged, and the hint
-  still reads "Close ZeroDive". Verified with real mouse input: the X stays visible on the way from the bar to the
-  bubble and a real click closes the app.
+- **The close button sits quietly inside the bar's right end.** After the fused top-right lobe read as a second
+  window control, the close button moved into the bar's own silhouette (following a Codex design critique of the
+  screenshots): the rightmost 34 units are reserved for it, so the speaker and microphone never shift when it
+  appears, and it is centred at the same height as the other icons. On bar hover it appears as a plain grey X
+  (`#d2d2d2`, matching the other icons); pointing at it shows a borderless 24×24 rounded hover plate (`#6b6b6b`) with
+  the X in soft red (`#ffb4b4`). The hint still reads "Close ZeroDive". Verified with real mouse input: grey X on
+  bar hover, red X on the plate when pointed at, and a real click closes the app.
 
-### 9. Ongoing-task bubble, a bar that shrinks when idle, and settings polish
+### 9. Ongoing-task card, a bar that folds when idle, and settings polish
 
-- **Ongoing-task bubble (glass, bottom centre of the screen).** While a task runs (`busy`, waiting for an answer, or a
-  generalist answering), `zerodive/taskbubble.py` paints a translucent rounded bubble at the bottom of the monitor
-  the bar is on. It shows a blue dot and `ONGOING TASK`, the live status on the right with elapsed time (for example
-  `Working… · 0:12`, `Thinking…`, `Waiting for your permission`, `Waiting for your answer`, `Paused …`, the wait
-  timer, or `Hermes is answering`), the request text, up to four of the model's subtasks (`agent.todo`) with green
-  ticks for finished ones and open translucent boxes for the rest, `+N more` when there are more, and how many
-  requests are waiting behind the current one. The bubble is drawn on its own click-through ink canvas (never takes
-  a click or the focus), hidden when no task is running, and added to `_covered()` so ZeroDive's own screen reads
-  leave its area out. Verified in a GUI scene: visible at the bottom with a task and four subtasks (two ticked).
-- **A smooth completion transition.** `App._finish` tells the bubble the outcome (`TaskBubble.finished(status)`), and
-  the animation tick (`App._animate` → `TaskBubble.tick`) drives the ending: for a successful task the glass picks up
-  a green rim and body tint, the running card fades out while the bubble folds in 0.42 s into a compact
-  "Task completed" card — a green tick disc that pops in, the elapsed time on the right and the task text beneath —
-  holds for 1.35 s, then fades while sliding down 12 units (0.38 s) and hides. Tasks that were stopped, denied,
-  failed or replaced (`new chat`, new words, ignored speech) only fade and slide away the same way, without claiming
-  completion; a new task starting during the transition takes the bubble back at once. Verified in GUI scenes (frame
-  captures at ~0.2 s, 0.8 s and 1.96 s after completion, plus the real `_finish` path for done, replaced and failed
-  outcomes). Code: `zerodive/taskbubble.py` (new), `App._update_tasks` / `_finish` / `_animate`, `App._covered` and
-  `App.quit` in `zerodive/app.py`, `Canvas.move` in `zerodive/ink.py` and `zerodive/mac_ink.py`.
-- **The bar shrinks into a compact pill after a quiet minute.** With `App.IDLE_SHRINK = 60 s`: when the mouse is
-  not over the bar, no task or question is running, no settings or chat card is open, nothing is being typed and no
-  words are being heard, the bar folds in about 0.18 s around its centre into a small pill (`SHRINK_UNITS = 116`
-  against the full 300; it shows "ZeroDive" and the mic wave, which keeps moving with your voice), and unfolds again
-  the moment the pointer touches it. Any use counts as activity and restarts the minute: hovering, a task, waiting
-  for an answer, the settings or a card, typing or a draft, partial speech, a button hint. The saved `place` in
-  `window.json` stays the full-width bar's corner, so dragging, home and multiple monitors behave as before; the
-  compact pill is centred on it. Verified live: after faking a minute of quiet the bar was 261 px wide
-  (`_compact_now = True`) and hovering restored its full 676 px in about 0.2 s.
-- **Settings polish.** The "Close ZeroDive" row is gone from the expanded settings page (the red X on the bar closes
-  it); the main page fits without scrolling with room to spare. Row values that are `On` (including the Generalist
-  bridge's `On · Hermes` / `On · Codex`) are now shown in soft green (`#8fe3a0`) instead of grey; `Off` and every
-  other value stay grey. Verified live from the Tk canvas items: no "Close ZeroDive" row, and the three `On` values
-  rendered in green. Code: `zerodive/panel.py`, `zerodive/app.py`, `zerodive/ink.py` + `zerodive/mac_ink.py`
-  (`Canvas.move` for the bubble), `tests/test_ui_polish.py` (36 tests), `tests/test_microphone.py`
-  (close-bubble geometry and colour test).
+- **Ongoing-task card (a grey companion to the bar, not simulated glass).** While a task runs (`busy`, waiting for an
+  answer, or a generalist answering), `zerodive/taskbubble.py` paints a 300-unit card at the bottom centre of the
+  bar's monitor, rebuilt after a Codex design critique replaced the translucent charcoal/shimmering glass with the
+  bar's own material: near-opaque `#585858` (alpha 250), radius 16, no sheen, no coloured body, a 1-unit white rim
+  at alpha 18 and a soft two-step shadow. The top row is a small blue dot with the live status (`Working…`,
+  `Thinking…`, `Waiting for your permission`, `Paused …`, the wait timer, `Hermes is answering`, plus `· N waiting`)
+  and the elapsed time on the right (`+N more  ·  0:12` when subtasks are hidden). Below it the request in white
+  13-unit type, then up to three relevant subtasks (`visible_todos` keeps the active first-open step in view, e.g.
+  items 2–4 of 5): done items get a small unboxed mint tick (`#8EDBA5`) and a dim label, the active step a blue dot
+  and white text, upcoming steps a muted dot and muted text. It is painted on its own click-through ink canvas
+  (never takes a click or focus), hidden when no task runs, and masked out of ZeroDive's own screen reads via
+  `_covered()`. Verified in a GUI scene: five subtasks showed three with the active one centred, `+2 more · 0:12`,
+  on both dark and light backgrounds.
+- **A smooth completion transition.** `App._finish` gives the outcome (`TaskBubble.finished(status)`) and
+  `App._animate` drives `TaskBubble.tick`: for a successful task the outgoing content fades in the first ~90 ms
+  while the grey card folds in 0.28 s (cubic ease-out) from 300 units plus subtask rows into a compact 158×36 grey
+  pill of the same height as the bar, centred on the same bottom anchor; over the final ~140 ms a mint unboxed tick
+  and white "Task completed" appear, vertically centred. The pill holds 1.35 s, then fades while sliding down 6
+  units over 0.20 s and hides. No green body or rim is used: green is only the tick, matching the sparse green in
+  the settings. Stopped, denied, failed or replaced tasks only fade and slide away without claiming completion, and
+  a new task takes the card back at once. Verified in GUI scenes (captures during the fold at 0.13 s, the settled
+  pill at 0.55 s and the fade at 1.74 s, plus the real `_finish` path for done, replaced and failed outcomes).
+- **The bar folds into a compact pill after a quiet minute — and says whether it is still listening.** With
+  `App.IDLE_SHRINK = 60 s`: when the mouse is not over the bar, no task or question runs, no settings or chat card
+  is open, nothing is typed and no button hint is shown, the bar folds in about 0.18 s around its centre into a
+  `SHRINK_UNITS = 132` pill. While the microphone is off it shows `ZeroDive` in grey with the outlined grey mic
+  icon; while listening it shows **`Listening` in blue (`#92c7f9`)**, five blue bars that stay at least 3 units
+  tall even in silence and move with the voice, and a small down chevron (`6×4` units) as a click/keyboard
+  affordance to open it. Hovering anywhere on the pill or clicking it unfolds the full bar at once. Stale partial
+  transcript words from the speech recognizer no longer block the fold (fresh partials refresh the minute via
+  `_partial`), so the bar collapses after one quiet minute even while listening; any use (hover, task, waiting,
+  settings/card, typing/draft, button hint) keeps it open and restarts the minute. The saved `place` in
+  `window.json` remains the full-width bar's corner, so dragging, home and multi-monitor clamping are unchanged.
+  Verified live in GUI scenes: idle pill (297 px wide on this display, `_compact_now = True`), listening pill
+  (`Listening` in blue, bars visible in silence), and hover restoring the full 676 px bar in ~0.2 s.
+- **Settings polish.** The "Close ZeroDive" row is gone from the expanded settings page; the main page fits without
+  scrolling. Row values that are `On` (including `On · Hermes` / `On · Codex`) are soft green (`#8fe3a0`); `Off`
+  and every other value stay grey. The Shortcuts page gained the **Stop listening on second press** toggle row
+  (`On` green / `Off` grey) with a consequence line underneath, styled like the main-page rows. Verified live from
+  the Tk canvas items and screenshots. Code: `zerodive/taskbubble.py`, `zerodive/app.py`, `zerodive/panel.py`,
+  `zerodive/shortcuts.py`, `zerodive/ink.py` + `zerodive/mac_ink.py`, `tests/test_ui_polish.py` (37 tests),
+  `tests/test_shortcuts.py` (80 tests), `tests/test_microphone.py` (25 tests).
 
 ### Fork layout
 
@@ -332,20 +346,21 @@ own checks stay in charge.
   `_system_message`, `prime`, cached-token parsing, `_drop_unsupported` fallback), `zerodive/agent.py`
   (`system_prompt`, `describe(..., others=)`, live observer session, prompt speed rules), `zerodive/runner.py`
   (proof-scene reuse, `is_news` scene), `zerodive/eyes.py` (`Eyes(screen=False)`), `zerodive/panel.py` (single-row
-  bridge entry + bridge page, shortcut page, Benchmark row + page + profile pill, Codex bridge page + Quick bridge,
-  keyless provider rows, green "On" status values, no "Close ZeroDive" row), `zerodive/app.py` (routing/hand-off,
-  summon shortcut, hotkey re-registration, `start_benchmark`, `_prime_prompt`, Codex bridge auto-start/stop, `live=`
-  agent flag, close bubble fused to the bar, quiet-minute shrink, task bubble), `zerodive/ink.py` + `zerodive/mac_ink.py`
-  (`Canvas.move`), `zerodive/win32.py` + `zerodive/mac.py` (configurable, stoppable hotkey listener),
-  `tests/test_generalist.py` (63 tests), `tests/test_shortcuts.py` (74 tests), `tests/test_benchmark.py` (17 tests),
-  `tests/test_prompt_cache.py` (14 tests), `tests/test_live.py` (18 tests), `tests/test_codex_bridge.py` (14 tests),
-  `tests/test_codex_provider.py` (10 tests), `tests/test_microphone.py` (25 tests), `tests/test_ui_polish.py` (36 tests),
-  `.env.example`, `README.md`, `docs/guide.md`. From upstream's main line (merged):
+  bridge entry + bridge page, shortcut page with the second-press toggle, Benchmark row + page + profile pill, Codex
+  bridge page + Quick bridge, keyless provider rows, green "On" status values, no "Close ZeroDive" row),
+  `zerodive/app.py` (routing/hand-off, summon shortcut with stop-listening / minimize second press, hotkey
+  re-registration, `start_benchmark`, `_prime_prompt`, Codex bridge auto-start/stop, `live=` agent flag, close button
+  inside the bar's right end, quiet-minute fold, compact pill with Listening state, task card), `zerodive/ink.py` +
+  `zerodive/mac_ink.py` (`Canvas.move`), `zerodive/win32.py` + `zerodive/mac.py` (configurable, stoppable hotkey
+  listener), `tests/test_generalist.py` (63 tests), `tests/test_shortcuts.py` (80 tests), `tests/test_benchmark.py`
+  (17 tests), `tests/test_prompt_cache.py` (14 tests), `tests/test_live.py` (18 tests), `tests/test_codex_bridge.py`
+  (14 tests), `tests/test_codex_provider.py` (10 tests), `tests/test_microphone.py` (25 tests), `tests/test_ui_polish.py`
+  (37 tests), `.env.example`, `README.md`, `docs/guide.md`. From upstream's main line (merged):
   `zerodive/instructions.py`, `reflex.py`, `result.py`, `shapes.py`, `rhythm.py`, `timer.py`, `files.py`, the updated
   launcher (`ZeroDive.exe`) and all upstream tests and docs (benchmarks, games, safety).
-- Tests: `.venv\Scripts\python -m pytest -q tests` (944 tests: 673 shared with upstream, including 239 that upstream added,
-  plus 271 fork-only: generalist 63, shortcuts 74, benchmark 17, prompt cache 14, live observer 18, Codex bridge 14,
-  Codex provider 10, microphone/close button 25, UI polish 36).
+- Tests: `.venv\Scripts\python -m pytest -q tests` (951 tests: 673 shared with upstream, including 239 that upstream added,
+  plus 278 fork-only: generalist 63, shortcuts 80, benchmark 17, prompt cache 14, live observer 18, Codex bridge 14,
+  Codex provider 10, microphone/close button 25, UI polish 37).
 
 
 ## See it
@@ -525,7 +540,7 @@ We measured the desktop tasks below on one Windows PC on 24 December 2026 and re
 
 | Test | Result |
 |---|---|
-| Unit tests on Windows | 944/944 on this fork (673 shared with upstream, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py), plus 271 fork tests for the benchmark, cache, live observer, Codex bridge, microphone choice, shortcuts and UI polish) |
+| Unit tests on Windows | 951/951 on this fork (673 shared with upstream, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py), plus 278 fork tests for the benchmark, cache, live observer, Codex bridge, microphone choice, shortcuts and UI polish) |
 | Earlier runs on [OpenDive](https://github.com/elreco/opendive)'s desktop tasks | 55/56, then 56/56 with a median of 4.8 s |
 | [Opensky](https://github.com/saadkamal/opensky/blob/main/docs/desktop-benchmarks.md)'s 23 everyday tasks, real model | 17/22, then after fixes 20/23 and 19/23 |
 | Clicking 100 web buttons by name | 100/100 |

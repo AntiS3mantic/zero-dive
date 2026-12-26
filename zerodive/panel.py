@@ -664,8 +664,23 @@ class Panel:
             self._reset_button(x + full - side + px(8), y + (h - px(42)) // 2, px(42))
         words = c.create_text(px(14), y + h + px(10), anchor="nw", width=self.wide - px(28), text=note,
                               font=self.fonts["small"], fill=BAD if bad else FAINT)
-        self.about = f"Current shortcut: {shortcuts.display(spec)}." + (" Activate it to change it; the reset arrow puts the default back." if changed else " Activate it to change it.")
-        self._end(head, c.bbox(words)[3] + px(8), 420)
+        # Second press of the shortcut while ZeroDive is already in front: Stop listening (On) or Minimize (Off).
+        stop_again = getattr(app, "shortcut_again", shortcuts.DEFAULT_AGAIN) == "stop"
+        y2 = self._row(c, c.bbox(words)[3] + px(10), "again", "Stop listening on second press", self._toggle_again,
+                       "On" if stop_again else "Off")
+        consequence = ("Press again to stop listening." if stop_again
+                       else "Press again to minimize to the compact pill. The mic stays on if you are listening.")
+        line = c.create_text(px(14), y2 + px(5), anchor="nw", width=self.wide - px(28), text=consequence,
+                             font=self.fonts["small"], fill=DIM)
+        self.about = (f"Current shortcut: {shortcuts.display(spec)}." + (" Activate it to change it; the reset arrow puts the default back." if changed else " Activate it to change it.")
+                      + f" Second press: {shortcuts.AGAIN['stop' if stop_again else 'minimize']}.")
+        self._end(head, c.bbox(line)[3] + px(8), 420)
+
+    def _toggle_again(self) -> None:
+        """The Shortcuts page toggle: second press stops listening (On) or minimizes to the compact pill (Off)."""
+        self.app.toggle_shortcut_again()
+        if self.page == "hotkey":
+            self.hotkey_page()
 
     def _keys_plate(self, x: int, y: int, w: int, text: str, colour: str, action=None, words: str = "") -> None:
         """The shortcut written large in a wide box. With `action` the whole box is a button (hand cursor, hover, click)."""

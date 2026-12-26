@@ -443,27 +443,23 @@ def test_watch_waits_while_a_speech_clip_is_playing_and_when_core_audio_is_missi
     assert ear.watch() == "" and ear.on is False
 
 
-# --- the close bubble fused to the bar --------------------------------------------------------------
-def test_the_close_button_is_a_bulge_fused_into_the_bars_top_right_corner_with_a_red_cross():
+# --- the close button inside the bar's right end ----------------------------------------------------
+def test_the_close_button_fits_quietly_inside_the_bars_right_end():
+    from zerodive import app as app_module
     app = App.__new__(App)
     app.unit, app.x, app.y, app.wide, app.high = 2.25, 1000, 300, 676, 81
     px = lambda n: round(n * app.unit)
     cx, cy = App._close_at(app)
-    r = px(App.CLOSE_R)
-    # the bubble overlaps the top-right corner of the bar body: the two shapes share one silhouette
-    right, bottom = app.x + app.wide, app.y + app.high
-    assert app.x + px(180) < cx < right and app.y < cy < app.y + px(14)
-    assert cx - r < right - px(12)                       # reaches well into the bar, not a separate island
-    assert cy + r > app.y + px(8) and cy - r < app.y + px(8)       # the bar's top edge crosses the bubble
-    # ... and it protrudes just a little past the top and the right edge, inside the painted top margin
-    assert px(2) <= app.y - (cy - r) <= px(12)           # above the bar
-    assert 0 < (cx + r) - right <= px(6)                 # and a little past its right end
-    assert cy - r >= app.y - px(22)                      # still inside the room the home position leaves above the bar
-    # a square X window fits inside the round bubble
-    assert (px(11) / 2) * 2 ** 0.5 < r
-    # the cross is red; the bubble is the bar's own colour, so only the X shows
-    from zerodive import app as app_module
-    red = app_module.CLOSE_RED.lstrip("#")
+    half = px(App.CLOSE_SIZE) / 2
+    # inside the bar silhouette, centred vertically like the other icons, in the rightmost reserved units
+    assert app.x + app.wide - px(App.CLOSE_RESERVE) < cx - half < cx + half <= app.x + app.wide
+    assert app.y <= cy - half and cy + half <= app.y + app.high
+    assert abs(cy - (app.y + app.high / 2)) <= px(1.5)
+    assert App.CLOSE_RESERVE >= App.CLOSE_SIZE + 8              # the slot leaves room for the plate and a gap
+    # the bar stays one plain pill: no protrusion radius or edge colour is left to paint a bump
+    assert not hasattr(App, "CLOSE_R") and not hasattr(App, "CLOSE_EDGE")
+    # a quiet grey X at rest; soft red on the grey hover plate when pointed at
+    assert app_module.DIM == "#d2d2d2" and app_module.CLOSE_HOVER == "#ffb4b4" and app_module.CLOSE_PLATE == "#6b6b6b"
+    red = app_module.CLOSE_HOVER.lstrip("#")
     rr, gg, bb = (int(red[i:i + 2], 16) for i in (0, 2, 4))
-    assert len(red) == 6 and rr >= 220 and rr > gg * 1.8 and rr > bb * 1.8
-    assert App.CLOSE_EDGE > 0x585858                     # the rim lightens on hover without changing the fill colour
+    assert len(red) == 6 and rr >= 220 and rr > gg * 1.25 and rr > bb * 1.25
