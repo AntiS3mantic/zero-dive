@@ -372,7 +372,8 @@ class Screen:
     def thumb(self, rect: desktop.Rect) -> np.ndarray:
         return self.crop(rect)[0][::3, ::3].astype(np.int16)
 
-    def jpeg(self, rect: desktop.Rect, max_edge: int = 1280, quality: int = 80) -> tuple[str, tuple[int, int], desktop.Rect]:
+    def jpeg(self, rect: desktop.Rect, max_edge: int = 1280, quality: int = 80, ring: tuple[int, int] | None = None) -> tuple[str, tuple[int, int], desktop.Rect]:
+        """`ring`: a place on the screen to put a ring around, in the picture only."""
         from PIL import Image
         img, actual = self.crop(rect, fresh=True)
         self.pointer = desktop.cursor()
@@ -380,6 +381,9 @@ class Screen:
         im = Image.fromarray(img)
         if max(im.size) > max_edge:
             im.thumbnail((max_edge, max_edge), Image.Resampling.BILINEAR)
+        if ring:
+            from .pointing import mark
+            im = mark(im, ((ring[0] - actual[0]) * im.width / (actual[2] - actual[0]), (ring[1] - actual[1]) * im.height / (actual[3] - actual[1])))
         buf = io.BytesIO()
         im.save(buf, "JPEG", quality=quality)
         return base64.b64encode(buf.getvalue()).decode(), im.size, actual

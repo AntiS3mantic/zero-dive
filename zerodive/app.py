@@ -30,6 +30,7 @@ from .overlay import Overlay
 from .panel import Panel
 from .system import MAC, PC, SYSTEM, desktop
 from .timer import spell
+from .pointing import Pointing
 from .voice import chat_wish, means_halt, means_stop, permission, plain, voice_wish
 
 BG, CARD, INK, DIM, HOT, BLUE = "#585858", "#6a6a6a", "#ffffff", "#d2d2d2", "#ffb27a", "#92c7f9"
@@ -1491,6 +1492,8 @@ class App:
         self.agent = Agent(self.model, eyes, Hands(), confirm=self._confirm, ask=self._ask, overlay=overlay,
                            show=lambda s: self.ui.put(lambda: self._add("step", s, None)), say=self._tell)
         self.agent.hands.aside, self.agent.hands.on_bar = self._aside, self._on_bar
+        self.pointing = Pointing(lambda: self.agent.hands.sent, lambda: getattr(self.ear, "last_voice", 0.0))
+        self.agent.pointing = self.pointing.spot
         self.agent.hands.on_pause, self.agent.hands.hold = self._pause, lambda: self.panel.shown or bool(self.typing)
         self.agent.runner.on_timer = self._timer
         self.agent.write_out = self._write_out
@@ -1626,9 +1629,13 @@ class App:
         with (ROOT / "logs" / "speech.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), **entry}, ensure_ascii=False) + "\n")
 
+    pointing = None                                # where the user's mouse is while they speak
+
     def _warm(self) -> None:
         """The user starts to speak: open the connection to the model now, so that it is ready when they finish."""
         self._speech_turn = self.stops
+        if self.pointing:
+            self.pointing.start()
         model = self.model if not self.agent else self.agent.model
         if model and not self.busy:
             threading.Thread(target=model.warm, daemon=True).start()

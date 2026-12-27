@@ -21,6 +21,7 @@ from .result import Miss
 from .runner import RISKY, Denied, Runner, View
 from .script import Action, BadLine, parse, place_named, whole
 from .system import MAC, desktop
+from .pointing import is_small, points, under
 from .voice import means_stop, plain, unfinished
 from . import benchmark, webosu
 
@@ -770,6 +771,7 @@ class Agent:
         self.start = time.perf_counter()
         self.out = Outcome("failed")
         self.exact, self.spoken = exact, spoken or bool(exact)
+        self._spot, self._pointed, self._ringed = None, ("", 0), False
         self._before = list(self.runner.marks), copy.deepcopy(self.runner.allowed), set(self.runner.refused)
         self.log = (ROOT / "logs" / time.strftime("%Y%m%d-%H%M%S.jsonl")).open("a", encoding="utf-8") if self._logs() else None
         self._write(**{"so_far" if self._early else "draft" if exact else "task": task})
@@ -847,6 +849,54 @@ class Agent:
             if self.log:
                 self.log.close()
         return self.out
+
+    # --- what the user points at ----------------------------------------------------------
+    pointing = staticmethod(lambda spoken: None)      # the place of the user's mouse while they spoke
+    _spot: tuple[int, int] | None = None
+    _pointed = "", 0                     # what was there, in words, and how many steps were done then
+    _ringed = False                      # the model has seen it in a picture
+
+    def _find_spot(self, scene: Scene) -> bool:
+        """Does the user point at something in the window in front? Notes the place before ZeroDive moves the mouse itself."""
+        if not points(self.task):
+            return False
+        if not self.out.actions and (self._spot is None or self.exact):
+            self._spot = self.pointing(self.spoken)
+        return bool(self._spot and scene.window and desktop.root_at(*self._spot) == scene.window.hwnd)
+
+    def _pointed_before(self) -> str:
+        """What was there, when steps were done since: the screen may look different now."""
+        words, steps = self._pointed
+        return words if self.out.actions > steps else ""
+
+    def _needs_ring(self, scene: Scene) -> bool:
+        """A picture of the place, when the list cannot tell what is meant."""
+        if self._ringed or self._pointed_before() or not self._find_spot(scene):
+            return False
+        thing = under(scene, self._spot)
+        return not (thing and is_small(thing, scene.window)) or bool(re.search(r"\b(?:look|watch|see|show|colou?r|picture|image|photo|video)", self.task, re.I))
+
+    def _pointer_words(self, scene: Scene) -> str:
+        """For the model: what "this" and "here" mean."""
+        here = self._find_spot(scene)
+        if not self._spot:
+            return ""
+        if before := self._pointed_before():
+            return f"When the user spoke, their mouse pointed at {before}."
+        rule = ('"this", "that", "it" and "here" mean exactly that, unless their words name something else, such as "this page" or "this window". Never take another thing because it is bigger or more likely. '
+                'When they only say "look here" or "watch this", tell in one short sentence what is there.')
+        if not here:
+            window = desktop.root_at(*self._spot)
+            title = desktop.title(window) if window else ""
+            return (f'The user\'s mouse points into another window, "{title[:80]}", not the one in front. When "this" or "here" means something there, write focus with its name and then look, before anything else.'
+                    if title else "")
+        thing = under(scene, self._spot)
+        what = f'{thing.role} "{re.sub(chr(10), " ", thing.name)[:100]}"' if thing else ""
+        ring = " It is in the middle of the magenta ring in the picture; the ring is not on the screen." if self._ringed else ""
+        if not (what or ring):
+            return ""
+        self._pointed = what or "the place in the magenta ring of the earlier picture", self.out.actions
+        return f"The user's mouse points at {f'#{thing.id} {what}' if thing else 'a place that the list does not name'}.{ring} {rule}"
 
     def _begin_task(self) -> None:
         self.todo = []
@@ -1306,7 +1356,7 @@ class Agent:
             # The system is asked first. A screenshot is taken only when that is not enough: the model asked for one or is stuck,
             # the app reports nothing, or the user repeated the request or said it went wrong.
             why = ("asked for or stuck" if want_image else "the user was not content" if self._doubted else "the app reports nothing" if tells_nothing(scene) else
-                   "set to always" if EVERY_STEP else "")
+                   "the user points at something" if self._needs_ring(scene) else "set to always" if EVERY_STEP else "")
             needed = bool(why) and (why != "set to always" or self.drawing or self._pursuing or shows_pictures(scene) or hides(scene))
             image = self._image(scene, bool(why) or bool(self.live))
             if self.live and image:
@@ -1693,7 +1743,11 @@ class Agent:
             return ""
         if not wanted:
             return ""
-        data, size, rect = self.eyes.screen.jpeg(scene.window.rect, 1600)      # small text and small pictures need the detail
+        if not self._pointed_before() and self._find_spot(scene):
+            data, size, rect = self.eyes.screen.jpeg(scene.window.rect, 1600, ring=self._spot)
+            self._ringed = True
+        else:
+            data, size, rect = self.eyes.screen.jpeg(scene.window.rect, 1600)  # small text and small pictures need the detail
         shown = getattr(self.eyes.screen, "shown", None)
         self.runner.view = View(rect, size, self.model.scale, self.model.swap, shown)
         return data
@@ -1932,6 +1986,8 @@ class Agent:
             guidance.append("This request is for you. Do not ignore it.")
         if rules := self.runner.instructions.guidance():
             guidance.append(rules)
+        if pointed := self._pointer_words(scene):
+            guidance.append(pointed)
         if self.out.actions:
             guidance.append("Check the result of the latest step first. If the requested outcome is visible, finish now. Never repeat a completed step.")
         screen = describe(scene, image=image)
