@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import threading
 import time
 
@@ -32,7 +33,8 @@ def parse_combo(combo: str) -> list[int]:
 
 
 class Hands:
-    AFTER_MOVING = 2.0       # the user has let go of the mouse when it has been still for this long
+    AFTER_MOVING = 0.35      # quiet time before we can use the pointer again
+    AFTER_BAR = 2.0
     AFTER_USING = 4.0        # or this long after a click or a key: they may be reading what came up
 
     def __init__(self, watch_user: bool = True):
@@ -51,7 +53,7 @@ class Hands:
         self.on_move = lambda x, y: None  # ZeroDive moved the pointer, not the user
         self._known = desktop.cursor()     # where the pointer is as far as ZeroDive knows; anywhere else, the user moved it
         self._drift, self._drift_at = 0, 0.0
-        self._until = 0.0                # the mouse is the user's until then
+        self._until = self._moving_until = 0.0
         self._own_key, self._tick = 0.0, 0
         self._held, self._click_time = False, 0.0
         self.aside = lambda *points: contextlib.nullcontext()   # moves our own bar out of the way of a click
@@ -119,12 +121,12 @@ class Hands:
                         own = desktop.pid_of(desktop.root_at(*desktop.cursor())) in desktop.OWN_PIDS
                         if not own:
                             self.meddled, self._lost = True, self._lost or self._front
-                    self._touch(self.AFTER_MOVING if own else self.AFTER_USING)
+                    self._touch(self.AFTER_BAR if own else self.AFTER_USING)
                     self._click_time = time.perf_counter()
                 elif self._user_types():
                     own = bool(front) and desktop.pid_of(front) in desktop.OWN_PIDS      # a new request, in our own bar
                     self.meddled = self.meddled or not own
-                    self._touch(self.AFTER_MOVING if own else self.AFTER_USING)
+                    self._touch(self.AFTER_BAR if own else self.AFTER_USING)
                 elif not self._lost and desktop.pid_of(front) not in desktop.OWN_PIDS:
                     self._front = front
                 self._held = held
@@ -145,7 +147,7 @@ class Hands:
         self._drift = far + (self._drift if now - self._drift_at < 0.4 else 0)
         self._drift_at = now
         if self._drift > 12 or self.taken:      # less is a bump against the desk
-            self._touch(self.AFTER_MOVING)
+            self._moving_until = now + self.AFTER_MOVING
 
     def _user_types(self) -> bool:
         tick, before = desktop.last_input(), self._tick
@@ -157,26 +159,32 @@ class Hands:
     @property
     def taken(self) -> bool:
         """The user is using the mouse or keyboard."""
-        return self.hold() or time.perf_counter() < self._until
+        return self.hold() or time.perf_counter() < max(self._until, self._moving_until)
 
     def give_way(self) -> None:
-        """Wait until the user has let go of the mouse. "Stop", Esc and new words still get through."""
-        if not self.taken:
+        """Only a click, typing or an open panel can suspend the task."""
+        if not self.hold() and time.perf_counter() >= self._until:
             return
         start = time.perf_counter()
         self.on_pause(True)
         try:
-            while self.taken:
+            while self.hold() or time.perf_counter() < self._until:
                 self.sleep(0.03)
         finally:
             self.waited += time.perf_counter() - start
             self.on_pause(False)
 
+    def _wait_for_input(self) -> None:
+        """Reserve the cursor at the point of input, without pausing observation."""
+        while self.taken:
+            self.give_way()
+            self.sleep(0.015)
+
     def _yield(self) -> None:
         """Before every click, key and step of the pointer. What was planned may not be right any more after the wait."""
         self.check()
         if self.taken:
-            self.give_way()
+            self._wait_for_input()
             raise Interrupted()
 
     @staticmethod
@@ -208,7 +216,7 @@ class Hands:
     def _still_typing(self) -> None:
         self.check()
         if not self.meddled:
-            self.give_way()              # moving the mouse alone does no harm: go on where it stopped
+            self._wait_for_input()
         if self.meddled:                 # the cursor may be somewhere else now
             raise Interrupted()
         self.on_type()
@@ -267,13 +275,15 @@ class Hands:
                 time.sleep(0.002)
         keys.warp(x, y)
         if far() > 60:
-            raise InputBlocked("the pointer did not move (an administrator window may be in front)")
+            raise InputBlocked("the pointer did not move: a game that turns the view with the mouse holds it (in an aim trainer write aim and the colour of the targets), or an administrator window is in front")
 
-    def glide(self, x: int, y: int, seconds: float = 0.18) -> None:
-        """Move there the way a hand does, so the user can follow the pointer."""
+    def glide(self, x: int, y: int, seconds: float | None = None) -> None:
+        """Move there the way a hand does, so the user can follow the pointer. A short way takes less time than a long one."""
         self._at(x, y)
         self._yield()
         x0, y0 = desktop.cursor()
+        if seconds is None:
+            seconds = min(0.18, 0.06 + math.hypot(x - x0, y - y0) / 6000)
         start = time.perf_counter()
         if max(abs(x - x0), abs(y - y0)) > 40:
             while (part := (time.perf_counter() - start) / seconds) < 1:
@@ -336,6 +346,7 @@ class Hands:
             self._send(self._at(x1, y1), keys.button("left", True, x1, y1))
             end = x1, y1
             try:
+                self.sleep(0.03)         # some programs lose the start of a drag that moves on at once
                 for x2, y2 in (*through, (x2, y2)):
                     x1, y1 = end
                     far = max(abs(x2 - x1), abs(y2 - y1))
@@ -355,7 +366,8 @@ class Hands:
     @contextlib.contextmanager
     def playing(self, x: int, y: int, *names: str):
         """For a game that needs many quick moves and presses. `names`: the keys to press, or none for the mouse button. Esc still stops it."""
-        self._yield()
+        self.check()
+        self.give_way()
         self.sent += 1
         with self.aside((x, y)), self._lock:
             self._known = desktop.cursor()
@@ -438,12 +450,17 @@ class Quick:
     def _event(self, n: int, down: bool):
         return keys.key(self.keys[n], up=not down) if self.keys else keys.button("left", down, *desktop.cursor())
 
-    def move(self, x: int, y: int) -> bool:
-        """False when the user has the mouse; then everything is let go."""
-        h = self.hands
-        h._notice()
-        if h.taken:
+    def available(self) -> bool:
+        """The game holds the input lock, so check the pointer on every frame."""
+        self.hands._notice()
+        if self.hands.taken:
             self.let_go()
+            return False
+        return True
+
+    def move(self, x: int, y: int) -> bool:
+        h = self.hands
+        if not self.available():
             return False
         h._send(h._at(x, y))
         end = time.perf_counter() + 0.003
@@ -451,6 +468,16 @@ class Quick:
             time.sleep(0)
         h._known = desktop.cursor()
         return True
+
+    def turn(self, dx: int, dy: int) -> None:
+        """Turn the view of a game that holds the pointer. Where the pointer is says nothing there, so Esc is what stops it."""
+        self.hands._send(keys.turn(dx, dy))
+
+    def press(self, down: bool) -> None:
+        self.down(0) if down else self.up(0)
+
+    def sleep(self, seconds: float) -> None:
+        self.hands.sleep(seconds)
 
     def down(self, n: int) -> None:
         self.up(n)

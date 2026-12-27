@@ -81,6 +81,27 @@ def voice_wish(text: str) -> tuple[bool | None, str]:
     return wish, re.sub(r"^and\s+", "", left).strip()
 
 
+_YOURS = r"(?:the |your |this |that )?(?:chat|chat ?box|chat window|subtitles?|captions?)(?: (?:window|box|below you|below your bot|under you|below(?: the bot)?|below zero ?dive))?"
+_HIDE = re.compile(rf"(?:{_FILLER} )*(?:(?:hide|turn off|remove|close|put away) {_YOURS}|(?:don't|do not|stop) (?:show|showing)(?: me)? {_YOURS}|turn {_YOURS} off)(?: {_FILLER}| anymore)*")
+_SHOW = re.compile(rf"(?:{_FILLER} )*(?:(?:show|unhide|turn on|bring back)(?: me)? {_YOURS}|turn {_YOURS} on)(?: {_FILLER}| back)*")
+
+
+def chat_wish(text: str) -> bool | None:
+    """"Hide the chat": False, "show me your chat": True, for ZeroDive's own. None for anything else, such as the chat of a program."""
+    wish = None
+    for part in re.split(r"(?<=[.,!?;])\s+", text.strip()):
+        bare = " ".join(re.sub(r"[^\w' ]+", " ", part.replace("\u2019", "'").lower()).split())
+        if re.fullmatch(rf"(?:you know|{_FILLER}|below your bot)?", bare):
+            continue
+        if _HIDE.fullmatch(bare):
+            wish = False
+        elif _SHOW.fullmatch(bare):
+            wish = True
+        else:
+            return None
+    return wish
+
+
 def means_stop(text: str) -> bool:
     """"Okay, stop it. You can stop." is a stop too, but "stop the music" and "don't stop" are not."""
     words = plain(text)

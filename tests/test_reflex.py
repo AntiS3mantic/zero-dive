@@ -73,6 +73,35 @@ def play(monkeypatch):
 
 
 # --- things that are only painted ---------------------------------------------------------------
+
+def test_moving_pointer_allows_observation_but_input_waits(play, monkeypatch):
+    runner = play(lambda: np.zeros((600, 800, 3), np.uint8))
+    waits = []
+    runner.hands.give_way = lambda: waits.append(True)
+    runner.hands.check = lambda: None
+    runner.eyes.whole = lambda hwnd, *limits: [control(1, "button", "Hello")]
+    monkeypatch.setattr(reflex.desktop, "pid_of", lambda hwnd: 7)
+    runner.watch.start()
+    assert runner.look().window.hwnd == 1
+    assert runner.run(parse("read")).status == "ok"
+    assert not waits
+    runner.do_press = lambda action: Result("ok", "pressed")
+    runner.run(parse("press enter"))
+    assert waits == [True]
+
+
+def test_question_observes_current_window_during_drag(play):
+    runner = play(lambda: np.zeros((600, 800, 3), np.uint8))
+    runner.watch.start()
+    runner.answering = runner.hands.meddled = True
+    runner.hands.regain = lambda: pytest.fail("observation waited for the user")
+    runner.hands.give_way = lambda: pytest.fail("observation waited for the user")
+    focus = []
+    runner.hands.go_back_to = focus.append
+    assert runner.look().window.hwnd == 1
+    assert focus == [0]
+
+
 def test_shapes_have_a_colour_and_a_form():
     img = blank()
     disc(img, 200, 100, 32, BLUE)

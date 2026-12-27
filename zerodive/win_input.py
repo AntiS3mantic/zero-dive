@@ -48,8 +48,9 @@ BURST = 16, 0.004                # characters sent at once, and the pause after 
 _EXTENDED = {0x2E, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x26, 0x28, 0x25, 0x27, 0x5B, 0x5D}
 _BUTTONS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}
 
-# Every key but the mouse buttons, Esc (it stops the task), Shift, Ctrl, Alt, Windows and the volume and media keys.
-_TYPED = [k for k in range(0x08, 0xFF) if k not in (0x10, 0x11, 0x12, 0x14, 0x1B, 0x5B, 0x5C) and not 0xA0 <= k <= 0xB7]
+# Every key but the mouse buttons, Esc (it stops the task), Shift, Ctrl, Alt, Windows and the volume and media keys. Also not
+# VK_PACKET (0xE7): our own Unicode text arrives as that key, and Windows can leave it "down" after a program has typed.
+_TYPED = [k for k in range(0x08, 0xFF) if k not in (0x10, 0x11, 0x12, 0x14, 0x1B, 0x5B, 0x5C, 0xE7) and not 0xA0 <= k <= 0xB7]
 
 
 # --- events -------------------------------------------------------------------------------
@@ -63,8 +64,20 @@ def move(x: int, y: int) -> _INPUT:
     return _mouse(0x0001 | 0x8000 | 0x4000, -(-(x - vx) * 65536 // vw), -(-(y - vy) * 65536 // vh))
 
 
+def swapped() -> bool:
+    """The user has set the mouse for the left hand: the right button is the main one."""
+    return bool(win32.user32.GetSystemMetrics(23))
+
+
+def turn(dx: int, dy: int) -> _INPUT:
+    """So many counts of the mouse itself, for a game that turns the view with it."""
+    return _mouse(0x0001, dx, dy)
+
+
 def button(name: str, down: bool, x: int, y: int, count: int = 1) -> _INPUT:
     """Pressed or let go where the pointer is. Windows itself counts double clicks."""
+    if swapped():                    # Windows swaps them once more after us
+        name = {"left": "right", "right": "left"}.get(name, name)
     return _mouse(_BUTTONS[name][0 if down else 1])
 
 
@@ -153,7 +166,7 @@ def esc_down() -> bool:
 
 
 def left_down() -> bool:
-    return bool(win32.user32.GetAsyncKeyState(0x01) & 0x8001)
+    return bool(win32.user32.GetAsyncKeyState(0x02 if swapped() else 0x01) & 0x8001)      # it tells about the real buttons
 
 
 def buttons_down() -> bool:

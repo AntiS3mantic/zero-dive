@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 VERBS = {"open", "focus", "close", "minimize", "maximize", "click", "doubleclick", "rightclick", "type", "press", "scroll", "drag", "turn", "hover", "wait",
          "expect", "mark", "draw", "write", "erase", "undo", "look", "goal", "say", "ask", "ignore", "done",
-         "catch", "hold", "set", "watch", "read", "steer", "think", "arrange", "slide", "pairs", "follow", "rhythm", "files", "show", "todo", "finished"}
+         "catch", "aim", "hold", "set", "watch", "read", "steer", "think", "arrange", "slide", "pairs", "follow", "rhythm", "files", "show", "todo", "finished"}
 ALIASES = {"findfile": "files", "find": "files", "dblclick": "doubleclick", "double_click": "doubleclick", "right_click": "rightclick", "key": "press",
            "hotkey": "press", "launch": "open", "activate": "focus", "screenshot": "look", "answer": "done",
            "finish": "done", "point": "mark", "sketch": "draw", "clear": "erase", "minimise": "minimize", "maximise": "maximize", "quit": "close",
@@ -185,10 +185,20 @@ def _drawing(verb: str, rest: str, raw: str) -> Action:
 _TALKS = re.compile(r'^\s*(?:show|say|done)\s*:?\s*"', re.I)
 
 
+_JOINED = re.compile(r"^(\s*(?:double)?click\s.+?)[\s,;]+(?:and\s+|then\s+)+((?:aim|rhythm)\b.*?)(?:\s+(?:as|on|in) the next line)?[\s.]*$", re.I)
+
+
+def _apart(line: str) -> tuple[str, ...]:
+    """"click 800,252, and aim as the next line" are two."""
+    m = _JOINED.match(line)
+    return (m[1], m[2]) if m and m[1].count('"') % 2 == 0 else (line,)
+
+
 def whole(found):
     """A text for the user may go over several lines, although one was asked for: put them together again. It ends with a quote mark
     before the next action, because a line in the middle can end with one too."""
     text = ""
+    found = (part for line in found for part in _apart(line))
     closed = lambda: re.search(r'(?<!\\)"$', text) and text.count('"') > 1
     for line in found:
         if text:
@@ -245,6 +255,8 @@ def parse(line: str) -> Action | None:
         return Action(verb, words=numbers, raw=raw)
     if verb in ("goal", "ask", "open", "focus"):
         words = tokens[0][1] if len(tokens) == 1 and tokens[0][0] == "str" else rest.strip().strip('"')
+        if verb == "open" and re.match(r'"?[a-z]:\\', rest.strip(), re.I):       # C:\new is a folder, not a line break
+            words = rest.strip().strip('"').replace("\\\\", "\\")
         if not words:
             raise BadLine(f"{verb} needs text")
         return Action(verb, text=str(words), raw=raw)
@@ -282,6 +294,14 @@ def parse(line: str) -> Action | None:
             raise BadLine("catch needs a colour, such as catch red circle 12")
         number = re.search(r"\b(\d+)\b", rest)
         return Action(verb, text=colour_of(m[1]), amount=min(int(number[1]), 100) if number else 0, raw=raw)
+    if verb == "aim":                        # aim | aim cyan 60 | aim track cyan | aim shoot red
+        from .aim import colour_from
+        colour, number = colour_from(rest), re.search(r"\b(\d+)\b", rest)
+        kind = re.search(r"\b(track|shoot)", rest, re.I)
+        around = re.search(r"\baround\b", rest, re.I)
+        if rest.strip() and not (colour or number or kind or around):
+            raise BadLine("aim takes the colour of the targets, or nothing, such as aim cyan or aim")
+        return Action(verb, text=colour, amount=int(number[1]) if number else 0, words=(kind[1].lower() if kind else "auto",) + (("around",) if around else ()), raw=raw)
     if verb == "rhythm":                     # rhythm rings z x | rhythm lanes d f j k | rhythm rings
         from .hands import parse_combo
         words = [w.strip('",').lower() for w in rest.split()]
@@ -374,8 +394,20 @@ def parse(line: str) -> Action | None:
     if verb == "scroll":
         words = [t[1].lower() for t in tokens if t[0] == "word"]
         direction = next((x for x in words if x in ("up", "down", "left", "right")), None)
+        # scroll to "Refunds" | scroll down until link "Refunds": as far as these words
+        n = next((n for n, t in enumerate(tokens) if t[0] == "str" and any(
+            b[0] == "word" and b[1].lower() in ("to", "until") for b in tokens[max(n - 2, 0):n])), None)
+        end = next((x for x in words if x in ("top", "bottom", "end", "start", "beginning")), "")
+        if n is not None or end:
+            far = ("to", str(tokens.pop(n)[1])) if n is not None else ("end",)
+            if far[0] == "end":
+                direction = {"top": "up", "bottom": "down"}.get(end) or direction or ("down" if end == "end" else "up")
+            elif not far[1].strip():
+                raise BadLine('scroll to needs the words to look for, such as scroll to "Refunds"')
+            rest_tokens = [t for t in tokens if t[0] in ("id", "point", "str")]
+            return Action(verb, target=_target(rest_tokens, verb) if rest_tokens else None, text=direction or "", words=far, raw=raw)
         if not direction:
-            raise BadLine("scroll needs up, down, left or right")
+            raise BadLine('scroll needs up, down, left or right, or a place: scroll bottom, scroll to "words"')
         number = next((int(x) for x in words if x.isdigit()), 5)
         rest_tokens = [t for t in tokens if t[0] in ("id", "point", "str")]
         return Action(verb, target=_target(rest_tokens, verb) if rest_tokens else None, text=direction,

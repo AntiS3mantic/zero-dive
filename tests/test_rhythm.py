@@ -11,7 +11,7 @@ from test_goal import control, make  # noqa: F401 - make is a fixture
 from test_reflex import RECT, play  # noqa: F401 - play is a fixture
 from zerodive import hands as hands_module
 from zerodive.hands import Hands, Quick
-from zerodive.rhythm import Lanes, Rings
+from zerodive.rhythm import Lanes, Note, Rings
 from zerodive.script import BadLine, parse
 
 HIGH, WIDE = RECT[3] - RECT[1], RECT[2] - RECT[0]
@@ -72,6 +72,68 @@ def test_it_finds_every_closing_ring():
         assert abs(n.due - due) < 0.035 and abs(n.x - x) < 5 and abs(n.y - y) < 5
 
 
+@pytest.mark.parametrize("fps", [20, 24, 30, 60])
+def test_cold_start_fast_first_circle(fps):
+    eyes = Rings()
+    first = 0.8
+    for k in range(round(first * fps)):
+        t = k / fps
+        img = np.full((HIGH, WIDE, 3), 30, np.uint8)
+        if first - t < 0.41:
+            draw(img, 380, 420, 33, 0, (50, 80, 110))
+            draw(img, 380, 420, 31, 4, (255, 255, 255))
+            draw(img, 380, 420, 33 + (first - t) * 241, 3, (250, 220, 120))
+        notes = eyes.feed(t, img)
+        if notes:
+            assert t <= first - 0.04
+            assert notes[0].due == pytest.approx(first, abs=0.025)
+            assert notes[0].x == pytest.approx(380, abs=3)
+            return
+    pytest.fail("first circle was missed")
+
+
+def test_opening_ring_wins_a_tie_with_the_number_and_rim():
+    sizes = [(32.7,), (32.5,), (32.5, 103.1), (90.5,), (79.1,), (25.4, 66.4), (25.5, 54.7)]
+    rings = [(k / 20, r) for k, frame in enumerate(sizes) for r in frame]
+    speed, _, size = Rings._closing(rings, opening=True)
+    assert speed == pytest.approx(241, abs=3) and size == pytest.approx(55, abs=1)
+
+
+def test_opening_ring_at_24_fps_on_a_60_hz_display():
+    # The frame intervals alternate between two and three display refreshes.
+    rings = [(k / 24, 33 + 240 * (0.61 - round(k * 60 / 24) / 60)) for k in range(7, 13)]
+    speed, at, size = Rings._closing(rings, opening=True)
+    assert at + (size - 33) / speed == pytest.approx(0.61, abs=0.025)
+
+
+def test_static_menu_cannot_stall_the_rhythm_loop(play, monkeypatch):
+    runner = play(lambda: np.zeros((HIGH, WIDE, 3), np.uint8))
+    runner.hands.check = lambda: None
+    runner.eyes.screen.count = 1
+    monkeypatch.setattr(runner, "INTRO", 0.02)
+    monkeypatch.setattr(runner, "BREAK", 0.02)
+    frames = list(runner._frames(RECT, 1, None, lambda: None))
+    assert len(frames) == 1 and runner.over == "the screen stopped updating"
+
+
+def test_projected_slider_stays_inside_visible_crop(play, monkeypatch):
+    runner = play(lambda: None)
+    quick = Pressed(2)
+    eyes = Rings()
+    eyes.radius, eyes.step = 33, 1
+    eyes.feed = lambda t, img: True
+    eyes.ball = lambda t: (480, 500)
+    eyes._pace = lambda: (0, 1200)
+    runner.over = "finished"
+    def frames(area, hwnd, keys, idle):
+        eyes.notes = [Note(480, 460, time.perf_counter(), sure=True)]
+        idle()
+        yield 0.1, None, (100, 50, 900, 565)
+    monkeypatch.setattr(runner, "_frames", frames)
+    runner._play_rings(eyes, quick, RECT, 1)
+    assert quick.at == (480, 514)
+
+
 def slowly(monkeypatch, cost):
     """Learning takes `cost` seconds more for every frame."""
     learn = Rings._learn
@@ -129,6 +191,79 @@ def test_a_known_song_is_played_from_the_first_note():
     assert len(seen(again, lambda t: rings_at(t, RINGS), 3.3)) == len(RINGS)
 
 
+def test_slider_marker_does_not_steal_a_tap_or_return_after_it():
+    eyes = Rings()
+    marker = Note(261, 150, 6.128, seen=[None] * 6, sure=True)
+    target = Note(470, 306, 6.155, seen=[None] * 20, sure=True)
+    fast = Note(473, 309, 6.236, seen=[None] * 6, sure=True)
+    eyes.notes = [marker, target, fast]
+    assert eyes.coming() == [target, fast]
+    target.done = True
+    assert eyes.coming() == [fast]
+
+
+def test_an_opening_spinner_is_not_taken_for_a_note():
+    """Our own pointer draws a circle around the middle while it turns, and the ring of the spinner closes in on it."""
+    notes = [(due + 2.0, x, y) for due, x, y in RINGS]
+
+    def paint(t):
+        img = rings_at(t, notes)
+        if t < 2.3:
+            draw(img, WIDE / 2, HIGH / 2, 0.1 * HIGH, 4, (255, 255, 255))
+            draw(img, WIDE / 2, HIGH / 2, 20 + 95 * (2.3 - t), 3, (250, 250, 250))
+        return img
+    eyes = Rings()
+    found = seen(eyes, paint, 5.3)
+    assert abs(eyes.radius * eyes.step - R) < 4
+    assert [min(notes, key=lambda m: abs(m[0] - n.due))[0] for n in found] == [n[0] for n in notes], [(n.x, n.y, n.due) for n in found]
+
+
+@pytest.mark.parametrize("speed", [250, 700, 1300])
+def test_the_ball_is_followed_away_from_the_burst_of_the_circle(speed):
+    """The circle that was hit flashes and grows around its middle while a quick ball leaves it. Another circle, hit before, still fades."""
+    eyes, x0, y0, hit = Rings(), 200, 300, 1.0
+    eyes.radius, eyes.speed, eyes.step = float(R), 300.0, 1
+    eyes.notes = [Note(200, 210, hit - 0.09, seen=[None] * 20, sure=True, done=True), Note(x0, y0, hit, seen=[None] * 20, sure=True, done=True)]
+    long, off = min(speed * 0.35, 400), []
+    for k in range(-8, int(long / speed * 60)):
+        t = hit + k / 60
+        img = np.full((HIGH, WIDE, 3), 30, np.uint8)
+        x = x0 + max(t - hit, 0) * speed
+        for dx in range(int(max(t - hit, 0) * speed), int(long) + 1, 8):
+            draw(img, x0 + dx, y0, R, 0, (90, 90, 90))
+        for n in eyes.notes:
+            age = t - n.due
+            if 0 < age < 0.25:
+                draw(img, n.x, n.y, R * (1 + 2 * age), 5, (255 - 800 * age,) * 3)
+        draw(img, x, y0, 0.65 * R, 4, (255, 255, 255))
+        draw(img, x, y0, 1.6 * R, 3, (250, 250, 250))
+        g = img.max(axis=2).astype(np.float32)
+        eyes._fresh(t, g)
+        eyes.now = g
+        if k == 0:
+            eyes.hold(t, x0, y0)
+        elif k > 0 and (at := eyes.ball(t)):
+            off.append(np.hypot(at[0] - x, at[1] - y0))
+    assert off and off[-1] < R and np.median(off) < R, off
+
+
+def test_changed_map_can_be_learned_during_recall():
+    eyes = Rings(apart=True)
+    eyes.recall(9.0, 900.0, 0.0)
+    try:
+        for k in range(45):
+            eyes.feed(k / 60, rings_at(k / 60, RINGS[:1]))
+            if eyes.own:
+                break
+        if not eyes.own:
+            eyes.pupil.thread.join(3)
+            eyes.feed(0.75, rings_at(0.75, RINGS[:1]))
+        assert eyes.own and abs(eyes.radius * eyes.step - R) < 4
+        assert eyes.coming()[0].due == pytest.approx(1.2, abs=0.05)
+    finally:
+        eyes.close()
+
+
 def test_a_wrong_memory_of_a_song_is_dropped():
     eyes = Rings()
     eyes.recall(9.0, 900.0, 0.0)
@@ -161,6 +296,9 @@ class Pressed:
 
     def __init__(self, count):
         self.count, self.held, self.log, self.at = count, {}, [], (0, 0)
+
+    def available(self):
+        return True
 
     def move(self, x, y):
         self.at = x - RECT[0], y - RECT[1]
@@ -195,6 +333,39 @@ def test_it_plays_in_real_time(play, monkeypatch, line, kind):  # noqa: F811
         assert np.hypot(x - a, y - b) < R if kind == "rings" else n == a
     assert kind == "lanes" or len({n for _, n, _, _ in quick.log}) == 2          # it takes turns with the two keys
     assert not quick.held
+
+
+@pytest.mark.parametrize("exe, shown_late, heard_late", [("brave.exe", 0.02, 0.008), ("game.exe", 0.0, 0.0)])
+def test_presses_count_on_time_in_a_browser_and_in_a_program(play, monkeypatch, exe, shown_late, heard_late):  # noqa: F811
+    """A browser shows its picture late and hears of a key late. A note must be hit when the game's own clock says so."""
+    notes = [(1.2 + 0.35 * k, 150 + 130 * (k % 5), 160 + 90 * (k % 4)) for k in range(22)]
+    start, hits, shown = time.perf_counter(), {}, {}
+    quick = Pressed(2)
+
+    def down(n):
+        at = time.perf_counter() - start + heard_late
+        k = min(range(len(notes)), key=lambda k: abs(notes[k][0] - at) + np.hypot(quick.at[0] - notes[k][1], quick.at[1] - notes[k][2]))
+        hits.setdefault(k, at)
+        quick.held[n] = 1
+
+    def paint():
+        tick = int((time.perf_counter() - start - shown_late) * 60) / 60      # what the game drew then
+        if tick not in shown:
+            shown.clear()
+            shown[tick] = rings_at(tick, notes, [k for k, at in list(hits.items()) if at <= tick])
+        return shown[tick]
+
+    r = play(paint)
+    monkeypatch.setattr(type(r), "BREAK", 1.0)
+    scene = r.eyes.scene()
+    scene.window.exe = exe
+    quick.down = down
+    r.hands.check = lambda: None
+    r.hands.playing = lambda x, y, *names: contextlib.nullcontext(quick)
+    r.do_rhythm(parse("rhythm rings z x"))
+    off = [hits[k] - notes[k][0] for k in sorted(hits)][-12:]
+    assert len(hits) >= len(notes) - 1
+    assert abs(np.median(off)) < 0.012, off
 
 
 def test_without_a_song_it_says_so(play, monkeypatch):  # noqa: F811

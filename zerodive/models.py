@@ -351,6 +351,11 @@ class Model:
         self.scale, self.swap = saved.get("scale", "1000"), saved.get("swap", False)
         self.calibrated = saved.get("checked") == 2      # an older check used other instructions than a real task
 
+    def apart(self) -> httpx.Client:
+        """Give this copy a connection of its own, for long work beside a task: what ends the task's connection then does not end it too."""
+        self.http = httpx.Client(http2=True, headers=self.http.headers, timeout=httpx.Timeout(180, connect=10))
+        return self.http
+
     def _switches(self, p: Provider, effort: str) -> dict:
         """How this provider wants to hear the thinking effort. Without one: thinking off, where that is possible."""
         if not effort:

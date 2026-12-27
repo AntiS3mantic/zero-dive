@@ -354,6 +354,16 @@ def cursor() -> tuple[int, int]:
     return p.x, p.y
 
 
+class _CURSOR(ctypes.Structure):
+    _fields_ = [("cbSize", w.DWORD), ("flags", w.DWORD), ("handle", w.HANDLE), ("at", w.POINT)]
+
+
+def pointer_hidden() -> bool:
+    """A game that turns the view with the mouse hides the pointer. In its menus it is there again."""
+    info = _CURSOR(cbSize=ctypes.sizeof(_CURSOR))
+    return bool(user32.GetCursorInfo(ctypes.byref(info))) and not info.flags & 1
+
+
 def ask_user(text: str, heading: str = "ZeroDive") -> bool:
     """Yes/No box above every window. ZeroDive sends no input while it is open."""
     return user32.MessageBoxW(None, text, heading, 0x4 | 0x30 | 0x40000 | 0x10000 | 0x100) == 6
@@ -428,9 +438,18 @@ def already_open() -> bool:
     global _only
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.restype = ctypes.c_void_p
-    _only = kernel.CreateMutexW(None, False, "ZeroDive is open")
-    if ctypes.get_last_error() != 183:
-        return False
+    # A quick reopen can race the previous process cleaning up its helpers.
+    # Drop each duplicate handle before retrying or we'd keep the mutex alive.
+    deadline = time.monotonic() + 1.0
+    while True:
+        _only = kernel.CreateMutexW(None, False, "ZeroDive is open")
+        if ctypes.get_last_error() != 183:
+            return False
+        kernel.CloseHandle(ctypes.c_void_p(_only))
+        _only = None
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.04)
     find = ctypes.WinDLL("user32").FindWindowW
     find.restype = ctypes.c_void_p
     window = find("TkTopLevel", "ZeroDive")

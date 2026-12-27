@@ -13,6 +13,16 @@ from zerodive.voice import voice_wish
 KEEP = "Keep playing the game, and on the screen write how can you play this quick"
 
 
+@pytest.mark.parametrize("question", ["I asked, are you listening?", "Yo, are you listening?", "Yo, are you fucking listening?"])
+def test_listening_check_is_local_even_while_busy(app, question):
+    app.ear = SimpleNamespace(on=True)
+    replies = []
+    app._tell = replies.append
+    app.submit(question, spoken=True)
+    assert replies == ["Yes, I'm listening."]
+    assert app.jobs.empty() and not app.agent.hands.reason
+
+
 @pytest.mark.parametrize("said", [KEEP, "Don't stop playing the game. Just write on the screen how you play this fast", "keep going", "What time is it?", "Show me what you did so far"])
 def test_worth_asking(said):
     assert beside(said)

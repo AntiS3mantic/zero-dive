@@ -9,10 +9,11 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .aim import TRAINERS
 from .allow import EVERY_TIME, Allowed, kinds, foreign
 from .files import Downloads, find, size
 from .timer import Timer, spell
-from .eyes import ACTIONABLE, Control, Eyes, Scene, changed_fraction, hides, labels, nearest_dot
+from .eyes import ACTIONABLE, Control, Eyes, Pane, Scene, changed_fraction, hides, labels, nearest_dot, tells_nothing
 from .hands import Hands, InputBlocked, Interrupted
 from .instructions import Instructions
 from .overlay import Drawing, Overlay, edge_point
@@ -20,9 +21,12 @@ from .reflex import Reflex
 from .result import Miss, Result, Unseen
 from .script import THING, Action, Target
 from .system import MAC, SYSTEM, desktop, keys
-from .undo import Field, Steps
+from .undo import BROWSERS, Field, Steps
 from .watch import Surprise, Watch
+from . import webosu
 
+
+STEAM_PAGE = re.compile(r"^steam://(?:(?:open|nav)/[\w/-]+|store/\d+|openurl/https://store\.steampowered\.com/\S*)$", re.I)
 
 # A corner button, and what it may be called.
 _CORNER = {"minimize": ("minimize", "minimise"), "maximize": ("maximize", "maximise", "restore"), "close": ("close",)}
@@ -221,6 +225,7 @@ class Runner(Reflex):
             hands.on_move = overlay.trail
         self.locate = None               # asks the model where something is in the picture of the window
         self.task = ""                   # what the user asked, to catch mix-ups
+        self.answering = False
         self.hurry = False               # a clock is running in a game, so long waits lose it
         self.closed = (0, "")            # the window that was just closed: handle, title
         self.refused: set[str] = set()   # what the user said no to during this task
@@ -234,6 +239,7 @@ class Runner(Reflex):
         self.apps = Apps()
         self.downloads = Downloads()
         self.on_timer = lambda left, what: None      # tells the user what is waited for, and how long that will take
+        self.on_rhythm = lambda **event: None
         self._waited = False             # for a download, and nothing was done since
         self._forever: set[str] = set()  # texts that say a page is loading, and never go away
         self.seen: Scene | None = None   # what the model was shown when it wrote its lines
@@ -242,6 +248,7 @@ class Runner(Reflex):
         self.slow_apps: set[str] = set()
         self._awake: set[int] = set()    # browser windows that already build their control tree
         self.browser: list[str] = []     # program and options that open a web link
+        self._web = 0, 0.0               # the browser window that was in front last, and when
         self._command_ok = False         # the user just approved the command that Enter would run
         self._front_pid = 0              # whose window was in front after the last action
         self.watch = Watch(eyes, hands.sleep)    # notices what comes up by itself
@@ -264,12 +271,12 @@ class Runner(Reflex):
             sent = self.hands.sent
             try:
                 self.hands.check()
-                if action.verb not in ("expect", "wait"):
+                if action.verb not in ("expect", "wait", "read", "files", "watch"):
                     self.hands.give_way()        # the user has the mouse now
-                self.hands.regain()
+                    self.hands.regain()
                 if action.verb not in ("expect", "wait", "close"):
                     self.closed = (0, "")
-                if self.hands.meddled and action.verb not in ("expect", "wait"):
+                if self.hands.meddled and action.verb not in ("expect", "wait", "read", "watch", "files"):
                     raise Interrupted()
                 result = getattr(self, "do_" + action.verb)(action)
             except Interrupted:
@@ -297,13 +304,18 @@ class Runner(Reflex):
 
     def look(self) -> Scene:
         """Fresh scene for the model. Chromium builds its control tree on first request, so give it a moment."""
-        self.hands.give_way()
-        self.hands.regain()
+        # Questions follow the user's current window. Forget any pending
+        # focus restoration so a later action cannot target the old one.
+        if not self.answering:
+            self.hands.regain()
+        elif self.hands.meddled:
+            self.hands.go_back_to(0)
         self.hands.meddled = False
         scene = self.eyes.scene(1.0)
         end = time.perf_counter() + 1.2
         while (scene.window and scene.window.hwnd not in self._awake
                and scene.window.cls.startswith(("Chrome_WidgetWin", "Mozilla"))
+               and not webosu.active(scene)
                and sum(c.role in ACTIONABLE for c in scene.controls) < 12 and time.perf_counter() < end):
             self.hands.sleep(0.12)
             newer = self.eyes.scene(1.0)
@@ -313,8 +325,11 @@ class Runner(Reflex):
         if scene.window:
             self._awake.add(scene.window.hwnd)
         self.seen = scene
+        if scene.window and (scene.window.exe or "").lower() in BROWSERS:
+            self._web = scene.window.hwnd, time.perf_counter()
         self.missed = self.watch.begin(scene)
-        self._add_painted(scene)
+        if not (webosu.active(scene) and webosu.requested(self.task)):
+            self._add_painted(scene)
         self._add_showed(scene)
         self._front_pid = scene.window.pid if scene.window else 0
         return scene
@@ -506,9 +521,55 @@ class Runner(Reflex):
                 x, y = small.center  # snap to the real control
                 return x, y, small, scene
             return x, y, None, scene
-        control, scene = self.find(target)
+        control, scene = self._reach(target)
         x, y = self._clickable(control, scene)
         return x, y, control, scene
+
+    def _reach(self, target: Target) -> tuple[Control, Scene]:
+        """Find a control, and scroll to it when it is there but out of sight: further down the page, or in a part of the window below the screen."""
+        if target.name and target.id is None and target.role != "shape":
+            scene = self.eyes.scene()
+            here = [c for c in self._match_name(scene, target) if c.role != "document" or norm(c.name) == norm(target.name)]     # not a page that has the word in its title
+            if scene.window and scene.readable and not here:
+                found = self._match_name(Scene(scene.window, self._out_of_sight(scene)), target)
+                if len(found) == 1 and found[0].role in ACTIONABLE and found[0].role != "document":
+                    self._wheel_to(found[0], scene)
+        control, scene = self.find(target)
+        for _ in range(3):
+            if self._on_screen(control):
+                break
+            self._wheel_to(control, scene)
+            control, scene = self.find(target)
+        return control, scene
+
+    @staticmethod
+    def _on_screen(c: Control) -> bool:
+        (x, y), (l, t, wide, high) = c.center, desktop.virtual_screen()
+        return l <= x < l + wide and t <= y < t + high
+
+    def _wheel_to(self, control: Control, scene: Scene) -> None:
+        """Turn the wheel until this control is about in the middle of what can be seen."""
+        if not scene.window:
+            return
+        x, y = control.center
+        panes = [p for p in scene.panes if "v" in p.ways and p.rect[0] <= x < p.rect[2]]
+        l, t, r, b = max(panes, key=lambda p: (p.rect[2] - p.rect[0]) * (p.rect[3] - p.rect[1])).rect if panes else scene.window.rect
+        sl, st, wide, high = desktop.virtual_screen()
+        l, t, r, b = max(l, sl), max(t, st), min(r, sl + wide), min(b, st + high)
+        far = y - (t + b) // 2
+        way = "down" if far > 0 else "up"
+        if no := self._no_scroll(way):
+            raise Miss(no.note)
+        steps = max(1, min(round(abs(far) / (100 * desktop.scale())), 60))
+        self._ready()
+        self.hands.scroll((l + r) // 2, (t + b) // 2, 0, -steps if far > 0 else steps)
+        self._come_to_rest((l, t, r, b))
+        end = time.perf_counter() + self.LAG
+        while time.perf_counter() < end:         # Chrome's list is behind its picture
+            now = self._same_control(self.eyes.scene(), control)
+            if now and now.rect != control.rect and self._on_screen(now):
+                return
+            self.hands.sleep(0.04)
 
     def _taskbar(self) -> int:
         """The taskbar, brought up first when it hides itself: that takes the pointer at the edge of the screen."""
@@ -613,7 +674,7 @@ class Runner(Reflex):
         """A point on the control that no other window covers."""
         ours = {scene.window.hwnd, c.hwnd} if scene.window else {c.hwnd}
         l, t, r, b = c.rect
-        cx, cy = c.center
+        cx, cy = (c.role == "link" and hasattr(self.eyes, "spot") and self.eyes.spot(c)) or c.center
         for x, y in ((cx, cy), (l + (r - l) // 4, cy), (r - (r - l) // 4, cy), (cx, t + (b - t) // 4), (cx, b - (b - t) // 4)):
             root = desktop.root_at(x, y)
             if root in ours or (root and desktop.pid_of(root) == desktop.pid_of(c.hwnd)):
@@ -991,7 +1052,16 @@ class Runner(Reflex):
         if self.overlay:
             self.overlay.flash(control.rect if control else (x - 18, y - 18, x + 18, y + 18))
 
+    def _in_training(self) -> bool:
+        """An aim trainer is in front and holds the pointer. Nothing can be clicked there: a click is a shot."""
+        front = desktop.foreground()
+        return bool(front) and desktop.exe_of(desktop.pid_of(front)).lower() in TRAINERS and desktop.pointer_hidden()
+
     def do_click(self, a: Action) -> Result:
+        if self._in_training():
+            if re.search(r"\b(?:exit|quit|leave|back|menu|settings|options|restart|retry|again|next|home|close)\b", a.target.name or "", re.I):
+                return Result("fail", "a training is open and holds the pointer, so no button can be clicked. press Escape first: that brings its menu and the pointer back", look=True)
+            return self.do_aim(Action("aim", words=("auto",), raw="aim"))
         if a.more:
             return self._click_each(a)
         return self._click(a)
@@ -1138,6 +1208,31 @@ class Runner(Reflex):
     def do_rightclick(self, a: Action) -> Result:
         return self._click(a, button="right")
 
+    def _put_cursor(self, control: Control | None, x: int, y: int, scene: Scene) -> Control | None:
+        """Click a field. Returns the other text field that kept the cursor, if the click did not arrive: the list of earlier entries that a
+        browser opens under a field lies over the next one, and takes the click."""
+        for _ in range(2):
+            if control and scene.window:
+                top = desktop.root_at(x, y)
+                if top not in (scene.window.hwnd, control.hwnd) and top in desktop.popups(scene.window):
+                    self.hands.press("esc")
+                    self.hands.sleep(0.05)
+            self.hands.click(x, y)
+            self.hands.sleep(0.05)
+            if not (control and control.key and control.role in ("edit", "combobox", "spinner")):
+                return None
+            end = time.perf_counter() + 0.4
+            while True:
+                at = self.eyes.scene().focused
+                # Some programs report a part of the field, or nothing. Only another field is a reason not to type.
+                inside = at and control.rect[0] <= at.center[0] < control.rect[2] and control.rect[1] <= at.center[1] < control.rect[3]
+                if not at or at.key == control.key or inside or at.role not in ("edit", "combobox", "spinner"):
+                    return None
+                if time.perf_counter() > end:
+                    break
+                self.hands.sleep(0.03)
+        return at
+
     def do_type(self, a: Action) -> Result:
         self._ready()
         self._last_click = None
@@ -1146,9 +1241,8 @@ class Runner(Reflex):
             if control and (reason := self.instructions.blocked_label(control.name)):
                 raise Miss(reason)
             self._flash(control, x, y)
-            if not (control and control.focused):
-                self.hands.click(x, y)
-                self.hands.sleep(0.05)
+            if not (control and control.focused) and (other := self._put_cursor(control, x, y, scene)):
+                return Result("fail", f'nothing typed: the cursor stayed in "{other.name[:40]}" and did not go to "{control.name[:40]}"')
             if control and control.role in ("edit", "combobox", "spinner"):
                 now = self.eyes.scene()
                 field = next((c for c in now.controls if c.key == control.key and c.key), None)
@@ -1281,21 +1375,161 @@ class Runner(Reflex):
         self._last_click = None
         if a.target:
             x, y, _, scene = self._place(a.target)
+            pane = self._pane(scene, a.text, (x, y))
         else:
             scene = self.eyes.scene()
             l, t, r, b = scene.window.rect if scene.window else (0, 0, 800, 600)
             x, y = (l + r) // 2, (t + b) // 2
+            pane = self._pane(scene, a.text)
+            if pane and not (pane.rect[0] <= x < pane.rect[2] and pane.rect[1] <= y < pane.rect[3]):
+                l, t, r, b = pane.rect       # the wheel turns what is under the pointer, and the middle of the window does not scroll
+                x, y = (l + r) // 2, (t + b) // 2
+            elif not pane and a.words:
+                x, y = self._column(scene, a.text) or (x, y)
+        if a.words:
+            return self._scroll_far(a, x, y, scene, pane)
         self.hands.move(x, y)
         self.hands.sleep(0.03)
         picture = self._picture(scene)
         n = a.amount
         dx, dy = {"up": (0, n), "down": (0, -n), "left": (-n, 0), "right": (n, 0)}[a.text]
         result = self._react(scene, picture, lambda: self.hands.scroll(x, y, dx, dy))
+        if result.status == "fail" and not a.target and not pane and (spot := self._column(scene, a.text)):
+            x, y = spot                  # nothing scrolls in the middle, but there is more of something at the side
+            result = self._react(scene, picture, lambda: self.hands.scroll(x, y, dx, dy))
         if result.status == "weak":
             return Result("ok", "scrolled")
         if result.status == "fail":
+            if self._at_end(pane, a.text):
+                return Result("fail", f"nothing moved: it cannot go further {a.text}")
             return Result("fail", f"nothing moved; probably at the end, or not scrollable {a.text}")
         return result
+
+    @staticmethod
+    def _pane(scene: Scene, way: str, at: tuple[int, int] | None = None) -> Pane | None:
+        """The largest part of the window that scrolls that way, or the smallest one around a point."""
+        size = lambda p: (p.rect[2] - p.rect[0]) * (p.rect[3] - p.rect[1])
+        panes = [p for p in scene.panes if ("h" if way in ("left", "right") else "v") in p.ways]
+        if at:
+            return min((p for p in panes if p.rect[0] <= at[0] < p.rect[2] and p.rect[1] <= at[1] < p.rect[3]), key=size, default=None)
+        return max(panes, key=size, default=None)
+
+    @staticmethod
+    def _at_end(pane: Pane | None, way: str) -> bool | None:
+        """None: the program does not tell."""
+        far = None if not pane else pane.across if way in ("left", "right") else pane.down
+        if far is None or far < 0:
+            return None
+        return far <= 0.1 if way in ("up", "left") else far >= 99.9
+
+    @staticmethod
+    def _says(controls, words: str) -> list[Control]:
+        """The controls with these words, without the large ones around them."""
+        want = re.compile(rf"(?<!\w){re.escape(norm(words))}(?!\w)")
+        return [c for c in controls if c.role not in ("document", "group", "custom", "list", "table", "grid", "tree") and want.search(norm(c.name))]
+
+    def _in_view(self, controls, words: str, area) -> list[Control]:
+        """Those of which enough can be seen in the area, the smallest first."""
+        out = [c for c in self._says(controls, words) if min(c.rect[2], area[2]) > max(c.rect[0], area[0])
+               and min(c.rect[3], area[3]) - max(c.rect[1], area[1]) >= min(c.rect[3] - c.rect[1], 24)]
+        return sorted(out, key=lambda c: (c.rect[2] - c.rect[0]) * (c.rect[3] - c.rect[1]))
+
+    def _out_of_sight(self, scene: Scene) -> list[Control]:
+        """Many programs, browsers too, also tell where the things are that one would have to scroll to. A Mac does not."""
+        if MAC or not scene.window:
+            return []
+        return [c for c in self.eyes.whole(scene.window.hwnd) if c.name and c.rect[3] - c.rect[1] > 1 and c.rect[2] - c.rect[0] > 1]
+
+    def _column(self, scene: Scene, way: str) -> tuple[int, int] | None:
+        """Where the wheel has to turn when no part of the window says that it scrolls: over what goes on outside the window."""
+        if way not in ("up", "down") or not scene.window:
+            return None
+        l, t, r, b = scene.window.rect
+        beyond = sorted((c.rect[0] + c.rect[2]) // 2 for c in self._out_of_sight(scene) if (c.rect[3] < t if way == "up" else c.rect[1] > b))
+        x = beyond[len(beyond) // 2] if beyond else l
+        return (x, (t + b) // 2) if l < x < r else None
+
+    def _far_off(self, words: str, scene: Scene, area, way: str) -> tuple[int, int] | None:
+        """How many pixels further down the words are (up: less than 0), and in the middle of which column."""
+        middle = (area[1] + area[3]) // 2
+        found = [((c.rect[1] + c.rect[3]) // 2 - middle, (c.rect[0] + c.rect[2]) // 2) for c in self._says(self._out_of_sight(scene), words)]
+        found = [(far, x) for far, x in found if area[0] <= x < area[2] and (not way or (far < 0) == (way == "up"))]
+        return min(found, key=lambda f: abs(f[0]), default=None)
+
+    FAR = 25                 # seconds: some pages never end
+
+    def _scroll_far(self, a: Action, x: int, y: int, scene: Scene, pane: Pane | None) -> Result:
+        """Scroll until some words are in view or to the end, and look after each step, without asking the model."""
+        words = a.words[1] if a.words[0] == "to" else ""
+        area = pane.rect if pane else scene.window.rect if scene.window else (0, 0, 800, 600)
+        if words and (see := self._in_view(scene.controls, words, area)):
+            return Result("ok", f'{see[0].role} "{see[0].name[:60]}" is already in view')
+        if words and tells_nothing(scene):
+            return Result("fail", "this window does not tell its words, so they cannot be looked for. Scroll some steps and look at the picture")
+        flat = a.text in ("left", "right")
+        notch = 100 * desktop.scale()
+        off = self._far_off(words, scene, area, a.text) if words and not flat else None
+        if off and not a.target:
+            x = off[1]                       # what has to move is the column that the words are in
+        page = max(1, min(round(0.7 * (area[2] - area[0] if flat else area[3] - area[1]) / notch), 12))     # a part of the last view stays in sight
+        end, moved, still = time.perf_counter() + self.FAR, False, 0
+        while time.perf_counter() < end:
+            way = a.text or ("up" if off and off[0] < 0 else "down")
+            if no := self._no_scroll(way):
+                return no
+            steps = max(1, min(round(abs(off[0]) / notch), 60)) if off else page if words else 4 * page
+            dx, dy = {"up": (0, steps), "down": (0, -steps), "left": (-steps, 0), "right": (steps, 0)}[way]
+            edge = {"up": "top", "down": "bottom"}.get(way, f"{way} end")
+            self._ready()
+            before, was = self.eyes.screen.thumb(area), pane
+            self.hands.scroll(x, y, dx, dy)
+            now = self._come_to_rest(area)
+            scene, see = self._after_scroll(words, area)
+            if see:
+                return Result("ok", f'{see[0].role} "{see[0].name[:60]}" is in view now')
+            pane = self._pane(scene, way, (x, y))
+            went = changed_fraction(before, now) > 0.002 or bool(was and pane) and (was.down, was.across) != (pane.down, pane.across)
+            moved, still = moved or went, 0 if went else still + 1
+            if off:
+                off = self._far_off(words, scene, area, a.text)
+            if self._at_end(pane, way):
+                self.hands.sleep(self.LAG)       # a page may load more when it gets there
+                pane = self._pane(self.eyes.scene(), way, (x, y))
+                if self._at_end(pane, way):
+                    break
+            elif still > 1:
+                break
+        else:
+            return Result("fail", f"scrolled {way} for {self.FAR} seconds, and " + (f'"{words[:60]}" did not come' if words else "there is still more"))
+        if words:
+            return Result("fail", f'"{words[:60]}" did not come into view on the way {way}, and that is the {edge}')
+        if not moved and not self._at_end(pane, way):
+            return Result("fail", f"nothing moved; probably at the end, or not scrollable {way}")
+        return Result("ok", f"at the {edge} now" if moved else f"it was at the {edge} already")
+
+    LAG = 0.6                # seconds that Chrome's list of controls may be behind its picture after scrolling
+
+    def _after_scroll(self, words: str, area) -> tuple[Scene, list[Control]]:
+        """The scene, and the words if they are in view. Going on too early would scroll past them."""
+        start = time.perf_counter()
+        while True:
+            scene = self.eyes.scene()
+            see = self._in_view(scene.controls, words, area) if words else []
+            slow = bool(scene.window) and scene.window.cls.startswith("Chrome")
+            if see or not words or time.perf_counter() - start > (self.LAG if slow else 0.1):
+                return scene, see
+            self.hands.sleep(0.04)
+
+    def _come_to_rest(self, area) -> np.ndarray:
+        """Browsers scroll smoothly: wait until that is over, but not for a video."""
+        end, last, calm = time.perf_counter() + 0.8, self.eyes.screen.thumb(area), 0
+        while True:
+            self.hands.sleep(0.04)
+            now = self.eyes.screen.thumb(area)
+            calm = calm + 1 if changed_fraction(last, now) < 0.002 else 0
+            if calm > 2 or time.perf_counter() > end:
+                return now
+            last = now
 
     def do_drag(self, a: Action) -> Result:
         self._ready()
@@ -1693,17 +1927,31 @@ class Runner(Reflex):
 
     def _close(self, win: desktop.Window) -> Result:
         desktop.activate(win.hwnd)
+        browser = win.exe.lower() in BROWSERS
+        if browser:
+            self._many_tabs(win)
         before, mine = self.eyes.screen.thumb(desktop.frame_rect(win.hwnd)), self._windows_of(win.pid)
         if not self._press_corner(win.hwnd, "close"):
             desktop.ask_close(win.hwnd)    # it has no X that can be clicked
         gone = lambda: not desktop.shown(win.hwnd)
         if self._settle(lambda: gone() or self._asks(win, before, mine), 3) and gone():
             self.closed = (win.hwnd, win.title)
-            return Result("ok", f'closed "{win.title[:60]}"')
+            return Result("ok", f'closed "{win.title[:60]}"' + (f". If that was wrong, {'cmd' if MAC else 'ctrl'}+shift+t in this browser brings it back with all its tabs" if browser else ""))
         if not self._windows_of(win.pid) - mine:
             desktop.activate(win.hwnd)
         return Result("fail", f'"{win.title[:60]}" is not closed yet. It probably asks something first, such as whether to save. Read the question on the new screen: '
                               "if the user has said what they want, click that button by its words; if not, ask the user", look=True)
+
+    def _many_tabs(self, win: desktop.Window) -> None:
+        """Nobody should lose twenty tabs to a sentence that was misunderstood. "Close Brave" and "close this window" are clear enough."""
+        from .agent import simple_command
+        said = simple_command(self.task)
+        if said and said[0] == "close" and (said[1] == "this" or (named := self.window(said[1])) and named.hwnd == win.hwnd):
+            return
+        top = win.rect[1]
+        tabs = sum(c.role == "tab" and c.rect[1] < top + 90 for c in self.eyes.scene(1.0).controls)
+        if tabs >= 4:
+            self._ask(f'ZeroDive wants to close the whole window "{win.title[:60]}"\nwith its {tabs} tabs', f'the user refused to close "{win.title[:60]}"')
 
     def do_undo(self, _a: Action) -> Result:
         self._last_click = None
@@ -1778,7 +2026,48 @@ class Runner(Reflex):
             return Result("ok", f'closed the tab "{tab.name[:60]}"', proves=True)
         return Result("fail", f'the tab "{tab.name[:60]}" is still there; it may be asking something')
 
+    def _in_use(self) -> desktop.Window | None:
+        """The browser window that is in front, or was a moment ago in this task."""
+        found = desktop.windows()
+        front = next((x for x in found if x.hwnd == desktop.foreground()), None)
+        if front and (front.exe or "").lower() in BROWSERS:
+            return front
+        hwnd, seen = self._web
+        return next((x for x in found if x.hwnd == hwnd), None) if time.perf_counter() - seen < 600 else None
+
+    def _open_here(self, window: desktop.Window, url: str) -> Result | None:
+        """Open a page in a new tab of this very window: started by its name, a browser may take another window or profile. None if that is not possible."""
+        if not desktop.activate(window.hwnd, 1.5):
+            return None
+        self.hands.press("cmd+t" if MAC else "ctrl+t")
+        end = time.perf_counter() + 2
+        while True:
+            self.hands.sleep(0.05)
+            scene = self.eyes.scene()
+            f = scene.focused
+            if scene.window and scene.window.hwnd == window.hwnd and f and f.role in ("edit", "combobox") and f.rect[1] < window.rect[1] + 200 and "://" not in f.value:
+                break                                # the address bar of the new tab
+            if time.perf_counter() > end:
+                return None                          # a web app in a window without tabs
+        old = desktop.title(window.hwnd)
+        if not self.hands.insert(url):
+            self.hands.type(url)
+        self.hands.press("delete")                   # what the browser would add to it from an earlier visit
+        self.hands.press("enter")
+        title, still, end = old, time.perf_counter(), time.perf_counter() + 12
+        while time.perf_counter() < end:
+            self.hands.sleep(0.05)
+            now = desktop.title(window.hwnd)
+            if now != title:
+                title, still = now, time.perf_counter()
+            elif title != old and time.perf_counter() - still > 0.4:
+                return Result("ok", f'opened in a new tab of the same browser: "{title[:80]}"')
+        return Result("weak", "opened in a new tab, but the page has not shown its title yet", after="list")
+
     def _open_url(self, url: str) -> Result:
+        window = self._in_use()
+        if window and (done := self._open_here(window, url)):
+            return done
         self.browser = self.browser or [desktop.browser()]
         if not self.browser[0]:
             return Result("fail", "no web browser is installed")
@@ -1802,6 +2091,28 @@ class Runner(Reflex):
                     return Result("ok", f'browser in front: "{title[:80]}"')
         return Result("fail", "the browser did not show the page")
 
+    def _open_steam(self, link: str) -> Result:
+        """Steam's own pages. Links that start a game, or do anything else in it, are not opened."""
+        if not STEAM_PAGE.match(link):
+            return Result("fail", 'only Steam\'s own pages can be opened like this, such as steam://open/library or '
+                                  'steam://openurl/https://store.steampowered.com/search/?term=name. For anything else use its window')
+        def steam():
+            return next((x for x in desktop.windows() if x.exe.lower().startswith("steam") and x.title), None)
+        try:
+            desktop.open_path(link)
+        except OSError:
+            return Result("fail", "Steam is not installed")
+        end = time.perf_counter() + 20           # it may have to start first
+        while time.perf_counter() < end:
+            self.hands.sleep(0.1)
+            window = steam()
+            if window:
+                self.hands.sleep(0.8)            # the page changes a moment after the window comes up
+                window = steam() or window
+                if desktop.activate(window.hwnd, 1.5):
+                    return Result("ok", f'"{window.title[:60]}" is in front', look=True)
+        return Result("fail", "Steam did not come to the front")
+
     def do_open(self, a: Action) -> Result:
         what = a.text.strip()
         before = {x.hwnd for x in desktop.windows()}
@@ -1811,6 +2122,8 @@ class Runner(Reflex):
         if re.match(r"^https?://\S+$", what, re.I) or re.match(
                 r"^[\w-]+(\.[\w-]+)*\.(com|org|net|io|dev|ai|in|co|gov|edu|app|uk|me|tv)(/\S*)?$", what, re.I):
             return self._open_url(what if "://" in what else "https://" + what)
+        if re.match(r"^steam:", what, re.I):
+            return self._open_steam(what)
         if desktop.is_settings_page(what):
             desktop.open_path(what)
         elif desktop.is_path(path):
@@ -1824,6 +2137,9 @@ class Runner(Reflex):
             if not found:
                 return Result("fail", f'no installed app is called "{what}"')
             wanted = norm(found[0])
+            old = self.window_of(what) if not re.search(r"\b(?:new|another|second|fresh)\b", self.task, re.I) else None
+            if old and old.exe.lower() in BROWSERS and desktop.activate(old.hwnd, 1.5):        # with the tabs they have; starting it again would only add an empty window
+                return Result("ok", f'"{desktop.title(old.hwnd)[:60]}" is in front. It was already open')
             desktop.open_app(found[1])
 
         end = time.perf_counter() + 10
@@ -1847,7 +2163,11 @@ class Runner(Reflex):
                 if not desktop.activate(pick.hwnd, 1.5):
                     return Result("fail", f'"{pick.title[:60]}" opened, but {SYSTEM} kept it in the background')
                 self._until(lambda s: bool(s.controls), 3, "", "")
-                return Result("ok", f'"{desktop.title(pick.hwnd)[:60]}" is in front')
+                title = desktop.title(pick.hwnd)
+                if not title and time.perf_counter() < end:      # only a splash, and it is gone: its real window comes next
+                    before.add(pick.hwnd)
+                    continue
+                return Result("ok", f'"{title[:60]}" is in front' if title else f'started "{what}", but its window is still loading. Look before the next step')
         return Result("fail", f'started "{what}", but no window appeared')
 
 

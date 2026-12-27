@@ -53,12 +53,22 @@ class Control:
 
 
 @dataclass
+class Pane:
+    """A part of the window that scrolls. How far it is, in percent; None: not that way, or not known."""
+    rect: desktop.Rect
+    down: float | None = None
+    across: float | None = None
+    ways: str = "vh"         # v: up and down, h: left and right
+
+
+@dataclass
 class Scene:
     window: desktop.Window | None
     controls: list[Control] = field(default_factory=list)
     truncated: bool = False
     readable: bool = True    # False when the app did not answer in time
     taken: float = 0.0
+    panes: list[Pane] = field(default_factory=list)
 
     def by_id(self, cid: int) -> Control | None:
         return self.controls[cid - 1] if 0 < cid <= len(self.controls) else None
@@ -121,7 +131,7 @@ def labels(controls: list[Control]) -> dict[int, str]:
 
 
 # --- reader process ---------------------------------------------------------------------------
-_PROPS = (30000, 30001, 30003, 30005, 30008, 30010, 30011, 30019, 30022, 30045, 30047, 30050, 30070, 30079, 30086)
+_PROPS = (30000, 30001, 30003, 30005, 30008, 30010, 30011, 30019, 30022, 30045, 30047, 30050, 30053, 30055, 30057, 30058, 30070, 30079, 30086)
 
 
 def _reader(conn) -> None:
@@ -160,6 +170,10 @@ def _reader(conn) -> None:
             r = el.CachedBoundingRectangle
             if not whole and (r.right - r.left < 2 or r.bottom - r.top < 2 or el.CachedIsOffscreen):
                 continue
+            ways = ("v" if get(el, 30058) is True else "") + ("h" if get(el, 30057) is True else "")
+            if ways and not whole:
+                out.append(dict(role="pane", rect=(r.left, r.top, r.right, r.bottom), hwnd=hwnd, ways=ways,
+                                down=get(el, 30055) if "v" in ways else None, across=get(el, 30053) if "h" in ways else None))
             role = ROLES.get(el.CachedControlType, "")
             if not role:
                 continue
@@ -178,11 +192,32 @@ def _reader(conn) -> None:
                             key=tuple(get(el, 30000, ()) or ()), hwnd=hwnd))
         return False
 
+    def inside(key: tuple, spots: list) -> tuple | None:
+        """The first of these points where this very control lies, or something in it."""
+        up = uia.ControlViewWalker
+        for x, y in spots:
+            try:
+                uia.ElementFromPoint(U.tagPOINT(x, y))      # Chrome first guesses by the boxes, and has looked it up a moment later
+                time.sleep(0.03)
+                el = uia.ElementFromPoint(U.tagPOINT(x, y))
+                for _ in range(6):
+                    if not el:
+                        break
+                    if tuple(el.GetRuntimeId() or ()) == key:
+                        return x, y
+                    el = up.GetParentElement(el)
+            except Exception:
+                continue
+        return None
+
     while True:
         try:
             token, hwnds, limit, _ = conn.recv()
         except (EOFError, OSError):
             return
+        if isinstance(limit, tuple):             # not a list of controls, but where one of them can be clicked
+            conn.send((token, inside(*limit), False, True))
+            continue
         out: list = []
         truncated, ok = False, True
         for i, hwnd in enumerate(hwnds):
@@ -420,6 +455,23 @@ def changed_fraction(a: np.ndarray, b: np.ndarray) -> float:
     return float((np.abs(a - b).max(axis=2) > 24).mean())
 
 
+def words_of(controls: list[Control]) -> str:
+    """The words of a window, a line for each row."""
+    rows: list[tuple[int, int, list[str]]] = []
+    for c in controls:
+        if not c.name or c.role in ("document", "group", "table", "grid", "tabs", "list") and len(c.name) > 60:
+            continue
+        words, top = re.sub(r"\s+", " ", c.name + (f" = {c.value}" if c.value and c.value != c.name and c.role != "link" else "")), (c.rect[1] + c.rect[3]) // 2
+        if rows and abs(rows[-1][0] - top) < 6 and c.rect[3] > c.rect[1]:
+            if words not in rows[-1][2] or c.rect[0] > rows[-1][1] + 3:
+                rows[-1][2].append(words)
+            rows[-1] = (rows[-1][0], max(rows[-1][1], c.rect[0]), rows[-1][2])
+        else:
+            rows.append((top, c.rect[0], [words]))
+    lines = [" | ".join(r[2]) for r in rows]
+    return "\n".join(x for n, x in enumerate(lines) if not n or x != lines[n - 1])
+
+
 class Eyes:
     def __init__(self):
         self.screen = Screen()
@@ -428,10 +480,21 @@ class Eyes:
     def close(self) -> None:
         self.reader.close()
 
-    def whole(self, hwnd: int) -> list[Control]:
+    def spot(self, c: Control) -> tuple[int, int] | None:
+        """Where a link can be clicked. One that goes on in the next line has a box around both lines, and in the middle of that lies something else."""
+        l, t, r, b = c.rect
+        if MAC or not c.key or b - t < 24:
+            return None
+        ends = [c.center, (r - 6, t + 8), (l + 6, b - 8)]       # the end of its first line, the beginning of its last
+        grid = [(l + (r - l) * x // 8, t + (b - t) * y // 6) for y in (1, 3, 5) for x in (1, 3, 5, 7)]
+        got = self.reader.read([], 1.5, (c.key, ends + grid))
+        return got[0] if got else None
+
+    def whole(self, hwnd: int, most: int = 6000, patience: float = 4.0) -> list[Control]:
         """Everything in the window with a name, also what is scrolled out of sight. A Mac tells only about what is in sight."""
-        got = self.reader.read([hwnd], 4.0, 6000 if MAC else -6000)
-        return [Control(id=n, **c) for n, c in enumerate(got[0], 1)] if got else []
+        got = self.reader.read([hwnd], patience, most if MAC else -most)
+        self.cut = bool(got and got[1])      # there is more than `most`
+        return [Control(id=n, **c) for n, c in enumerate((c for c in got[0] if c["role"] != "pane"), 1)] if got else []
 
     def scene(self, timeout: float = 0.6, hwnd: int = 0) -> Scene:
         """The window in front, or the given one."""
@@ -449,6 +512,7 @@ class Eyes:
         raw, truncated, ok = got
         l, t, r, b = win.rect
         controls: list[Control] = []
+        panes: list[Pane] = []
         for c in raw:
             cl, ct, cr, cb = c["rect"]
             if c["hwnd"] == hwnd:  # clip to the window; drop what is scrolled out of sight
@@ -456,5 +520,9 @@ class Eyes:
                 if cr - cl < 3 or cb - ct < 3:
                     continue
                 c["rect"] = (cl, ct, cr, cb)
+            if c["role"] == "pane":      # not for the model's list
+                if c["hwnd"] == hwnd:
+                    panes.append(Pane(c["rect"], c["down"], c["across"], c["ways"]))
+                continue
             controls.append(Control(id=len(controls) + 1, **c))
-        return Scene(win, controls, truncated, ok, now)
+        return Scene(win, controls, truncated, ok, now, panes)
