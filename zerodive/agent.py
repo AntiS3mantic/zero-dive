@@ -144,6 +144,7 @@ look
 - When a page gives you one task after the other, do each one as its text says, and only what it says; when the page is gone, its task is over.
 - When you cannot know what a click will bring, write look after it, not wait or expect with words you made up.
 - End with an expect that proves the task worked, then done. Expect the real outcome, not a side effect, and only text you are sure of: never work out a long number yourself, read it from the next screen.
+- A total, a duration, a count or a difference that you have to work out from several entries: never type it from a glance. Write think "what has to be worked out" and nothing after it, and type the result in your next reply. Go through every entry, and keep to what the field includes and leaves out.
 - Do what the user said to the letter: every date, name, number, format and "only" or "not" in it counts. Before the click that finishes something (export, save, send), see on the list that each of them is set as they said; what the page has set by itself is often something else. So write an expect with the exact value (the first date, the recipient, the amount) between opening such a dialog and that last click; when you cannot know the value, end your reply with read there and judge what it says.
 - For an export or a download, write wait download after the last click. When the list says a file has arrived, it is there: never export it a second time, and do not open the browser's downloads to check.
 - Something still runs (an upload, an installation, a timer before a button works)? Write wait finish as the last line, then go on with the task from the screen you get. Never write done while the thing that was asked for is still running, and never tell the user to wait for it.
@@ -407,6 +408,7 @@ def spoken(answer: str) -> str:
 
 
 _FINISHES = re.compile(r'click|press "?(?:enter|return|esc|escape)\b|type .*\\n"$', re.I)      # a step in Blender ends with these; not in the middle of one
+_SAVES = re.compile(r"(?:save|submit|send|apply|finish|confirm|book|register|sign up|place order)\b", re.I)       # a button that ends a form
 _CALLED = re.compile(r"\bzero[\s-]?dr?ive\b", re.I)        # its name, also as the speech service sometimes writes it
 _DIRECT = re.compile(r"^(?:open|launch|close|click|double[- ]?click|right[- ]?click|press|scroll|navigate|select|hover|drag|undo|switch|stop|quit|"
                      r"minimi[sz]e|maximi[sz]e|go to|go back|move|copy|cut|save|rename|download|upload|export|import|install|find|sort|filter|"
@@ -1058,6 +1060,7 @@ class Agent:
         uncertain = UnconfirmedClicks()
         stale_replies = moved = 0     # replies in a row that came too late: for another window, for a changed picture
         performed: set[str] = set()
+        filled = 0                    # fields since the form was last compared with what they should say
         settle = False                # wait until the window stands still before the next step
         checked = asked = False       # it was reminded of the goal and has done nothing since; it was told to decide for itself
         while turns < (self.MAX_TURNS_GOAL if self._pursuing else self.MAX_TURNS):
@@ -1360,6 +1363,14 @@ class Agent:
                         self._write(ask=action.text, answer=answer)
                         acted, checked = True, False
                         break
+                    if action.verb == "click" and filled >= 3 and self._ends_form(action, scene) and (form := self.runner.form()):
+                        # Many fields at one go: one that was skipped or misread is easier to put right now than after it was saved.
+                        filled, deep = 0, True
+                        note = (f"Held back for one check: {action.raw[:120]}. This is what the whole form holds now:\n{form}\n"
+                                "Compare every field with the task and with what you read: each one that should be ticked or filled, and none that should not. "
+                                "Work out every total or duration once more from the single entries. Put right what is wrong, then click it again. If all is right, only click it")
+                        self._write(checked_form=form)
+                        break
                     acted = True
                     try:
                         result = self._do(action)
@@ -1378,6 +1389,7 @@ class Agent:
                         uncertain.record(scene, point, result.status)
                         if result.go_on:
                             performed.add(action.verb)
+                            filled += action.verb in ("type", "set")
                         # The runner itself saw the window open or close. One click that the screen answered is enough for a one-click task.
                         one = action.verb in ONE_STEP and result.status == "ok" and self.out.actions == 1 and not self._pursuing
                         proven = (result.proves or one) and not rules.multiple
@@ -1448,6 +1460,14 @@ class Agent:
                 self.out.answer = "I could not do this. Last problem: " + (note or (self.out.history or ["no usable reply"])[-1])
                 return
         self.out.answer = f"I stopped after {turns} rounds without finishing."
+
+    @staticmethod
+    def _ends_form(action: Action, scene: Scene) -> bool:
+        target = action.target
+        if not target or action.more:
+            return False
+        control = scene.by_id(target.id) if target.id else None
+        return bool(_SAVES.match(control.name if control else target.name or ""))
 
     def _spots(self, action: Action, scene: Scene) -> list | None:
         """The places on the screen this action is about, as the model saw them. None when it names no place, such as press enter.

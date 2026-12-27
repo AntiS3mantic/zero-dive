@@ -879,6 +879,10 @@ class Runner(Reflex):
             return self._click(action, button, count, False)       # the page began to load just now, and what was to be clicked is still the old one
         picture = self._picture(scene, (x, y))
         result = self._react(scene, picture, lambda: self.hands.click(x, y, button, count))
+        if button == "left" and count == 1 and result.status in ("ok", "weak") and (now := self._unticked(control, scene)):
+            if again and now.rect != control.rect:       # the page was still moving, so the click went somewhere else
+                return self._click(action, button, count, False)
+            return Result("fail", f'{now.role} "{now.name[:50]}" is still {"off" if now.role == "checkbox" and "on" not in now.state.split() else "as it was"}, though {result.note}')
         if result.status == "fail" and control and control.role in TEXT_FIELDS and control.focused:
             result = Result("ok", "it already had focus")
         self._last_click = spot if result.status == "fail" else None
@@ -894,6 +898,33 @@ class Runner(Reflex):
             # Clicking a game board or a typing area often only gives it the cursor.
             return Result("weak", "clicked; nothing visible changed, but it may have the cursor now")
         return result
+
+    def _unticked(self, control: Control | None, before: Scene) -> Control | None:
+        """The checkbox or radio button, if it is still as it was before the click. That something else on the page changed proves nothing."""
+        if not control or control.role not in ("checkbox", "radio") or not control.state or control.role == "radio" and "selected" in control.state:
+            return None
+        end = time.perf_counter() + self.REACT
+        while True:
+            scene = self.eyes.scene()
+            now = self._same_control(scene, control)
+            if not now or now.state != control.state or not scene.window or not before.window or scene.window.hwnd != before.window.hwnd:
+                return None
+            if time.perf_counter() > end:
+                return now
+            self.hands.sleep(0.03)
+
+    def form(self, most: int = 120) -> str:
+        """Every field of the window with what it holds now, also those scrolled out of sight."""
+        window = desktop.foreground()
+        controls = self.eyes.whole(window) if window else []
+        beside, out = labels(controls), []
+        for c in controls:
+            if c.role not in ("edit", "combobox", "spinner", "checkbox", "radio") or not c.name or re.match(r"address\b", c.name, re.I):
+                continue
+            ticks = c.role in ("checkbox", "radio")
+            holds = ("on" if {"on", "selected"} & set(c.state.split()) else "off") if ticks else f'"{_flat(c.value)[:160]}"' if c.value else "empty"
+            out.append(f'{c.role} "{_flat(c.name)[:100]}"' + (f' by "{beside[c.id]}"' if beside.get(c.id) else "") + f": {holds}")
+        return "\n".join(out[:most])
 
     # --- showing the user -----------------------------------------------------------------
     def do_mark(self, a: Action) -> Result:
@@ -1085,6 +1116,17 @@ class Runner(Reflex):
         things, scene = [c or Control(0, "place", f"{p[0]},{p[1]}", (p[0] - 18, p[1] - 18, p[0] + 18, p[1] + 18)) for (c, _), p in zip(found, places)], found[-1][1]
         for c in things:
             self._guard("click", c.name)
+        if not any(places):                      # finding one of them may have scrolled the page, and then the others are not where they were
+            now = [self._same_control(scene, c) for c in things]
+            if not all(now):
+                for n, t in enumerate((a.target, *a.more)):
+                    result = self._click(Action("click", target=t, raw=a.raw))
+                    if not result.go_on:
+                        result.note = f"clicked {n} of {len(things)}; then {result.note}"
+                        return result
+                result.note = f"clicked {len(things)} one after the other; {result.note}"
+                return result
+            things = now
         spots = [p[:2] if p else self._clickable(c, scene) for c, p in zip(things, places)]
         self._keep_open(scene, spots)
         self._turned = 0
@@ -1272,6 +1314,8 @@ class Runner(Reflex):
         unseen = not (before.focused and before.focused.role in TEXT_FIELDS and not page(before.focused))
         if not unseen and before.window:
             self.steps.field = Field(before.window, before.focused, before.focused.value)
+        # A date or a time is several small fields, and the cursor goes from one to the next while typing.
+        parts = [int(n) for n in re.findall(r"\d+", body)] if before.focused and before.focused.role == "spinner" and re.fullmatch(r"[\d\s/.:,-]+", body) else []
         for attempt in range(2):
             if not body:
                 break
@@ -1292,11 +1336,17 @@ class Runner(Reflex):
                         and after.window and after.window.hwnd == before.window.hwnd):
                     f = next((c for c in after.controls if c.key == before.focused.key and c.role == before.focused.role
                               and want and want in _flat(c.value)), None)
+                if parts and (held := self._parts(before.focused, after)) and [n for _, n in held[:len(parts)]] == parts:
+                    return Result("ok", "typed; it now reads " + ", ".join(f'{name} {n}' for name, n in held))
                 got = f.value if f and not page(f) else ""
                 if self.steps.field and f and f.key == before.focused.key:
                     self.steps.field.after = f.value
-                if want and want in _flat(got):
+                if want and want in _flat(got) and not (parts and f.key != before.focused.key):
                     break
+            if parts and f and f.key != before.focused.key:      # the cursor went on to the next part by itself, so its value says nothing
+                held = self._parts(before.focused, self.eyes.scene())
+                return Result("fail", "typed, but it now reads " + ", ".join(f"{name} {'empty' if n is None else n}" for name, n in held)
+                              + ". Click its first part, then type all of it in the order of the parts")
             if not got or want in _flat(got) or app in self.slow_apps or self._part(_flat(got), want):
                 break
             self.slow_apps.add(app)  # this app loses fast keystrokes
@@ -1321,6 +1371,18 @@ class Runner(Reflex):
         if unseen and not any(c.role in TEXT_FIELDS for c in before.controls):
             return Result("weak", "keys sent, but this window shows no text field and nothing visible changed; check before typing again")
         return Result("fail", "typed, but nothing appeared; no text field has the cursor")
+
+    @staticmethod
+    def _parts(first: Control, scene: Scene) -> list[tuple[str, int | None]]:
+        """The parts of a date or time field from this one on, each with its number."""
+        row = [c for c in scene.controls if c.role == "spinner"]
+        at = next((n for n, c in enumerate(row) if c.key and c.key == first.key), None)
+        if at is None:
+            return []
+        # They stand side by side, and their names end alike: "Month Start date", "Day Start date".
+        ends = lambda name: name.split(" ", 1)[1:]
+        same = [c for c in row[at:at + 7] if abs(c.center[1] - row[at].center[1]) < 8 and ends(c.name) == ends(row[at].name)]
+        return [(c.name.split(" ", 1)[0], int(c.value) if re.fullmatch(r"\d+", c.value or "") and int(c.value) else None) for c in same]
 
     @staticmethod
     def _part(got: str, want: str) -> bool:
