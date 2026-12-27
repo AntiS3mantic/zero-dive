@@ -77,6 +77,7 @@ watch 20             writes down for up to 20 seconds what lights up, appears or
 read                 all the words of the window, also those further down that one would have to scroll to, such as a long table. What you read or saw stays in front of you for the whole chat: read each page once, then work from that and do not go back to it
 rhythm rings z x     plays a whole song of a rhythm game like osu!, where a ring closes in on every circle: this PC watches the rings, moves the mouse, follows sliders and turns spinners, much quicker than you could. z x are the keys that the game uses; without keys it clicks. Write it right behind the click that starts the song, in the same reply, on a line of its own. It waits while the song loads, so never click on a loading screen, and do not look first. It ends by itself when no more notes come
 rhythm lanes d f j k   the same for games where notes fall in columns onto a line, like osu!mania, piano tiles or Guitar Hero: the key of every column, from left to right
+play                 plays the game in the window by itself, any game in which things move or a clock runs, such as jumping, dodging, shooting, catching, steering, falling pieces or following a cup: this PC first watches it and tries the keys, works out how it goes, then plays many times a second and gets better with every round, and it starts each round itself. You are far too slow for such games: never play them with press, click or watch. When the user asks you to play a game that is open, write play alone, at once, also when its start screen or its end is shown. play 3 plays at most 3 rounds. If the page shows several games, open the one they mean first. For a rhythm game use rhythm, for an aim trainer aim, and for games that wait for your move, such as chess or cards, your own clicks
 steer green -> red 5   plays snake with the arrow keys: leads the green one to the red thing, 5 times
 arrange #9 #7 #12 #8   drags things that stand in one row or column into this order; name all of them, the one that belongs on top (or at the left) first
 pairs #9 #10 #11 #12   plays the memory game: turns the cards over two at a time, remembers them and matches them all. Name every card; x,y for cards that are only painted
@@ -184,7 +185,10 @@ TOO_EARLY = "this waits until the user has said everything"
 NEW_WORDS, NEW_CHAT_ASKED, NO_REQUEST = "the user said something new", "the user started a new chat", "that was no request"
 NOT_MEANT = "that was not meant for ZeroDive"
 ACTING = {"open", "focus", "close", "minimize", "maximize", "click", "doubleclick", "rightclick", "type", "press", "scroll", "drag", "turn", "hover", "undo",
-          "catch", "aim", "hold", "set", "steer", "arrange", "slide", "pairs", "follow", "rhythm"}
+          "catch", "aim", "hold", "set", "steer", "arrange", "slide", "pairs", "follow", "rhythm", "play"}
+# "Play this game for me", and not a song, a film, or how one plays it.
+_PLAYS = re.compile(r"^(?:(?:ok|okay|now|please|hey|and|yes|yeah|no|can you|could you|i want you to|you have to|try to|start to)[\s,.]+)*"
+                    r"(?:play|win|beat|finish|start)\s+(?:(?:this|the|that|my|a|it)\b\s*)?(?:\w+\s+){0,3}?(?:game|round|it|this|again)\b(?!.*\b(?:song|music|video|movie|film|playlist|album)\b)", re.I)
 _NEW_ERRAND = re.compile(r"^(?:(?:ok|okay|now|please|hey|and|can you|could you|i want you to)[\s,]+)*(?:(?:go to|open)\s.+?\band\s+)?(?:download|install)\b", re.I)
 ONE_STEP = {"click", "press", "scroll", "turn", "hold", "set"}
 _TAIL = re.compile(r"(?:[\s,]+(?:please|for me|now|right now))+$", re.I)
@@ -659,6 +663,8 @@ class Agent:
         self.ask = ask or (lambda question: input(question + "\n> "))
         self.show = show
         self.say = say or (lambda words: show("  " + words))
+        self.runner.on_play = lambda words: (self._write(play=words), self.show("  " + words))
+        self.runner.thinker = self._player
         self.write_out = lambda text: show("\n" + text + "\n")      # an answer to read, which is not spoken
         self.todo: list[tuple[str, bool]] = []       # the subtasks of the running task, and which are finished
         self._forget_pages()
@@ -745,6 +751,16 @@ class Agent:
         if model:
             model.sleep, model.tick = self.hands.sleep, self.hands.check
         self.runner.locate = self._locate if model and model.vision else None
+
+    def _player(self):
+        """What works out a game: the chosen model, but it may think harder, since the game is not waiting for it then."""
+        from .gamer import asker
+        if not (self.model and self.model.vision):
+            return None
+        levels = self.model.levels
+        model = Model(self.model.spec, "high" if levels is None or "high" in levels else self.model.effort)
+        model.sleep, model.tick = self.hands.sleep, self.hands.check
+        return asker(model)
 
     def run(self, task: str, during: str = "", exact=None, spoken: bool = False) -> Outcome:
         """`during` is the request that was still running when the user said this one. With `exact`, the task is a first
@@ -1248,6 +1264,20 @@ class Agent:
                     scene = self.runner.look()
                 if trainer(scene.window) and desktop.pointer_hidden() and aim_requested(self.task) and self.runner.instructions.mode not in ("leave", "hover", "guide"):
                     result = self._do(parse("aim track" if re.search(r"\b(?:track|follow)", self.task, re.I) else "aim"))
+                    note, want_image = result.note, True
+                    scene = self.runner.look()
+            if turns == 1 and not MAC and _PLAYS.search(self.task) and self.runner.knows_game(scene) and not trainer(scene.window) and not webosu.active(scene):
+                # It has practised this one, so nothing needs to be thought about first.
+                if self.exact and not self._heard_exactly():
+                    if self._quick(self.task, marked) and not self._goes_on():
+                        return
+                    scene = self.runner.look()
+                rules = self.runner.instructions
+                if _PLAYS.search(self.task) and self.runner.knows_game(scene) and not (rules.mode or rules.limits or rules.literal is not None):
+                    result = self._do(parse("play"))
+                    if result.status == "ok":
+                        self.out.status, self.out.answer = "done", result.note
+                        return
                     note, want_image = result.note, True
                     scene = self.runner.look()
             if self.live and not MAC and benchmark.page(scene):

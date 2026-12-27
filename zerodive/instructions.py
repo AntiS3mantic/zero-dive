@@ -56,8 +56,8 @@ _REQUEST = {
     "search": r"search|google", "type": r"type|paste", "enter": r"(?:press|hit) (?:enter|return)",
     "click": r"click", "send": r"send|submit", "restart": r"retry|restart|reset|reload|refresh", "start": r"start|play|resume",
 }
-CLICK = {"click", "rightclick", "doubleclick", "hold", "drag", "set", "catch", "aim", "pairs", "arrange", "slide", "follow"}
-PLAY = {"rhythm", "steer", "catch", "aim", "pairs", "slide", "follow"}
+CLICK = {"play", "click", "rightclick", "doubleclick", "hold", "drag", "set", "catch", "aim", "pairs", "arrange", "slide", "follow"}
+PLAY = {"play", "rhythm", "steer", "catch", "aim", "pairs", "slide", "follow"}
 
 
 def _limits(text: str) -> set[str]:

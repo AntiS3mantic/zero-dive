@@ -252,4 +252,4 @@ class PendingFrame:
         # scenes are handled by the runner's local tracking commands.
         moving = (latest is not None and changed_fraction(self.original, latest) >= 0.01
                   and changed_fraction(latest, now) >= 0.01)
-        return "" if moving and verb in ("catch", "aim", "follow", "rhythm", "steer") else "content"
+        return "" if moving and verb in ("catch", "aim", "follow", "rhythm", "steer", "play") else "content"

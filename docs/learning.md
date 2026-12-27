@@ -1,5 +1,24 @@
 # Learning a game by playing it
 
+## Just say "play this game"
+
+Open a game in a window and say "Play this game". Windows only for now.
+
+1. The first time, ZeroDive watches one round and tries the keys and the mouse. That round is lost on purpose.
+2. The AI model writes a small program for the game. This takes a few minutes. The program looks at every picture on your PC and acts at once, because the model itself needs 1 to 2 seconds for a look.
+3. It plays up to 3 rounds, looks at what went wrong after each one, and changes the program. It stops when it has won.
+4. The best program is saved in the folder `skills`. The next time, it plays at once, one round, without asking the AI model how to play.
+
+Learning uses your API credit: up to about 12 longer questions for a new game. "Practise this game 5 rounds" makes it go on learning, up to 8 rounds at a time.
+
+What you say counts: "Play this game, you have to shoot the balloons" helps it. Press Esc to stop.
+
+The program can only look at the game, do sums, press letters, digits, arrows, Space and Enter, and use the mouse inside the game. It has no way to reach files, other programs or the internet. Pictures of the game go to your AI model while it learns.
+
+It does not win every game. Sites may record or publish what is played on them, so prefer an offline or signed-out mode.
+
+The rest of this page is about the older way, which is started from a terminal.
+
 ZeroDive can work out a game by itself, write a skill for it, and get better round by round. This is separate from the voice bar for now: it is started from a terminal.
 
 ```powershell

@@ -18,7 +18,7 @@ from .result import Miss, Result, Unseen
 from .rhythm import Lanes, Rings
 from .script import THING, Action, Target, colour_of
 from .shapes import CODES, Shape, colours, ink, moved_to, shapes
-from .system import desktop
+from .system import MAC, desktop
 from .undo import BROWSERS
 from . import webosu
 
@@ -761,6 +761,54 @@ class Reflex:
                 "rings that close in on circles?" if kind == "rings" else f"notes that fall in {len(names)} columns?") + (
                 " If the picture shows a pause or a menu, click what starts or resumes the song. If the song runs and only has a long beginning, write the same rhythm line again")
         return Result("weak" if played else "fail", words, look=True)
+
+    @staticmethod
+    def knows_game(scene: Scene) -> bool:
+        """Has it practised the game in this window?"""
+        from .gamer import Book
+        from .stage import name_of
+        return bool(scene.window) and bool(Book(name_of(scene.window.title)).source)
+
+    def do_play(self, a: Action) -> Result:
+        """Play the game in front: with what was learned before, or else watch it, work it out, and get better round by round."""
+        from .gamer import Book, Gamer
+        from .stage import NoGame, Stage
+        self._ready()
+        self._last_click = None
+        if MAC:
+            return Result("fail", "playing any game by itself works on Windows only for now")
+        if games := desktop.running_games():
+            return Result("fail", f"{', '.join(games)} is open, which has anti-cheat, so nothing is played. The user has to close it first")
+        scene = self.eyes.scene()
+        if not scene.window:
+            return Result("fail", "no window is in front")
+        area = self._page(scene)
+        with self.hands.playing((area[0] + area[2]) // 2, (area[1] + area[3]) // 2) as quick:
+            try:
+                stage = Stage(self.eyes, self.hands, quick, self._page)
+                book = Book(stage.game)
+                stage.known_size, stage.exact = book.size, book.sharp
+                learn = a.amount or not book.source      # a game it knows is only played: getting better asks the AI model, which costs the user money
+                gamer = Gamer(book, stage, self.thinker() if learn else None, self.on_play)
+                gamer.hint = self.task
+                return self._told(gamer.learn(min(a.amount or 3, 8), enough=1), stage, bool(learn))
+            except NoGame as e:
+                return Result("fail", str(e), look=True)
+
+    @staticmethod
+    def _told(rounds: list, stage, learned: bool = True) -> Result:
+        """What came of it, in words for the user."""
+        if not rounds:
+            return Result("fail", stage.why or "no round could be played", look=True)
+        if not learned and not rounds[0].problem:
+            return Result("weak", f"I played one round of {stage.game} with what I had learned before, in {rounds[0].seconds:.0f} seconds. The picture shows how it ended: tell the user, then done. "
+                          "Write play 3 only when the user asks to practise or get better: that costs them API credit", look=True)
+        best = max(rounds, key=lambda r: (r.won, r.progress))
+        times = "the first round" if len(rounds) == 1 else f"round {rounds.index(best) + 1} of {len(rounds)}"
+        if best.won:
+            return Result("ok", f"I won {stage.game} in {times}.", look=True)
+        return Result("weak", f"{stage.game} is not won yet. The best was {times}, about {best.progress:.0f} percent: {best.why}" + (f" It stopped because {stage.why}." if stage.why else "")
+                      + " What was learned is kept, so write play again to go on practising, or tell the user how far it got", look=True)
 
     def _frames(self, area, hwnd: int, quick, idle):
         """New frames with their time, as they come. `idle()` runs in between: it presses what is due."""

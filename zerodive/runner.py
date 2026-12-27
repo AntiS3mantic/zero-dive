@@ -250,6 +250,8 @@ class Runner(Reflex):
         self.downloads = Downloads()
         self.on_timer = lambda left, what: None      # tells the user what is waited for, and how long that will take
         self.on_rhythm = lambda **event: None
+        self.on_play = lambda words: None    # how a game is going
+        self.thinker = lambda: None      # makes ask(system, text, images, think), which works out a game
         self._waited = False             # for a download, and nothing was done since
         self._forever: set[str] = set()  # texts that say a page is loading, and never go away
         self.seen: Scene | None = None   # what the model was shown when it wrote its lines

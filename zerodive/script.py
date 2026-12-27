@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 VERBS = {"open", "focus", "close", "minimize", "maximize", "click", "doubleclick", "rightclick", "type", "press", "scroll", "drag", "turn", "hover", "wait",
          "expect", "mark", "draw", "write", "erase", "undo", "look", "goal", "say", "ask", "ignore", "done",
-         "catch", "aim", "hold", "set", "watch", "read", "steer", "think", "arrange", "slide", "pairs", "follow", "rhythm", "files", "show", "todo", "finished"}
+         "catch", "aim", "hold", "set", "watch", "read", "steer", "think", "arrange", "slide", "pairs", "follow", "rhythm", "play", "files", "show", "todo", "finished"}
 ALIASES = {"findfile": "files", "find": "files", "dblclick": "doubleclick", "double_click": "doubleclick", "right_click": "rightclick", "key": "press",
            "hotkey": "press", "launch": "open", "activate": "focus", "screenshot": "look", "answer": "done",
            "finish": "done", "point": "mark", "sketch": "draw", "clear": "erase", "minimise": "minimize", "maximise": "maximize", "quit": "close",
@@ -317,6 +317,9 @@ def parse(line: str) -> Action | None:
         if kind == "lanes" and not 2 <= len(names) <= 10 or len(set(names)) < len(names) or kind == "rings" and len(names) > 4:
             raise BadLine("rhythm lanes needs the key of every column from left to right, such as rhythm lanes d f j k")
         return Action(verb, words=(kind, *names), raw=raw)
+    if verb == "play":                       # play | play 3
+        number = re.search(r"\b(\d+)\b", rest)
+        return Action(verb, amount=min(int(number[1]), 30) if number else 0, raw=raw)
     if verb == "steer":                      # steer green -> red 5
         found = [colour_of(m[1]) for m in THING.finditer(rest)]
         if len(found) < 2:

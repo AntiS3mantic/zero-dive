@@ -108,6 +108,17 @@ def means_stop(text: str) -> bool:
     return words in STOP_WORDS or bool(_STOP.fullmatch(words))
 
 
+_HALT = re.compile(r"(?:(?:(?:ok|okay|no|hey|oh|so|please|just|now|zero ?dive|i said) )*"
+                   r"(?:(?:stop|cancel|abort)(?: (?:it|that|this))?|never ?mind|halt|freeze|(?:wait|hold on|hang on|hold it)(?: (?:a|one) (?:second|sec|minute|moment))?"
+                   r"|(?:don'?t|do not)(?: do (?:it|that|this|anything)|(?= (?:do|now|please|no)\b| ?$)))"
+                   r"(?: (?:now|right now|please|zero ?dive))*(?: |$))+")
+
+
+def means_halt(text: str) -> bool:
+    """While something runs, "wait", "hold on" and "don't do it" stop it too. "Wait for the download" and "don't click that" say more, so they do not count."""
+    return means_stop(text) or bool(_HALT.fullmatch(plain(text)))
+
+
 _FILL = set("please uh um well just now it that this thanks thank you so oh the a zerodive".split())
 _SURE = {"yes", "yeah", "yep", "yup", "sure", "ok", "okay", "allow", "confirm"}
 _AGAINST = {"no", "nope", "nah", "don't", "dont", "not", "never", "stop", "cancel", "without", "instead", "but", "wait", "skip", "leave", "rather"}

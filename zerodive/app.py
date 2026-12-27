@@ -30,7 +30,7 @@ from .overlay import Overlay
 from .panel import Panel
 from .system import MAC, PC, SYSTEM, desktop
 from .timer import spell
-from .voice import chat_wish, means_stop, permission, plain, voice_wish
+from .voice import chat_wish, means_halt, means_stop, permission, plain, voice_wish
 
 BG, CARD, INK, DIM, HOT, BLUE = "#585858", "#6a6a6a", "#ffffff", "#d2d2d2", "#ffb27a", "#92c7f9"
 SETTINGS = ROOT / "window.json"          # the speaker button, subtitles, the chosen model, and where the bar was left
@@ -995,7 +995,7 @@ class App:
         if getattr(sentence, "planning", False):
             return  # the existing turn is waiting on this same sentence
         words = plain(text)
-        if means_stop(words):                      # stopping cannot wait, and a needless stop does no harm
+        if means_stop(words) or self._halts(words):      # stopping cannot wait, and a needless stop does no harm
             sentence.taken = True
             return self.submit(text, spoken=True, over=over)
         if len(words.split()) > 1 and not (over or self.busy or self.waiting or self.interrupted or MIC_QUESTION.fullmatch(words)) and all(isinstance(x, Early) for x in list(self.jobs.queue)) and words not in NEW_CHAT:
@@ -1052,7 +1052,7 @@ class App:
         chat = chat_wish(text)
         if chat is not None:
             return self.show_chat(chat)
-        if means_stop(words):
+        if means_stop(words) or self._halts(words):
             self.stops += 1
             asked, self.waiting = self.waiting, ""
             self._halt("you said stop")
@@ -1117,6 +1117,10 @@ class App:
         if asked:
             self.answers.put(None)                 # after the stop, so that this is no answer
 
+    def _halts(self, words: str) -> bool:
+        """"Wait" and "don't do it" end what runs. As the answer to a question they mean something else."""
+        return bool((self.busy or self.interrupted) and not self.waiting and means_halt(words))
+
     def _halt(self, reason: str) -> None:
         self.interrupted = ""
         if self.mouth:
@@ -1142,7 +1146,7 @@ class App:
             return False
         if self.busy:
             words = plain(text)
-            if not (paused and means_stop(words) or re.match(
+            if not (paused and means_halt(words) or re.match(
                     r"^(?:(?:please|okay|ok|now|hey|zero dive|zerodive) )*(?:stop (?:now|it|that|playing)|"
                     r"(?:no )?not (?:this|that|there)|wrong (?:one|button|window|level)|go back|quit (?:this|the)|"
                     r"(?:don't|do not) (?:click|press|type|send|search|scroll|open|close|play|restart|reset))\b", words)):
