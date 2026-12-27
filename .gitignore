@@ -18,3 +18,11 @@ voice_model/
 .uv/
 .python/
 shots/
+
+# Videos make every clone slow. Only the two that the README shows belong here
+*.mp4
+*.mov
+*.mkv
+*.webm
+!docs/demo.mp4
+!docs/chimp.mp4

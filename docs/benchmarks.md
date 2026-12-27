@@ -111,7 +111,6 @@ These tests take over the mouse after the PC has been idle for 15 seconds. The f
 .venv\Scripts\python bench\panel_test.py
 .venv\Scripts\python bench\speak_test.py
 .venv\Scripts\python bench\draw_real.py
-.venv\Scripts\python bench\voice_test.py
 .venv\Scripts\python bench\voice_control.py
 .venv\Scripts\python bench\windows_test.py
 .venv\Scripts\python bench\random_pages.py
