@@ -766,8 +766,8 @@ class Reflex:
     def knows_game(scene: Scene) -> bool:
         """Has it practised the game in this window?"""
         from .gamer import Book
-        from .stage import name_of
-        return bool(scene.window) and bool(Book(name_of(scene.window.title)).source)
+        from .stage import game_of
+        return bool(scene.window) and bool(Book(game_of(scene)).source)
 
     def do_play(self, a: Action) -> Result:
         """Play the game in front: with what was learned before, or else watch it, work it out, and get better round by round."""
@@ -800,6 +800,8 @@ class Reflex:
         """What came of it, in words for the user."""
         if not rounds:
             return Result("fail", stage.why or "no round could be played", look=True)
+        if not learned and rounds[0].seconds < 1:
+            return Result("fail", f"{stage.game} did not begin" + (f": {stage.why}" if stage.why else "") + ". Look what the picture shows, start the game as it says, and write play right behind that, in one reply", look=True)
         if not learned and not rounds[0].problem:
             return Result("weak", f"I played one round of {stage.game} with what I had learned before, in {rounds[0].seconds:.0f} seconds. The picture shows how it ended: tell the user, then done. "
                           "Write play 3 only when the user asks to practise or get better: that costs them API credit", look=True)

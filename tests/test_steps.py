@@ -20,7 +20,10 @@ from zerodive.voice import Sentence
     ("Can you open Brave and I want you to search Wikipedia over there? And also look up mango", False, "open Brave and I want you to search Wikipedia over there"),
     ("Can you open Brave and I want you to search Wikipedia over there?", True, "open Brave and I want you to search Wikipedia over there"),
     ("Open Brave and search for salt and pepper", False, "Open Brave"), ("Hey, listen, I want you to look up mango.", True, "look up mango"),
-    ("Click the first video and scroll down.", True, "Click the first video and scroll down"), ("Search for", True, "")])
+    ("Click the first video and scroll down.", True, "Click the first video and scroll down"), ("Search for", True, ""),
+    ("Minimize the current tab and then open", False, "Minimize the current tab"), ("Minimize this and open Brave and go to the Wikipedia page", False, "Minimize this and open Brave"),
+    ("Make the Brave window full screen. And then open the first link", False, "Make the Brave window full screen"), ("Can you maximize Brave and scroll", False, "maximize Brave"),
+    ("Fullscreen the Brave window", True, "Fullscreen the Brave window")])
 def test_which_steps_are_over(said, paused, steps):
     assert first_steps(said, paused) == (steps, True)
 
@@ -29,7 +32,8 @@ def test_which_steps_are_over(said, paused, steps):
     ("Close Brave and open Chrome", ""), ("Open Chrome and close Brave and search for it", "Open Chrome"), ("Open Discord and send hi to Sam.", "Open Discord"),
     ("Open Notepad and type hello.", "Open Notepad"), ("Open Brave, no wait, open Chrome.", ""), ("Close all of them except the 64 tabs.", ""),
     ("Click delete and open Brave.", ""), ("What is on the screen?", ""), ("Play the game.", ""), ("I told him to open it and then he left.", ""),
-    ("Open the shop and buy the first one.", "Open the shop"), ("Don't open Brave.", "")])
+    ("Open the shop and buy the first one.", "Open the shop"), ("Don't open Brave.", ""),
+    ("Minimize all of them except Brave.", ""), ("Minimize everything.", ""), ("Make a new folder and open it.", ""), ("Make the text bigger.", ""), ("Minimize Brave, no, Chrome.", "")])
 def test_what_cannot_be_put_right_waits_for_the_whole_request(said, steps):
     assert first_steps(said, True)[0] == steps
 
@@ -56,6 +60,14 @@ def test_the_whole_request_goes_on_from_the_steps_that_are_done(agent):
     assert ran == ['click "Button 1"', 'click "Button 2"'] and out.status == "done" and len(a.chat) == 1
     assert 'click "Button 1"' in a.model.asked[2][0] and "do not repeat it" in a.model.asked[2][0] and "The user is still speaking" not in a.model.asked[2][0]
     assert not a._begun and not a._finished
+
+
+def test_this_window_is_not_minimized_twice(agent):
+    a, ran = agent('done "Minimized it."\n')
+    a.begin(so_far("minimize this"))
+    assert ran == ["minimize this"]
+    a.run("Minimize this tab.", exact=lambda: "Minimize this tab.")          # the same, in other words
+    assert ran == ["minimize this"]
 
 
 def test_nothing_is_asked_again_when_that_was_all(agent):

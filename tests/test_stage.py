@@ -145,3 +145,71 @@ def test_it_stops_when_another_window_comes(monkeypatch):
 def test_words_without_links():
     scene = Scene(None, [Control(1, "link", "Leaderboard", (0, 0, 10, 10)), Control(2, "text", "Dodge rocks", (0, 0, 10, 10)), Control(3, "text", "Dodge rocks", (0, 0, 10, 10))])
     assert words_near(scene) == "Dodge rocks"
+
+
+# --- a game in a small window on a page with many games ---------------------------------------
+FRAME = ("document", "Balloon Guard", (300, 140, 1068, 908))
+
+
+def listed(*more, title="QuickGameBench - Brave"):
+    window = SimpleNamespace(hwnd=7, title=title, rect=(0, 0, 1400, 1000), exe="brave.exe")
+    return Scene(window, [Control(n + 1, *c) for n, c in enumerate([("document", "QuickGameBench", (0, 80, 1400, 1000)), *more])])
+
+
+def test_the_game_is_known_by_its_own_page_and_not_by_the_list():
+    assert st.game_of(listed(FRAME)) == "Balloon Guard" and st.frame_of(listed(FRAME)).rect == FRAME[2]
+    assert st.game_of(listed(("document", "Some New Game", FRAME[2]))) == "Some New Game"                   # learned under its own name
+    assert st.game_of(listed(title="Balloon Guard - Brave")) == "Balloon Guard"
+    assert st.game_of(listed(("header", "Balloon Guard", (1100, 150, 1300, 180)))) == "Balloon Guard"
+
+
+def test_a_list_of_games_is_no_game():
+    names = [("text", n, (10, 200 + 40 * i, 200, 230 + 40 * i)) for i, n in enumerate(("Balloon Guard", "Star Corridor"))]
+    assert st.game_of(listed(*names)) == "QuickGameBench"
+    assert st.game_of(listed(("link", "Balloon Guard", (10, 200, 200, 230)))) == "QuickGameBench"
+    assert st.frame_of(listed(("document", "Advertisement", (0, 80, 300, 200)))) is None
+
+
+class Popup(Desk):
+    """The same game in a frame. The keyboard is with the page around it until it is clicked."""
+
+    def __init__(self, monkeypatch, focused):
+        super().__init__(monkeypatch)
+        inner, self.focused, self.closed = self.scene, focused, False
+        self.scene = lambda *_: listed(*([] if self.closed else [FRAME, *((c.role, c.name, c.rect) for c in inner().controls)]))
+        monkeypatch.setattr(st.desktop, "title", lambda hwnd: "QuickGameBench - Brave")
+        self.quick.press = self.press
+
+    def press(self, down):
+        self.sent.append("press" if down else "release")
+        self.focused = True
+
+    def send(self, *events):
+        self.sent.append("down")
+        if self.focused:
+            self.state = "play"
+
+
+@pytest.mark.parametrize("focused, sent", [(True, ["down", "up"]), (False, ["down", "up", "press", "release", "down", "up"])])
+def test_the_start_key_reaches_a_game_in_a_frame(monkeypatch, focused, sent):
+    desk = Popup(monkeypatch, focused)
+    s = Stage(desk, desk.hands, desk.quick, lambda scene: (0, 80, 1400, 1000))
+    s.known_size = 768, 768
+    s.begin()
+    assert desk.state == "play" and desk.sent == sent and s.area == FRAME[2] and s.game == "Balloon Guard"
+    s.picture()
+    assert not s.over()                                  # the title of the page is not the name of the game
+
+
+def test_a_closed_frame_ends_the_round(monkeypatch):
+    desk = Popup(monkeypatch, True)
+    s = Stage(desk, desk.hands, desk.quick, lambda scene: (0, 80, 1400, 1000))
+    s.known_size = 768, 768
+    s.begin()
+    desk.closed, desk.state = True, "menu"
+    for _ in range(60):
+        desk.sleep(0.05)
+        s.picture()
+        if s.over():
+            break
+    assert s.over() and s.why == "the game was closed"

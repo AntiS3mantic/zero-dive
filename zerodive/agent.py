@@ -258,9 +258,10 @@ def opens_first(words: str, paused: bool) -> str:
 
 
 # What may begin while the rest is still being spoken: it can be put right when the end of the sentence changes it.
-_SAFE = r"(?:open|launch|start|search|google|look up|look for|find|go|click|tap|select|choose|scroll|play|watch|switch|navigate|visit|show|press)"
+_SAFE = (r"(?:open|launch|start|search|google|look up|look for|find|go|click|tap|select|choose|scroll|play|watch|switch|navigate|visit|show|press|minimi[sz]e|maximi[sz]e|"
+         r"full ?screen|(?:make|put|turn|set)\s+(?:[\w']+\s+){1,6}?full ?screen)")
 _LATER = (r"(?:close|quit|exit|delete|remove|send|reply|post|type|write|say|tell|buy|order|pay|book|save|submit|move|copy|paste|cut|rename|create|make|add|"
-          r"change|set|turn|put|fill|download|install|minimi[sz]e|maximi[sz]e|stop|pause|read|check|draw|mark|drag|undo|close)")
+          r"change|set|turn|put|fill|download|install|stop|pause|read|check|draw|mark|drag|undo|close)")
 _ASKS = r"(?:i want you to|i need you to|i want to|can you|could you|would you|will you|please|just|now|also|then|and|so|after that|over there|there|uh+|um+)"
 _BOUND = re.compile(rf"(?:[.,;:!?]+\s+(?:{_ASKS}[\s,]+)*|\s+(?:and|then|also|i want you to|can you|could you|after that)[\s,]+(?:{_ASKS}[\s,]+)*)(?=(?:{_SAFE}|{_LATER})\b)", re.I)
 _LEAD = re.compile(rf"^(?:[\w']+[\s,.!]+){{0,5}}?(?:(?:i want you to|i need you to|can you|could you|would you|will you)\s+(?:please\s+|just\s+)?"
@@ -909,7 +910,7 @@ class Agent:
     _begun: tuple = ()                   # what was done of the present request before it was all said
     _begun_at = 0.0
     _finished: tuple | None = None       # those words and their outcome, when that was all there is
-    EARLY_VERBS = {"open", "focus", "click", "type", "press", "scroll", "hover", "wait", "expect", "look", "read", "think", "done", "todo", "finished", "ignore"}
+    EARLY_VERBS = {"open", "focus", "minimize", "maximize", "click", "type", "press", "scroll", "hover", "wait", "expect", "look", "read", "think", "done", "todo", "finished", "ignore"}
     _PUTS_AWAY = re.compile(r"\b(?:delete|backspace|close|quit|exit)\b|f4|ctrl\+(?:shift\+)?[wqzx]\b", re.I)
 
     def begin(self, speaking) -> None:
@@ -1228,6 +1229,8 @@ class Agent:
                 self.during = ""
             return result.status == "ok"
         self._leaves = self._puts_away(verb, what)
+        if self._begun and what in ("this", "this tab"):
+            return False                 # done while they still spoke, so "this" is another window by now
         if verb == "hover" or what in ("this", "this tab"):
             result = self._do(parse(f"{verb} {what}"))
             if result.status == "ok":

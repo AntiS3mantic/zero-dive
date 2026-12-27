@@ -5,6 +5,7 @@
  "progress": 100.0,
  "won": 3,
  "rounds": 3,
+ "sharp": true,
  "size": [
   768,
   768

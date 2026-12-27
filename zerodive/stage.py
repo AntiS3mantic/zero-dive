@@ -6,8 +6,10 @@ import time
 
 import numpy as np
 
+from .blocks import slug
 from .eyes import Scene
 from .hands import Hands, Quick, parse_combo
+from .learn import FOLDER
 from .sharp import Sharp
 from .system import desktop, keys
 
@@ -28,6 +30,32 @@ def name_of(title: str) -> str:
     """What the game is called, from the title of its window."""
     title = _BROWSER.sub("", title).strip()
     return re.sub(r"\s+-\s+Profile \d+$", "", title)[:80] or "game"
+
+
+def frame_of(scene: Scene):
+    """The game's own page, when it is shown inside another one, as in a list of games that opens each in a small window. None when there is none."""
+    pages = [c for c in scene.controls if c.role == "document"]
+    if len(pages) < 2:
+        return None
+    area = lambda c: (c.rect[2] - c.rect[0]) * (c.rect[3] - c.rect[1])
+    whole = max(pages, key=area)
+    inside = [c for c in pages if c is not whole and c.name and 0.12 * area(whole) <= area(c) < 0.98 * area(whole)]
+    return max(inside, key=area, default=None)
+
+
+def known(name: str) -> bool:
+    return bool(name) and (FOLDER / f"{slug(name)}.game.json").exists()
+
+
+def game_of(scene: Scene) -> str:
+    """What the game in this window is called. On a page with many games the title of the window names the page, not the game."""
+    title, frame = name_of(scene.window.title), frame_of(scene)
+    if known(title):
+        return title
+    if frame:
+        return name_of(frame.name)
+    named = {slug(c.name): c.name for c in scene.controls if c.role in ("text", "header") and len(c.name) < 60 and known(c.name)}
+    return next(iter(named.values())) if len(named) == 1 else title         # several are a list to choose from
 
 
 def words_near(scene: Scene, area=None) -> str:
@@ -71,7 +99,8 @@ class Stage:
         scene = eyes.scene()
         if not scene.window:
             raise NoGame("no window is in front")
-        self.hwnd, self.game = scene.window.hwnd, name_of(scene.window.title)
+        self.hwnd, self.title, self.game = scene.window.hwnd, name_of(scene.window.title), game_of(scene)
+        self.framed = bool(frame_of(scene))
         self.area = None
         self.words, self.why = "", ""
         self.codes: dict[str, int] = {}
@@ -87,9 +116,10 @@ class Stage:
         self._start(scene, text)
         self.hands.sleep(0.12)
         if self.area is None:
-            page = self.page(scene)
-            img, actual = self.eyes.screen.crop(page, fresh=True)
-            found = play_area(img) or (0, 0, img.shape[1], img.shape[0])
+            frame = frame_of(scene)
+            img, actual = self.eyes.screen.crop(frame.rect if frame else self.page(scene), fresh=True)
+            all_of_it = 0, 0, img.shape[1], img.shape[0]
+            found = all_of_it if frame and self._fits(img.shape[1], img.shape[0]) else play_area(img) or all_of_it
             self.area = found[0] + actual[0], found[1] + actual[1], found[2] + actual[0], found[3] + actual[1]
             self.words = words_near(scene, self.area) or text
             self.sharp = Sharp(self.size, self.exact)
@@ -97,23 +127,55 @@ class Stage:
         self.ended, self.seen, self.small, self.moved = False, -1, None, self.clock()
         return self.words
 
+    def _fits(self, wide: int, high: int) -> bool:
+        """Has this the shape of the game as it was learned?"""
+        return bool(self.known_size) and abs(wide * self.known_size[1] / (high * self.known_size[0]) - 1) < 0.02
+
     def _start(self, scene: Scene, text: str) -> None:
         """Press or click what starts a round. When nothing says so, it already runs."""
         text = " ".join(text.split())
         if key := _PRESS_START.search(text) or (not _CLICK.search(text) and _PRESS.search(text)):
             name = "enter" if key[1].lower() in ("enter", "return") else "space"
-            self.down(name)
-            self.hands.sleep(0.05)
-            self.up(name)
+            frame = frame_of(scene)
+            before = self._glance(frame.rect) if frame else None
+            self._tap(name)
+            if frame and not self._reacts(frame.rect, before):       # the keyboard is with the page around the game
+                x, y = (frame.rect[0] + frame.rect[2]) // 2, (frame.rect[1] + frame.rect[3]) // 2
+                if not self.ended and desktop.root_at(x, y) == self.hwnd and self.quick.move(x, y):
+                    self._click()
+                    if not self._reacts(frame.rect, before, 0.2):    # some games begin with the click
+                        self._tap(name)
+                        self._reacts(frame.rect, before, 1.5)        # a page that still loads takes a moment
             return
         button = next((c for c in scene.controls if c.role in ("button", "link", "text") and _START.fullmatch(c.name.strip())), None) \
             or min((c for c in scene.controls if _CLICK.search(c.name)), key=lambda c: len(c.name), default=None)
         if button:
             x, y = button.center
             if desktop.root_at(x, y) == self.hwnd and self.quick.move(x, y):
-                self.quick.press(True)
-                self.hands.sleep(0.03)
-                self.quick.press(False)
+                self._click()
+
+    def _tap(self, key: str) -> None:
+        self.down(key)
+        self.hands.sleep(0.05)
+        self.up(key)
+
+    def _click(self) -> None:
+        self.quick.press(True)
+        self.hands.sleep(0.03)
+        self.quick.press(False)
+
+    def _glance(self, rect) -> np.ndarray:
+        return self.eyes.screen.crop(rect, fresh=True)[0][::8, ::8].astype(np.int16)
+
+    def _reacts(self, rect, before, seconds: float = 0.4) -> bool:
+        """Does the picture there change within this time? The words of a start screen go away when the round begins."""
+        end = self.clock() + seconds
+        while self.clock() < end:
+            now = self._glance(rect)
+            if now.shape != before.shape or int((np.abs(now - before).max(axis=2) > 14).sum()) >= 40:
+                return True
+            self.hands.sleep(0.03)
+        return False
 
     # --- seeing ---
     @property
@@ -148,12 +210,16 @@ class Stage:
             if desktop.foreground() != self.hwnd:
                 self.why, self.ended = "another window came to the front", True
                 return True
-            if self.area and name_of(desktop.title(self.hwnd)) != self.game:
+            if self.area and name_of(desktop.title(self.hwnd)) != self.title:
                 self.why, self.ended = "the page changed", True
                 return True
         if now - self.moved > self.STILL and now - self.asked > self.STILL:      # reading the page takes a while, so only when nothing moves
             self.asked = now
-            self.ended = bool(_OVER.search(" ".join(words_near(self.eyes.scene(), self.area).split())))
+            scene = self.eyes.scene()
+            if self.framed and scene.readable and scene.controls and not frame_of(scene):
+                self.why, self.ended = "the game was closed", True
+                return True
+            self.ended = bool(_OVER.search(" ".join(words_near(scene, self.area).split())))
         return self.ended
 
     # --- acting ---
