@@ -229,9 +229,10 @@ def can_hear(spec: str) -> bool:
 
 
 def ears() -> str:
-    """Who writes down speech, as provider:model: the one chosen in the window, else what .env says, else this PC."""
+    """Who writes down speech, as provider:model: the one chosen in the window, else what .env says. This PC only when it is chosen or nothing is."""
     env = [CONFIG.get(name, "") for name in ("ZERODIVE_STT_FINAL", "ZERODIVE_STT", "ZERODIVE_STT_BACKUP")]
-    return next((x for x in ([EARS["model"]] if EARS.get("model") else env) if can_hear(x)), PC_EARS)
+    chosen = [x for x in ([EARS["model"]] if EARS.get("model") else env) if x]
+    return next((x for x in chosen if can_hear(x)), chosen[0] if chosen else PC_EARS)
 
 
 def listens_live(spec: str) -> bool:
@@ -243,6 +244,28 @@ def speech_title(spec: str) -> str:
     """'openrouter:mistralai/voxtral-small-transcribe-3-1' -> 'Voxtral Small Transcribe 3.1'"""
     name = re.sub(r"(?<=\b\d)-(?=\d\b)", ".", re.split(r"[/:]", spec.partition(":")[2].removesuffix(":free"))[-1])
     return " ".join(x[:1].upper() + x[1:] for x in name.split("-"))
+
+
+REALTIME = ("inworld/inworld-stt-1.5-realtime", "inworld/inworld-stt-1.5-realtime:free")
+
+
+def _unlisted(found: dict[str, Offer]) -> None:
+    """OpenRouter files its realtime models under text, so they are missing from its list of transcribers. Ask for them by name."""
+    def ask(name: str) -> dict:
+        try:
+            url, headers = address("openrouter")
+            r = httpx.get(f"{url}/models/{name}/endpoints", headers=headers, timeout=8)
+            data = r.json()["data"] if r.status_code == 200 else {}
+            return data if data.get("endpoints") else {}
+        except (ModelError, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+            return {}
+    names = [x for x in REALTIME if x not in found]
+    with ThreadPoolExecutor(len(REALTIME)) as pool:
+        for name, data in zip(names, pool.map(ask, names)):
+            if data:
+                free = name.endswith(":free")
+                title = str(data.get("name") or name).split(": ", 1)[-1].removesuffix(" (free)") + (" (free)" if free else "")
+                found[name] = Offer(name, title, ("Free \u00b7 " if free else "") + "words appear while you speak", created=data.get("created") or 0)
 
 
 def list_transcribers(provider: str) -> list[Offer]:
@@ -266,6 +289,8 @@ def list_transcribers(provider: str) -> list[Offer]:
         except (KeyError, TypeError, ValueError):
             pass
         offer.price = " \u00b7 ".join(x for x in (offer.price, "words appear while you speak" if live else "") if x)
+    if provider == "openrouter":
+        _unlisted(found)
     if not found:
         raise ModelError(f"{TITLES[provider]} offers no transcription model that your key may use")
     return sorted(found.values(), key=lambda o: (-float(o.created) if isinstance(o.created, (int, float)) else 0, o.title.lower()))

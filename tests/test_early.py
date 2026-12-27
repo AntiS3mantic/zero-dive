@@ -256,3 +256,86 @@ def test_open_before_a_second_sentence(bar):
     assert bar._peeked("Open Brave. Search for Wikipedia", False)
     bar.ui.get_nowait()()
     assert bar.jobs.get_nowait().title == "Brave"
+
+
+@pytest.mark.parametrize("said, app", [
+    ("Hey, listen, so I want you to open Brave and", "Brave"), ("Listen, I want you to open Brave and", "Brave"), ("hey listen i want you to open brave and", "brave"),
+    ("Yo, that was crazy. Can you open Brave and", "Brave"), ("Yo, open Brave and", "Brave"),
+    ("Search for mango and then can you please tell me how to open Brave and", ""), ("Listen to this and open Brave and", "")])
+def test_a_few_words_before_the_request(said, app):
+    assert opens_first(said, False) == app
+
+
+def test_it_does_not_wait_for_the_word_after_the_name(bar):
+    bar.agent.runner.apps._apps = {"Brave": "x", "Google Chrome": "y", "Chrome Remote Desktop": "z", "Settings": "s"}
+    assert bar._peeked("Open Brave", False) and not bar._peeked("Open Bra", False)
+    assert not bar._peeked("Open Chrome", False) and bar._peeked("Open Chrome and", False)      # may become Chrome Remote Desktop
+    assert not bar._peeked("Open settings", False) and not bar._peeked("Don't open Brave", False)  # "settings of Brave"
+
+
+class Scout:
+    problem, warm = "", staticmethod(lambda: None)
+
+    def __init__(self, text, wait=0.0, problem=""):
+        self.text, self.wait, self.asked, self.fails = text, wait, 0, problem
+
+    def _ask(self, sound, names):
+        self.asked += 1
+        time.sleep(self.wait)
+        self.problem = self.fails
+        return None if self.fails else self.text
+
+
+def scouted(monkeypatch, bar, scout, idle=True, final="Open Brave and search for Wikipedia."):
+    ear, got, _, _ = ear_with(whole(final), monkeypatch)
+    ear.peeked, ear.scout, ear.scouting = bar._peeked, scout, lambda: idle
+    ear.feed(np.concatenate([LOUD(2.5), QUIET(1.0)]))
+    return ear, got
+
+
+def test_the_chosen_service_opens_an_app_while_the_user_speaks(bar, monkeypatch):
+    scout = Scout("Open Brave", 0.3)
+    ear, got = scouted(monkeypatch, bar, scout)
+    bar.ui.get_nowait()()
+    assert bar.jobs.get_nowait().title == "Brave" and bar.ui.empty() and scout.asked == 1       # once
+    assert got[0].early and got[0].take(1) == "Open Brave and search for Wikipedia."
+    ear.retire()
+
+
+def test_a_slow_answer_does_not_hold_up_the_exact_words(bar, monkeypatch):
+    ear, got = scouted(monkeypatch, bar, Scout("Open Brave", 6))
+    began = time.perf_counter()
+    assert got[0].take(1) and time.perf_counter() - began < 0.5
+    ear.retire()
+
+
+def test_nobody_is_asked_when_nothing_can_begin_or_credit_is_gone(bar, monkeypatch):
+    busy, broke = Scout("Open Brave"), Scout("", problem="402 no credit")
+    ear, _ = scouted(monkeypatch, bar, busy, idle=False)
+    ear.retire()
+    assert not busy.asked
+    ear, _ = scouted(monkeypatch, bar, broke)
+    assert broke.asked == 1 and ear.scout is None
+    ear.retire()
+
+
+def test_the_model_on_this_pc_hears_nothing_unless_it_is_chosen(bar, monkeypatch):
+    from zerodive import models, voice
+    monkeypatch.setitem(models.CONFIG, "OPENROUTER_API_KEY", "k")
+    bar.heard = bar._warm = bar._log_speech = bar._not_heard = lambda *a, **k: None
+    monkeypatch.setattr(voice.OnPC, "__call__", lambda *a, **k: pytest.fail("the model on this PC was used"))
+    monkeypatch.setattr(voice.OnPC, "_load", lambda self: pytest.fail("the model on this PC was loaded"))
+    online = bar._new_ear(voice.services("openrouter:a/b"))
+    assert online.quick is None and online.scout.model == "a/b" and online.scout is not online.careful
+    own = bar._new_ear(voice.services(models.PC_EARS))
+    assert own.quick is own.careful and own.scout is None
+    online.retire()
+    own.retire()
+
+
+def test_a_correction_during_a_task_is_heard_in_the_middle_of_the_sentence(bar, monkeypatch):
+    bar.busy, bar.doing, bar.asides = True, "x", 0
+    ear, _ = scouted(monkeypatch, bar, Scout("Don't click that"), final="Don't click that one, use the other.")
+    bar.ui.get_nowait()()
+    assert bar.agent.hands.reason and bar.interrupted == "x"
+    ear.retire()

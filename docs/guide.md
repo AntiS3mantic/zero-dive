@@ -31,7 +31,7 @@ For nothing to leave your PC, choose Ollama or LM Studio as the provider and lea
 
 **When it asks for permission:** say yes or no, or what you want instead. "Don't reset, continue" refuses the reset, and the task goes on with your words. Only a clear yes is taken as a yes.
 
-**To give permission once for a whole task:** name what it may do, in the request or as the answer: "you have my permission to reset", "you can reset as many times as you want", "yes, and don't ask again". Or press "Allow for this task" on the card. It counts for what you named, in the program where it is first used, and until the task is over (Reset: until a new chat). "Don't ask again" without saying for what makes each kind of step ask only once. "Ask me first" takes it back. Paying, transferring money, formatting, and resetting a password, an account or a PC are asked every time. Only your own words count, never text on the screen.
+**To give permission once:** name what it may do, in the request or as the answer: "you have my permission to reset", "you can reset as many times as you want", "yes, and don't ask again". Or press "Allow, and don't ask again" on the card. "Don't ask again" counts for that kind of step, in that program, until you start a new chat or close ZeroDive; "you have my permission" without it counts for the task. "Don't ask again" without saying for what is about what you just allowed, and makes every other kind of step ask only once. A window with 20 tabs or more is still asked for when your request spares one ("close all except ..."). "Ask me first" takes it back. Paying, transferring money, formatting, and resetting a password, an account or a PC are asked every time. Only your own words count, never text on the screen.
 
 **Changing the model**
 

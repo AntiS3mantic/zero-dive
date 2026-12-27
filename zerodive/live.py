@@ -129,6 +129,10 @@ class LiveVision:
     def sent(self):
         self.next_send = time.perf_counter() + INTERVAL
 
+    def again(self):
+        """The last request was given up, so the next one may go out at once, with the same picture."""
+        self.next_send, self.window = 0.0, None
+
     def changed(self, window, rgb):
         small = sample(rgb)
         if self.window == window and changed_fraction(self.previous, small) < 0.004:

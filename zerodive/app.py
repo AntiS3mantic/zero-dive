@@ -17,7 +17,7 @@ from tkinter import font as tkfont
 from PIL import Image, ImageDraw, ImageTk
 
 from . import ink, models
-from .agent import NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, beside, early_motion, opens_first, steering, wants_answer
+from .agent import NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, beside, early_motion, first_steps, opens_first, steering, wants_answer
 from .allow import ALWAYS
 from .eyes import Eyes
 from .hands import Hands
@@ -52,6 +52,15 @@ class Early:
     generation: int = 0
 
 
+@dataclass
+class Sofar(Early):
+    """The steps that were said so far, while the user goes on speaking. `words` grows until the sentence is over."""
+    words: str = ""
+    sentence: object = None
+    over: object = lambda: True          # the rest was said and changes them, or the user stopped it
+    ended: bool = False
+
+
 class Field(tk.Text):
     """The typing bar: like a tk.Entry, but long text goes on in the next line."""
 
@@ -72,7 +81,6 @@ class App:
     stops = 0                                      # invalidates pending speech on stop, new chat or typed input
     interrupted = ""                               # task stopped by a partial correction, awaiting its final words
     opening = False                                # an app is being opened while the user still speaks
-    quick = None                                   # the small speech model that listens in meanwhile
     asides = 0                                     # counts up when what is being answered on the side is no longer wanted
 
     MIC_MINUTES = (3, 5, 10, 30, 0)     # quiet minutes before the microphone turns itself off; 0 is never
@@ -643,7 +651,7 @@ class App:
                         part.retire()
                     raise ModelError(self._why(problem, spec))
                 ear = self._new_ear(found)
-                words = "Ready. Live drafts appear when speech recognition is ready."
+                words = "Ready."
                 if problem:
                     words, bad = f"Chosen, but it cannot hear you yet: {self._why(problem, spec)}.", True
             except Exception as e:  # noqa: BLE001 - never leave the card saying "Trying"
@@ -660,8 +668,6 @@ class App:
                     self._use_ear(ear, on)
                 done(words, bad)
             self.ui.put(show)
-            if ear:
-                self._load_quick(ear)
         threading.Thread(target=work, daemon=True).start()
 
     # --- asking for permission --------------------------------------------------------------
@@ -725,7 +731,7 @@ class App:
         button(1, "Allow", True, left + w + px(8), w, BLUE, "#b4d9fb", "#13202c")
         y += h + px(8)
         if self.permit_lasts:
-            button(2, "Allow for this task, don\u2019t ask again", ALWAYS, left, right - left, "#6e6e6e", "#7e7e7e", INK)
+            button(2, "Allow, and don\u2019t ask again in this chat", ALWAYS, left, right - left, "#6e6e6e", "#7e7e7e", INK)
             y += h + px(8)
         c.create_text(wide / 2, y, anchor="n", text="", fill="#c4c4c4", font=font(px(12)), tags="hint")
         self.permit_high = y + px(21)
@@ -1147,12 +1153,74 @@ class App:
         if re.search(r"\b(?:no|not|don't|never|instead|wait|stop|cancel|actually|unless|until|if)\b", plain(text)):
             return False
         name = opens_first(text, paused) or opens_first(plain(text), paused)
-        title = self.agent.runner.apps.exact(name) if name else ""
+        apps = self.agent.runner.apps
+        title = apps.exact(name) if name else ""
+        if not title and not paused and (name := opens_first(plain(text), True)):     # "open Brave", and more is still to come
+            title = apps.sure(name)
         motion = "" if title else early_motion(text, paused)
         generation = self.stops
         if title or motion:
             self.ui.put(lambda: generation == self.stops and self._open_early(title, motion))
         return bool(title or motion)
+
+    sofar = None                                   # the steps of the present sentence that are being done already
+
+    def _progress(self, text: str, paused: bool, sentence) -> bool:       # from the ear's threads
+        """Do every step as soon as it has been said. True when this sentence is done that way."""
+        mine = self.sofar and self.sofar.sentence is sentence
+        if (not self.agent or not self.agent.model or self.waiting or self.interrupted or not mine and (self.busy or self.agent._pursuing)
+                or getattr(self, "_speech_turn", self.stops) != self.stops):
+            return False
+        words, begins = first_steps(text, paused)
+        generation = self.stops
+
+        def go():
+            now = self.sofar
+            if generation != self.stops or self.closing or self.waiting or sentence.taken:
+                return
+            if now and now.sentence is sentence:
+                if len(words) <= len(now.words):
+                    return
+                now.words = words
+                if not now.ended:
+                    return                         # the one that runs goes on with it
+            elif self.busy or self.typing or self.draft or self.panel.shown or not all(isinstance(x, Early) for x in list(self.jobs.queue)):
+                return
+            now = self.sofar = Sofar("", time.perf_counter(), generation=generation, words=words, sentence=sentence)
+            now.over = lambda: self._is_over(now)
+            self.jobs.put(now)
+        if words:
+            self.ui.put(go)
+        return bool(begins or mine)
+
+    def _is_over(self, so_far) -> bool:
+        """Must the early steps make way? Not when the whole sentence turns out to be just these steps."""
+        if so_far.generation != self.stops or self.closing or self.interrupted:
+            return True
+        for job in list(self.jobs.queue):
+            if self._is_request(job):
+                whole = job[2].known() if job[2] and job[2] is so_far.sentence else None
+                if whole is None or whole and plain(first_steps(whole, True)[0]) != plain(so_far.words):
+                    return True
+        return False
+
+    def _do_early(self, task) -> None:
+        self.opening = True
+        try:
+            while not task.over():
+                words = task.words
+                self.agent.begin(task)
+                self._log_speech(by="early steps", action=words, confirmed=bool(self.agent._finished), seconds=round(time.perf_counter() - task.at, 2))
+                if task.words == words or not self.agent._finished:
+                    break
+        except Exception as e:  # noqa: BLE001 - the whole request still comes
+            print("could not begin early:", type(e).__name__, e)
+        finally:
+            task.ended, self.opening = True, False
+
+    def _may_ask(self) -> bool:
+        """Is it worth asking the online service in the middle of a sentence? During a task it may be a correction."""
+        return not (self.waiting or self.interrupted or self.typing or self.draft or self.panel.shown or self.closing or not self.agent)
 
     def _preview(self, text, sentence):
         """Use the regular model for any stable request. No model output runs on a draft."""
@@ -1449,12 +1517,17 @@ class App:
             if task is None:
                 self.agent.runner.clear_marks()
                 self.agent.end_goal(STOPPED)
+                self.agent._begun, self.agent._finished = (), None
                 continue
             if isinstance(task, Model):
                 old = self.agent.model
                 self.agent.use(task)
                 if old and old is not task:
                     old.close()
+                continue
+            if isinstance(task, Sofar):
+                if task.generation == self.stops:
+                    self._do_early(task)
                 continue
             if isinstance(task, Early):
                 if task.generation == self.stops and time.perf_counter() - task.at < 3:
@@ -1488,7 +1561,10 @@ class App:
             if behind:
                 desktop.activate(behind)
         try:
-            out = self.agent.run(task, during, (lambda: self._exact(sentence)) if sentence else None, spoken)
+            exact = (lambda: self._exact(sentence)) if sentence else None
+            if exact:
+                exact.known = sentence.known       # the same words, without waiting for them or taking them
+            out = self.agent.run(task, during, exact, spoken)
         except Exception as e:  # noqa: BLE001 - keep the window alive, and say what went wrong
             from .agent import Outcome
             self.agent.hands.disarm()
@@ -1570,6 +1646,8 @@ class App:
         try:
             from .voice import OnPC, services
             found = services()
+            if not any(found.values()):
+                raise RuntimeError(f"{models.speech_title(models.ears())} is chosen, but its key is missing. Right-click the bar to add it or to choose another")
             own = found["careful"]
             if isinstance(own, OnPC):              # have it ready before the first word
                 if not own.here():
@@ -1585,32 +1663,20 @@ class App:
 
         # With a screen reader, the microphone waits for its key: it would hear the screen reader and take that for requests.
         self.ui.put(lambda: (self._use_ear(ear, self.want_listen and not self.screen_reader), self._greet()))
-        self._load_quick(ear)
-
-    def _load_quick(self, ear) -> None:
-        """The small model that listens in while the user speaks. Nobody waits for it: without it, a request begins when it is over."""
-        from .voice import OnPC
-        if ear.live or ear.quick:
-            return
-        quick = OnPC()
-        if not quick.here():
-            self.ui.put(lambda: self._add("step", f"Downloading a small speech model for this {PC}, only this once (32 MB). It lets me start while you still speak\u2026"))
-        if not (problem := quick.check()):
-            self.quick = ear.quick = quick
-        else:
-            self.ui.put(lambda: self._add("bad", f"Live local drafts unavailable. Waiting for the transcription service. {problem[:120]}"))
 
     def _new_ear(self, found: dict):
-        from .voice import Ear, OnPC
+        from .voice import Careful, Ear, OnPC
         def partial(text):
-            # Keep speculative local recognition for planning only.
+            # The first words of an online model may still change. They are for planning only.
             if text and not ear.live and not isinstance(ear.careful, OnPC):
                 text = "Listening…"
             self.ui.put(lambda: self._partial(text))
         ear = Ear(self.heard, partial, public=self._app_names, **found)
         ear.started, ear.wrote, ear.trouble, ear.peeked = self._warm, self._log_speech, self._not_heard, self._peeked
-        ear.preview = self._preview
-        ear.quick = ear.careful if isinstance(ear.careful, OnPC) else self.quick
+        ear.preview, ear.progress = self._preview, self._progress
+        if type(ear.careful) is Careful:
+            ear.scout, ear.scouting = Careful(ear.careful.model, ear.careful.provider), self._may_ask
+        ear.quick = ear.careful if isinstance(ear.careful, OnPC) else None      # only the chosen model ever hears anything
         return ear
 
     def _use_ear(self, ear, on: bool) -> None:            # on the window's thread

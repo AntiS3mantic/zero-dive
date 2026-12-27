@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import queue
 import re
 import threading
 import time
@@ -17,10 +18,10 @@ from .live import LiveVision
 from .recall import Recall
 from .models import CONFIG, COORDS, ROOT, IncompleteReply, Model, ModelError, lines
 from .result import Miss
-from .runner import Denied, Runner, View
+from .runner import RISKY, Denied, Runner, View
 from .script import Action, BadLine, parse, place_named, whole
 from .system import MAC, desktop
-from .voice import means_stop
+from .voice import means_stop, plain, unfinished
 from . import benchmark, webosu
 
 SYSTEM = """You are ZeroDive. You operate a Windows PC for its user. You are given a task, what has been done, and the screen as a list of controls.
@@ -179,6 +180,7 @@ EVERY_STEP = CONFIG.get("ZERODIVE_VISION", "needed") == "always"
 REPEAT_WITHIN = 300      # seconds in which the same words mean "that did not work". Later they are simply a new request
 
 STOPPED = "stopped by the user"
+TOO_EARLY = "this waits until the user has said everything"
 NEW_WORDS, NEW_CHAT_ASKED, NO_REQUEST = "the user said something new", "the user started a new chat", "that was no request"
 NOT_MEANT = "that was not meant for ZeroDive"
 ACTING = {"open", "focus", "close", "minimize", "maximize", "click", "doubleclick", "rightclick", "type", "press", "scroll", "drag", "turn", "hover", "undo",
@@ -234,15 +236,58 @@ def simple_command(task: str) -> tuple[str, str] | None:
 _NEXT = re.compile(r"[.,;:!?]*\s+(?:and|then|to|for|which|where|with|that is|after that|over there|now|please)\b|[.,;:!?]+\s", re.I)
 
 
+# "Hey, listen, so I want you to open ...", "Yo, that was crazy. Can you open ...": a few words that ask for nothing, then the request
+_HAIL = re.compile(r"^(?:[\w']+[\s,.!]+){0,5}?(?:(?:i want you to|i need you to|i told you to|can you|could you|would you|will you)\s+(?:please\s+|just\s+)?"
+                   r"|(?:listen|look|yo|yeah|yes|alright|all right|well)[\s,.!]+(?:so\s+)?)(?=(?:open|launch|start)\b)", re.I)
+
+
 def opens_first(words: str, paused: bool) -> str:
     """The app that a request begins with opening, while the rest of it is still being spoken: "open Brave and se..." is "Brave".
     The name must be over: other words follow that cannot belong to it, or the speaker paused."""
-    words = _POLITE.sub("", words.strip())
+    words = _POLITE.sub("", _HAIL.sub("", words.strip()))
     end = _NEXT.search(words)
     if not end and not paused:
         return ""                        # "open note..."
     simple = simple_command(words[:end.start()] if end else words)
     return simple[1] if simple and simple[0] == "open" else ""
+
+
+# What may begin while the rest is still being spoken: it can be put right when the end of the sentence changes it.
+_SAFE = r"(?:open|launch|start|search|google|look up|look for|find|go|click|tap|select|choose|scroll|play|watch|switch|navigate|visit|show|press)"
+_LATER = (r"(?:close|quit|exit|delete|remove|send|reply|post|type|write|say|tell|buy|order|pay|book|save|submit|move|copy|paste|cut|rename|create|make|add|"
+          r"change|set|turn|put|fill|download|install|minimi[sz]e|maximi[sz]e|stop|pause|read|check|draw|mark|drag|undo|close)")
+_ASKS = r"(?:i want you to|i need you to|i want to|can you|could you|would you|will you|please|just|now|also|then|and|so|after that|over there|there|uh+|um+)"
+_BOUND = re.compile(rf"(?:[.,;:!?]+\s+(?:{_ASKS}[\s,]+)*|\s+(?:and|then|also|i want you to|can you|could you|after that)[\s,]+(?:{_ASKS}[\s,]+)*)(?=(?:{_SAFE}|{_LATER})\b)", re.I)
+_LEAD = re.compile(rf"^(?:[\w']+[\s,.!]+){{0,5}}?(?:(?:i want you to|i need you to|can you|could you|would you|will you)\s+(?:please\s+|just\s+)?"
+                   rf"|(?:listen|look|yo|yeah|yes|alright|all right|well)[\s,.!]+(?:so\s+)?)(?={_SAFE}\b)", re.I)
+_BEGINS = re.compile(rf"^{_SAFE}\b", re.I)
+_CHANGES = re.compile(r"\b(?:no|not|don't|never|instead|wait|stop|cancel|actually|unless|until|if|except|without|only|before|rather|i mean|i meant)\b", re.I)
+_BIG = re.compile(r"\b(?:game|level|round|match|test|puzzle|quiz|trainer|training|all|every|everything)\b", re.I)       # these go on for long, or reach far
+
+
+def first_steps(words: str, paused: bool) -> tuple[str, bool]:
+    """The part of a request that can be done while the user goes on speaking, and whether the request begins with something of that kind.
+    "Open Brave and search Wikipedia and loo..." is "Open Brave and search Wikipedia" once the next order begins. A step is over when another
+    one begins or the speaker paused. Nothing after a step that has to wait is done either, because the order matters."""
+    text = words.strip().replace("\u2019", "'")
+    if _CHANGES.search(text):
+        return "", False
+    lead = _LEAD.match(text)
+    at = lead.end() if lead else 0
+    at += len(text[at:]) - len(_POLITE.sub("", text[at:]))
+    cuts = [(at, at)] + [(m.start(), m.end()) for m in _BOUND.finditer(text, at)]
+    end, begins = 0, False
+    for n, (_, start) in enumerate(cuts):
+        last = n == len(cuts) - 1
+        stop = len(text) if last else cuts[n + 1][0]
+        step = text[start:stop].strip(" .,;:!?")
+        if not _BEGINS.match(step) or RISKY.search(step) or _BIG.search(step) or wants_answer(step):
+            break
+        begins = True
+        if last and not paused or len(step.split()) < 2 or unfinished(step):
+            break
+        end = stop
+    return text[at:end].strip(" .,;:!?") if end else "", begins
 
 
 def early_motion(words: str, paused: bool) -> str:
@@ -535,6 +580,10 @@ class Shot:
     taken: float
 
 
+class Reworded(Exception):
+    """The exact words are there, and they are not the draft that the model is reading."""
+
+
 class UnconfirmedClicks:
     """Remember weak visual clicks across replies, where the per-reply counters start over."""
 
@@ -700,13 +749,16 @@ class Agent:
     def run(self, task: str, during: str = "", exact=None, spoken: bool = False) -> Outcome:
         """`during` is the request that was still running when the user said this one. With `exact`, the task is a first
         draft of what was heard, and exact() waits for the right words. The model already reads the draft meanwhile.
+        exact.known(), where there is one, tells those words as soon as they are there, or "", and does not wait.
         Only `spoken` words can be meant for someone else."""
         self.start = time.perf_counter()
         self.out = Outcome("failed")
         self.exact, self.spoken = exact, spoken or bool(exact)
         self._before = list(self.runner.marks), copy.deepcopy(self.runner.allowed), set(self.runner.refused)
         self.log = (ROOT / "logs" / time.strftime("%Y%m%d-%H%M%S.jsonl")).open("a", encoding="utf-8") if self._logs() else None
-        self._write(**{"draft" if exact else "task": task})
+        self._write(**{"so_far" if self._early else "draft" if exact else "task": task})
+        if self._begun and time.perf_counter() - self._begun_at > self.OPENED_FOR:
+            self._begun, self._finished = (), None
         marked = [m.control for m in self.runner.marks if m.control]
         self.during, self._context = during, ""
         if not (during or self._pursuing):
@@ -721,8 +773,14 @@ class Agent:
             caution = "do not open it again" if self._opened.title else "do not repeat this step"
             self.out.history.append(f"{self._opened.line}  -> ok: done while the user was still speaking, so {caution}. {self._opened.note[:200]}")
             self._write(action=self._opened.line, status="ok", note="while the user was still speaking")
-        else:
+        elif not self._begun:
             self.runner.steps.next_request()
+        if self._begun:
+            self.out.actions += 1
+            self.out.history.extend(self._begun)
+            if not self._early:
+                self.out.history.append("(all of the above was done while the user was still speaking. Go on from there and do not repeat it. If the whole request asks for "
+                                        "something else than was done, put that right)")
         self.runner.watch.start()
         if CONFIG.get("ZERODIVE_ADAPTIVE_FPS") == "1" and self.model and self.model.vision:
             self.live = LiveVision()
@@ -739,8 +797,11 @@ class Agent:
                 self.hands.arm()
                 if self.newer():             # said before this one could even begin
                     raise Stopped(NEW_WORDS)
-            if exact and (simple_command(task) or means_the_mark(task)):
+            if exact and (self._begun or simple_command(task) or means_the_mark(task)):
                 self._heard_exactly()    # it runs without a model, so there is nothing to get ready
+            if not self._early and self._finished and self._all_done(self._finished[0]):
+                self.out.status, self.out.answer, self.out.calls = "done", self._finished[1].answer, self._finished[1].calls
+                return self.out          # it was all done before the last word was written down
             if self.exact or not self._quick(self.task, marked) or self._goes_on():
                 self._loop(marked)
         except Stopped as e:
@@ -761,7 +822,9 @@ class Agent:
             self.hands.disarm()
             self._opened = None
             self.out.seconds = time.perf_counter() - self.start
-            if self.out.answer not in (NO_REQUEST, NOT_MEANT):
+            if not self._early:
+                self._begun, self._finished = (), None
+            if not self._early and self.out.answer not in (NO_REQUEST, NOT_MEANT):
                 self._last = self._words, time.perf_counter()
                 self.chat.append(Turn(self.task, self.out.status, self.out.answer, list(self.out.history)))
             self._write(outcome=self.out.status, answer=self.out.answer, seconds=round(self.out.seconds, 2), calls=self.out.calls)
@@ -772,13 +835,51 @@ class Agent:
     def _begin_task(self) -> None:
         self.todo = []
         self.runner.allowed.next_task()
-        self.runner.downloads.begin()
+        if not self._begun:
+            self.runner.downloads.begin()
+
+    # --- while the user is still speaking -------------------------------------------------
+    _early = None                        # the words so far (.words, which grow, and .over()), while their first steps are being done
+    _begun: tuple = ()                   # what was done of the present request before it was all said
+    _begun_at = 0.0
+    _finished: tuple | None = None       # those words and their outcome, when that was all there is
+    EARLY_VERBS = {"open", "focus", "click", "type", "press", "scroll", "hover", "wait", "expect", "look", "read", "think", "done", "todo", "finished", "ignore"}
+    _PUTS_AWAY = re.compile(r"\b(?:delete|backspace|close|quit|exit)\b|f4|ctrl\+(?:shift\+)?[wqzx]\b", re.I)
+
+    def begin(self, speaking) -> None:
+        """Do the steps that were said so far, with everything that checks them. Only what can be put right: anything else waits for the whole
+        request, and so does every question to the user. run() then goes on from here."""
+        if not self.model or self._pursuing:
+            return
+        confirm = self.runner.confirm
+
+        def wait(_question):
+            raise Stopped(TOO_EARLY)
+        self.runner.confirm, self._early, self._finished = wait, speaking, None
+        try:
+            out = self.run(speaking.words)
+        finally:
+            self.runner.confirm, self._early = confirm, None
+        if out.history:
+            self._begun, self._begun_at = tuple(out.history), time.perf_counter()
+        if out.status == "done":
+            self._finished = plain(self.task), out
+
+    def _all_done(self, steps: str) -> bool:
+        """Is the whole request just these steps, with at most "can you" before them?"""
+        return plain(self.task).endswith(steps) and plain(first_steps(self.task, True)[0]) == steps
+
+    def _not_yet(self, action: Action) -> None:
+        """Raises when this has to wait for the whole request."""
+        if self._early and (self._early.over() or action.verb not in self.EARLY_VERBS or action.verb in ("press", "click") and self._PUTS_AWAY.search(action.raw)):
+            self._write(waits=action.raw)
+            raise Stopped(TOO_EARLY)
 
     def _set_task(self, task: str) -> None:
         self.task = self.runner.task = self._words = task
         rules = self.runner.instructions = Instructions.read(task, self.during)
         self._doubted = doubts(task, self._last[0], time.perf_counter() - self._last[1])
-        self._can_ignore = bool(self.spoken and not (self._opened or _addressed(task) or self._doubted
+        self._can_ignore = bool(self.spoken and not (self._opened or self._begun or _addressed(task) or self._doubted
                                                      or rules.replace or rules.mode or rules.limits or rules.literal is not None
                                                      or self.during and steering(task)))
         if not self.exact:               # not from a first draft of what was heard
@@ -923,6 +1024,47 @@ class Agent:
         work = self.runner.seen.window if self.runner.seen else None
         return what == "all" or bool(window and work and window.exe.lower() == work.exe.lower())
 
+    def _reworded(self) -> str:
+        """The exact words, when they are there and say something else than the draft."""
+        known = getattr(self.exact, "known", None)
+        words, bare = known() if known else "", lambda s: re.sub(r"\W+", " ", s).strip().lower()
+        return words if bare(words) and bare(words) != bare(self.task) else ""
+
+    def _unless_reworded(self, stream):
+        """The reply to a draft. It is given up as soon as the exact words turn out to be others, so nobody waits for an answer to the wrong ones."""
+        got, over = queue.Queue(), threading.Event()
+
+        def read() -> None:
+            try:
+                for piece in stream:
+                    if over.is_set():
+                        return
+                    got.put((piece, None))
+                got.put((None, None))
+            except BaseException as e:  # noqa: BLE001 - it is raised where the reply is read
+                got.put((None, e))
+            finally:
+                stream.close()
+        threading.Thread(target=read, daemon=True, name="ZeroDive draft").start()
+        try:
+            while True:
+                try:
+                    piece, problem = got.get(timeout=0.02)
+                except queue.Empty:
+                    self.hands.check()
+                    if self._early and self._early.over():
+                        raise Stopped(TOO_EARLY) from None
+                    if self._reworded():
+                        raise Reworded() from None
+                    continue
+                if problem:
+                    raise problem
+                if piece is None:
+                    return
+                yield piece
+        finally:
+            over.set()
+
     def _heard_exactly(self) -> bool:
         """Wait for the exact words of the request. True when they are the ones the model is already working on."""
         exact, self.exact = self.exact, None
@@ -959,6 +1101,7 @@ class Agent:
                 pass                     # the task ended just now, and this came from beside it
 
     def _do(self, action: Action):
+        self._not_yet(action)
         self._can_ignore = False
         if action.verb == "aim" and action.text and not re.search(rf"\b{action.text}\b", f"{self.task} {self.during}", re.I):
             action = replace(action, text="")        # a colour that only the model thought of. The player finds it in the picture
@@ -1066,6 +1209,9 @@ class Agent:
         while turns < (self.MAX_TURNS_GOAL if self._pursuing else self.MAX_TURNS):
             turns += 1
             self.hands.check()
+            if self._early and self._early.words != self.task:       # the user has said the next step meanwhile
+                self._set_task(self._early.words)
+                self._write(so_far=self.task)
             self.runner.answering = wants_answer(self.task) and not performed
             if turns > 1 and (want_image or settle or self._pursuing):
                 self.runner.settle()
@@ -1161,6 +1307,8 @@ class Agent:
             blind = 0         # lines in a row that an app without controls has not answered
             wrote: list[str] = []
             stream = self.model.stream(system, text, image, earlier=earlier, think=think, **extra)
+            if self._early or getattr(self.exact, "known", None):
+                stream = self._unless_reworded(stream)
             pending = None
             try:
                 if self.live and image:
@@ -1186,6 +1334,12 @@ class Agent:
                         break
                     if action is None:
                         continue
+                    if self._early:
+                        self._not_yet(action)
+                        if action.verb in ("todo", "finished"):
+                            continue             # a list of subtasks is for the whole request
+                        if action.verb == "done" and self._early.words != self.task:
+                            break                # there is a next step already
                     # A reply about the observed frame needs no control of the
                     # desktop. Never let this exemption carry over to a click.
                     answer = (action.verb in ("done", "show", "say", "read", "look", "goal", "todo", "finished") and not acted
@@ -1426,6 +1580,18 @@ class Agent:
                         note = (f"The last {blind} lines ran in an app that does not tell what they did, so the rest was held back. Look at the screenshot: "
                                 "is it as you meant? Correct what is wrong, then go on in small steps")
                         break
+            except Reworded:
+                words = self._reworded()
+                if not words or means_stop(words) or simple_command(words) or means_the_mark(words):
+                    self._heard_exactly()        # these need no model, so there is nothing to get ready
+                    other = True
+                else:                            # think about the right words now. They are taken with the first line, as always
+                    self._set_task(words)
+                    self._write(draft=words)
+                    want_image, told, turns = why == "asked for or stuck", before, turns - 1
+                    if self.live:
+                        self.live.again()
+                    continue
             except IncompleteReply as e:
                 note = f"{e}. Only the recorded steps ran. Recheck the current state and send the next complete line only."
                 failed, settle = True, True
@@ -1710,7 +1876,7 @@ class Agent:
         if self._doubted:
             guidance.append("The user repeated the last request or reported a mistake. Check the current screen and correct the mistake. Avoid repeating a failed approach.")
         if str(self.runner.allowed):
-            context.append(f"Already allowed for this task when needed: {self.runner.allowed}")
+            context.append(f"Already allowed when needed, without asking: {self.runner.allowed}")
         if self.runner.allowed.barred:
             guidance.append(f"The user does not want you to scroll {' or '.join(sorted(self.runner.allowed.barred))}.")
         if self.todo:
@@ -1725,6 +1891,9 @@ class Agent:
                             "type its name in one word with \\n, look, click its tile and choose the mode they said, such as Ultimate. Never click Start training or Next task for that: they begin something else. On the results page of another training, click Exit first. "
                             "Then click what starts it (Play), and write aim alone on the line below that click. When a results page is there after your aim, the training is over: "
                             "say the score with done, and do not play another one.")
+        if self._early:
+            guidance.append("The user is still speaking. These are only the first steps of the request. Do exactly these, nothing that was not said yet, and do not ask or "
+                            "tell anything. As soon as they are done, write done.")
         if self._can_ignore:
             guidance.append("The user can ask about anything or switch apps at any time. A new topic is a valid request. "
                             "Use ignore only for clear background speech such as a video or conversation with someone else. "

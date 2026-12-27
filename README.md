@@ -85,7 +85,7 @@ copy .env.example .env
 | "Play this game for me" on a wosu! or WebOsu tab | Starts watching for rings locally. Ask during the lead-in, before the first circle appears. Use the default Z and X keys in signed-out, offline practice. |
 | "Draw a circle around the dog", "make it blue and thicker" | Draws on the screen, then changes the drawing |
 | "Close this tab", "minimize Notepad" | Clicks the window's own button |
-| "You can reset as many times as you want" | Stops asking about that step for this task |
+| "You can reset as many times as you want" | Stops asking about that step |
 | "Don't reset, continue" | Skips that step and goes on |
 | "Stop", or press Esc | Stops |
 

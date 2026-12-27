@@ -357,7 +357,7 @@ class Panel:
         """The second plate: who writes down speech."""
         c, px, spec = self.body, self.px, self.app.hearing()
         provider = spec.partition(":")[0]
-        note = self.ears_note or ("Words appear while you speak." if models.listens_live(spec) else f"Free, and your voice stays on this {PC}." if spec == PC_EARS else "Live local drafts, then the service checks the final words.")
+        note = self.ears_note or ("Words appear while you speak." if models.listens_live(spec) else f"Free, and your voice stays on this {PC}." if spec == PC_EARS else "Only this service hears you.")
         words = c.create_text(px(14), 0, anchor="nw", width=self.wide - px(28), text=note, font=self.fonts["small"], fill=BAD if self.ears_bad else FAINT)
         tall = c.bbox(words)[3] - c.bbox(words)[1]
         high = px(4) + 2 * px(34) + tall + px(10)

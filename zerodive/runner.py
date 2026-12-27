@@ -129,6 +129,15 @@ class Apps:
             return ""
         return next((title for full in (want, "google " + want, "microsoft " + want) for title in self._apps if norm(title) == full), "")
 
+    COMMON = {"settings", "calendar", "mail", "photos", "camera", "clock", "maps", "store", "files", "weather", "notes", "terminal", "people",
+              "phone", "word", "music", "videos", "news", "tips", "paint", "recorder"}
+
+    def sure(self, name: str) -> str:
+        """The same, when nothing that may still follow can make it another app: not "Chrome", with Chrome Remote Desktop installed,
+        and not "settings", which may go on with "of Brave"."""
+        want, title = norm(name), self.exact(name)
+        return "" if want in self.COMMON or any(norm(x).startswith(want + " ") and x != title for x in self._apps) else title
+
     def find(self, name: str, wait: float = 15) -> tuple[str, str] | None:
         self._ready.wait(wait)
         if title := self.exact(name):            # not Chrome Remote Desktop
@@ -216,6 +225,7 @@ class Runner(Reflex):
     STILL = 2.5      # a screen without any movement for this long is not loading any more
     REACT = 0.7      # how long an app gets to show a reaction
     FIND = 4.0       # how long to wait for a control to appear
+    CALM = 0.15      # the picture stands still when nothing has moved for this long
 
     MARK_SECONDS = 120
 
@@ -662,13 +672,15 @@ class Runner(Reflex):
         if self._lively:
             seconds = min(seconds, 0.3)      # it did not stand still the last time either
         rect, end = desktop.frame_rect(window), time.perf_counter() + seconds
-        last, calm = self.eyes.screen.thumb(rect), 0
-        while time.perf_counter() < end and calm < 2:
-            self.hands.sleep(0.12)
-            now = self.eyes.screen.thumb(rect)
-            calm = calm + 1 if changed_fraction(last, now) < 0.01 else 0
-            last = now
-        self._lively = calm == 0
+        # Compared with how it was when it came to rest, not with the look before, so that a slow movement adds up.
+        rest, since, moving = self.eyes.screen.thumb(rect), time.perf_counter(), False
+        while (now := time.perf_counter()) < end and now - since < self.CALM:
+            self.hands.sleep(0.04)
+            picture = self.eyes.screen.thumb(rect)
+            moving = changed_fraction(rest, picture) >= 0.01
+            if moving:
+                rest, since = picture, time.perf_counter()
+        self._lively = moving
 
     def _clickable(self, c: Control, scene: Scene) -> tuple[int, int]:
         """A point on the control that no other window covers."""
@@ -761,10 +773,10 @@ class Runner(Reflex):
         return Picture(self.eyes.screen, scene.window.rect if scene.window else (0, 0, 10 ** 5, 10 ** 5), spot)
 
     # --- safety ---------------------------------------------------------------------------
-    def _ask(self, question: str, refused: str, kinds: set[str] = frozenset()) -> None:
+    def _ask(self, question: str, refused: str, kinds: set[str] = frozenset(), place: str = "") -> None:
         """May I? Not again if the user has allowed this kind of thing, in this program, for the whole task."""
         front = desktop.foreground()
-        place = desktop.exe_of(desktop.pid_of(front)).lower() if front else ""
+        place = place.lower() or (desktop.exe_of(desktop.pid_of(front)).lower() if front else "")
         if kinds & {"confirm", "accept"}:                # such a button can be about anything, so it is only for this window
             place += "|" + desktop.title(front)
         if self.allowed.covers(kinds, place):
@@ -776,9 +788,11 @@ class Runner(Reflex):
         if isinstance(allowed, str):
             allowed = self.allowed.answer(allowed, kinds, place) or allowed      # "yes, and don't ask again"
         elif allowed is True and self.allowed.lasting:
-            self.allowed.keep(kinds, place)
+            self.allowed.keep(kinds, place, True)
         elif not allowed:
             self.allowed.refuse(kinds)
+        if allowed is True and not kinds & EVERY_TIME:
+            self.allowed.latest, self.allowed.latest_place = set(kinds), place       # "don't ask me that again" may follow
         if allowed is not True:          # other words are never a yes
             words = allowed if isinstance(allowed, str) else ""
             if words:
@@ -2013,7 +2027,10 @@ class Runner(Reflex):
         top = win.rect[1]
         tabs = sum(c.role == "tab" and c.rect[1] < top + 90 for c in self.eyes.scene(1.0).controls)
         if tabs >= 4:
-            self._ask(f'ZeroDive wants to close the whole window "{win.title[:60]}"\nwith its {tabs} tabs', f'the user refused to close "{win.title[:60]}"')
+            # "Close all of them except the one with 64 tabs, and don't ask me": a big window may be that one, so it is asked for whatever was allowed.
+            spared = tabs >= 20 and re.search(r"\b(?:except|but not|other than|apart from|besides|keep|leave|(?:don.?t|do not|not) (?:close|touch))\b", self.task, re.I)
+            self._ask(f'ZeroDive wants to close the whole window "{win.title[:60]}"\nwith its {tabs} tabs', f'the user refused to close "{win.title[:60]}"',
+                      frozenset() if spared else {"close"}, win.exe)
 
     def do_undo(self, _a: Action) -> Result:
         self._last_click = None

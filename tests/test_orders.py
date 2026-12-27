@@ -92,7 +92,7 @@ def browser(monkeypatch, task, tabs):
     monkeypatch.setattr(runner.desktop, "activate", lambda *a: True)
     monkeypatch.setattr(runner.desktop, "title", lambda h: BRAVE.title)
     controls = [Control(n + 1, "tab", f"Tab {n}", (n * 40, 5, n * 40 + 38, 30)) for n in range(tabs)]
-    r = SimpleNamespace(task=task, window=lambda n: BRAVE if n.lower() == "brave" else None, eyes=SimpleNamespace(scene=lambda s=0: Scene(BRAVE, controls)), _ask=lambda q, refused: asked.append(q))
+    r = SimpleNamespace(task=task, window=lambda n: BRAVE if n.lower() == "brave" else None, eyes=SimpleNamespace(scene=lambda s=0: Scene(BRAVE, controls)), _ask=lambda q, refused, *_: asked.append(q))
     Runner._many_tabs(r, BRAVE)
     return asked
 

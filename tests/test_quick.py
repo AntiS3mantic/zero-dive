@@ -347,6 +347,50 @@ def heard_by(draft, exact, busy=False):
     return app, early, done, sentence
 
 
+def draft_run(a, draft, arrives, words, seconds=0.0):
+    """Run a draft whose exact words are there after `arrives` seconds. The model's first answer takes `seconds`."""
+    start, plain_stream, first = time.perf_counter(), a.model.stream, [True]
+
+    def slow(*args, **kwargs):
+        if first.pop() if first else False:
+            time.sleep(seconds)
+        yield from plain_stream(*args, **kwargs)
+
+    def exact():
+        time.sleep(max(0, start + arrives - time.perf_counter()))
+        return words
+    exact.known = lambda: words if time.perf_counter() - start >= arrives else ""
+    a.model.stream = slow
+    return a.run(draft, exact=exact), time.perf_counter() - start
+
+
+def test_a_wrong_draft_is_given_up_as_soon_as_the_words_are_there(make):
+    a = make('done "Home."\n', 'done "Late."\n')
+    out, seconds = draft_run(a, "now draw a hole", 0.1, "Now draw a home.", seconds=1.5)
+    assert out.answer == "Home." and seconds < 1.2
+    assert "Now draw a home." in a.model.asked[0][0] and "hole" not in a.model.asked[0][0]
+
+
+def test_a_right_draft_is_kept(make):
+    a = make('done "Home."\n')
+    out, _ = draft_run(a, "now draw a home", 0.05, "Now draw a home.", seconds=0.3)
+    assert out.answer == "Home." and out.calls == 1 and len(a.model.asked) == 1
+
+
+def test_nothing_runs_before_the_exact_words(make):
+    a, ran = make('click "Button 1"\n', 'done "ok"\n', 'done "ok"\n'), []
+    a.runner.run = lambda action: ran.append(action.raw) or Result("ok", "fine")
+    draft_run(a, "now press the first button here", 0.3, "Now what is this?")
+    assert not ran
+
+
+def test_the_words_can_be_seen_without_taking_them():
+    s = Sentence(np.zeros(10), "open")
+    assert s.known() == ""
+    s.write(0, "Open the")
+    assert s.known() == "Open the" and not s.taken and s.go_on() and s.known() == ""
+
+
 def test_a_request_starts_on_the_draft():
     app, early, done, sentence = heard_by("now draw a hole", "Now draw a home.")
     assert app.jobs.get_nowait() == ("now draw a hole", "", sentence) and app.busy and not done
@@ -473,7 +517,7 @@ def test_without_a_key_this_pc_writes_down_speech(monkeypatch):
         monkeypatch.setitem(models.CONFIG, name, "")
     assert isinstance(voice.services()["careful"], voice.OnPC) and models.ears() == models.PC_EARS
     monkeypatch.setitem(models.CONFIG, "ZERODIVE_STT", "openrouter:a/b")            # chosen, but its key is missing
-    assert isinstance(voice.services()["careful"], voice.OnPC) and models.ears() == models.PC_EARS
+    assert not any(voice.services().values()) and models.ears() == "openrouter:a/b"        # this PC never takes over by itself
     assert not any(voice.services("openrouter:a/b").values())                      # trying that one must say so instead
     monkeypatch.setitem(models.CONFIG, "OPENROUTER_API_KEY", "k")
     assert isinstance(voice.services()["careful"], voice.Careful) and models.ears() == "openrouter:a/b"
@@ -517,3 +561,19 @@ def test_a_retired_ear_still_writes_down_the_last_sentence(monkeypatch):
     ear.feed(np.concatenate([LOUD(0.5), QUIET(0.95)]))
     ear.retire()
     assert got[0].take(2) == "close brave" and not trouble
+
+
+def test_the_realtime_transcribers_are_listed_although_openrouter_files_them_under_text(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setitem(models.CONFIG, "OPENROUTER_API_KEY", "k")
+    listed = [{"id": "m/voxtral", "created": 1, "architecture": {"output_modalities": ["transcription"]}}]
+
+    def get(url, **_):
+        if url.endswith("/models"):
+            return SimpleNamespace(status_code=200, json=lambda: {"data": listed})
+        if url.endswith("realtime/endpoints"):
+            return SimpleNamespace(status_code=200, json=lambda: {"data": {"name": "Inworld: Realtime STT-1.5", "created": 2, "endpoints": [{}]}})
+        return SimpleNamespace(status_code=404, json=lambda: {"error": "gone"})
+    monkeypatch.setattr(models.httpx, "get", get)
+    assert [(o.id, o.title, o.price) for o in models.list_transcribers("openrouter")] == [
+        ("inworld/inworld-stt-1.5-realtime", "Realtime STT-1.5", "words appear while you speak"), ("m/voxtral", "m/voxtral", "")]

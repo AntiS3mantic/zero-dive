@@ -627,14 +627,15 @@ def service(spec: str) -> Live | Careful | OnPC | None:
 
 
 def services(spec: str = "") -> dict:
-    """What the ear needs, for this model, for the one chosen in the window, or for what .env says. Without any of them, this PC listens."""
+    """What the ear needs, for this model, for the one chosen in the window, or for what .env says.
+    This PC listens only when it is chosen, or when nothing is: never in place of a service that does not work."""
     chosen = spec or EARS.get("model", "")
     first = service(chosen or CONFIG.get("ZERODIVE_STT", ""))
     found = {"live": first if isinstance(first, Live) else None, "careful": first if isinstance(first, (Careful, OnPC)) else None, "backup": None}
     if not chosen:                       # a service chosen in the window is the only one that hears anything
         final, backup = (service(CONFIG.get(name, "")) for name in ("ZERODIVE_STT_FINAL", "ZERODIVE_STT_BACKUP"))
         found.update(careful=final or found["careful"], backup=backup)
-    if not spec and not any(found.values()):
+    if not chosen and not any(CONFIG.get(name) for name in ("ZERODIVE_STT", "ZERODIVE_STT_FINAL", "ZERODIVE_STT_BACKUP")):
         found["careful"] = OnPC()
     return found
 
@@ -673,6 +674,11 @@ class Sentence:
             self.version += 1
             return self.version
 
+    def known(self) -> str:
+        """The exact words when they are there already, without taking them: the user can still add to the sentence."""
+        with self._lock:
+            return "" if self.talking else self.text or ""
+
     def write(self, version: int, text: str) -> None:
         with self._lock:
             if version == self.version:
@@ -708,9 +714,10 @@ class Ear:
     START, KEEP = 0.4, 0.3       # how sure the detector must be to begin, and to go on
     QUIET = 0.75                 # seconds of silence that end a sentence. Shorter ones cut sentences at a pause for breath
     PAUSE = 1.40                 # the same, when the words so far cannot be the whole sentence ("open the ...")
-    EARLY = 0.45                 # start writing it down this early, so the text is ready when the silence is up
+    EARLY = 0.30                 # start writing it down this early, so the text is ready when the silence is up
     LEAD, LONGEST, SHORTEST = 0.50, 25.0, 0.20
     PEEK, BREATH = 0.35, 0.25    # `quick` listens in this often, and at a pause this short
+    SCOUT, SCOUTS = 0.9, 3       # `scout` is asked after this many seconds of speech, again after as many more, and this often at most
     JOIN = 2.0                   # speaking on this soon after a sentence makes it longer, unless ZeroDive already acts on it
 
     def __init__(self, heard, partial=lambda text: None, live: Live | None = None, public=None, careful: Careful | None = None,
@@ -723,8 +730,12 @@ class Ear:
         if not live and not self.careful:
             raise ValueError("no transcription model is set up. Right-click the bar to choose one")
         self.started = lambda: None      # somebody begins to speak
-        self.quick: OnPC | None = None   # writes down the words so far on this PC, again and again while the user speaks
+        self.quick: OnPC | None = None   # the model on this PC, only when it is the chosen one: writes down the words so far, again and again
         self.peeked = lambda text, paused: False  # gets those words. True: that was all it needs of this sentence
+        self.scout: Careful | None = None  # the chosen service on a connection of its own: writes down the words so far, a few times
+        self.scouting = lambda: False    # can anything be begun early now?
+        self._scouts, self._first = ThreadPoolExecutor(self.SCOUTS), threading.Lock()
+        self.progress = lambda text, paused, sentence: False   # does every step as soon as it is said. True: this sentence is in its hands
         self.preview = None            # optional early planning callback, same Sentence as the final transcript
         self._peeker, self._peeking = ThreadPoolExecutor(1), None
         self.trouble = lambda problem: None       # nobody could write down what was said
@@ -823,10 +834,11 @@ class Ear:
         words = plain(text)
         previous, self._previous = self._previous, words
         stable = bool(previous and (words == previous or words.startswith(previous + " ")))
-        if not self._peek_over and self.peeked(text, paused or stable and words == previous):
-            sentence.early = True
-            if ticket == self._ticket:
-                self._peek_over = True
+        self._begin(ticket, sentence, text, paused or stable and words == previous)
+        if ticket == self._ticket and self.progress(text, paused, sentence):
+            return   # what was said is being done, which is better than a plan
+        if self._scouted == 1 and self._scout_out and not self._peek_over and not paused:
+            return   # better words are about to come, and a plan would keep them from opening anything
         if not self.preview or self._offered or ticket != self._ticket or words in PHANTOMS:
             return
         # Prepare a plan during speech. Dispatch still waits for the final words.
@@ -841,6 +853,36 @@ class Ear:
         if len(words.split()) >= 3 and not unfinished(text) and (paused or stable and len(previous.split()) >= 4):
             self._offered = True
             self.preview(text, sentence)
+
+    def _begin(self, ticket: int, sentence: Sentence, text: str, paused: bool) -> None:
+        with self._first:                # two listeners, one beginning
+            if ticket == self._ticket and not self._peek_over and self.peeked(text, paused):
+                sentence.early = True
+                if ticket == self._ticket:
+                    self._peek_over = True
+
+    def _ask_scout(self) -> None:
+        """Have the first words written down exactly while the rest is still being spoken."""
+        if (not self.scout or self.live or self._over or self.saying or self._goes_on or self._peek_over or self._scouted >= self.SCOUTS
+                or self._voiced * BLOCK / RATE < self.SCOUT * (self._scouted + 1) or not self.scouting()):
+            return
+        self._scouted += 1
+        self._scout_out += 1
+        sound, ticket, sentence, scout = np.concatenate(self._sound), self._ticket, self._preview, self.scout
+
+        def ask():
+            text = None
+            try:
+                text = scout._ask(sound, self._terms())
+            finally:
+                if ticket == self._ticket:
+                    self._scout_out -= 1
+            if text is None:
+                if scout.problem[:3] in ("401", "402", "403", "429"):
+                    self.scout = None    # no credit for extras
+            elif text:
+                self._tell_peek(ticket, text, False)
+        self._scouts.submit(ask)
 
     def _peek(self, quiet: float) -> None:
         """The user is still speaking. Have the words so far written down on this PC, which takes a few hundredths of a second."""
@@ -862,6 +904,7 @@ class Ear:
             self._preview.write(0, "")   # mic closed or input discarded
         self._preview = Sentence(np.empty(0, dtype="float32"), "")
         self._previous, self._offered = "", False
+        self._scouted = self._scout_out = 0
         self._peek_at, self._peek_paused, self._peek_over = 0, False, False
         self.gate.reset()
         self._lead: deque = deque(maxlen=int(self.LEAD * RATE / BLOCK))
@@ -910,6 +953,8 @@ class Ear:
                     self._sound, self._voiced, self._silent = list(self._lead), 1, 0
                     self.last_voice = time.perf_counter()
                     self.started()
+                    if self.scout:
+                        self._scouts.submit(self.scout.warm)
                     if service := self.careful or (self.backup if not self.live.ready() else None):
                         self._pool.submit(service.warm)
                     last = self._last
@@ -940,6 +985,8 @@ class Ear:
                     self._reset()
                 continue
             self._peek(quiet)
+            if not quiet:
+                self._ask_scout()
             if quiet >= self.EARLY and self._early_at < 0:
                 self._early_at = length
                 if self.careful:

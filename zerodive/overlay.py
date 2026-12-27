@@ -74,7 +74,11 @@ def edge_point(box: Rect, toward: tuple[float, float]) -> tuple[float, float]:
 
 class _Painter:
     PEN = 900                            # pen speed: milliseconds for 1000 pixels, within the limits below
-    TRAIL, WISP = 0.16, 82               # the wisp behind the pointer: seconds until it is gone, and its length
+    TRAIL, WISP = 0.32, 130              # the wisp behind the pointer: seconds until it is gone, and its length
+    # Whole lines on top of each other, each shorter and wider: thin and faint at the end, without seams. The light green
+    # ones underneath show it on a dark window, the dark ones on a light one. Share of the length, width, colour, alpha.
+    VENOM = ((1, 5.5, 0x8CF07A, 60), (0.75, 8, 0x8CF07A, 60), (0.45, 10.5, 0x8CF07A, 70),
+             (1, 1.8, 0x0B0D0C, 60), (0.75, 3, 0x0B0D0C, 70), (0.5, 4.2, 0x0B0D0C, 80), (0.28, 5.4, 0x0B0D0C, 80))
 
     def __init__(self):
         self.canvas = ink.Canvas(*desktop.virtual_screen())
@@ -118,7 +122,7 @@ class _Painter:
         return lines, words, size, plate
 
     def _venom(self, now: float) -> None:
-        """A faint dark wisp right behind the pointer. It draws in as soon as the pointer rests."""
+        """A dark wisp with a light edge right behind the pointer. It draws in as soon as the pointer rests."""
         self.trail = [p for p in self.trail if now - p[2] < self.TRAIL]
         if not self.trail:
             return
@@ -138,8 +142,7 @@ class _Painter:
                 wisp.append((x + (x0 - x) * n / steps - (y0 - y) / long * sway, y + (y0 - y) * n / steps + (x0 - x) / long * sway))
             left -= long
             x, y, t = x0, y0, t0
-        # Whole lines on top of each other, each shorter and wider: thin and faint at the end, without seams.
-        for share, wide, colour, alpha in ((1, 4.8, 0x4F8A45, 26), (1, 1.8, 0x0B0D0C, 50), (0.75, 3, 0x0B0D0C, 45), (0.5, 4.2, 0x0B0D0C, 45), (0.28, 5.4, 0x0B0D0C, 45)):
+        for share, wide, colour, alpha in self.VENOM:
             self.canvas.line(wisp[:max(2, round(len(wisp) * share))], colour, wide * u, alpha)
 
     def draw(self) -> None:

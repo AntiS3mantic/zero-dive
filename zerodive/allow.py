@@ -26,6 +26,7 @@ KINDS = {
     "deactivate": r"deactivat(?:e|es|ing)",
     "confirm": r"confirm(?:ing|s)?",
     "accept": r"accept(?:ing|s)?|agree(?:ing|s)?",
+    "close": r"clos(?:e|es|ing)",        # a whole window with its tabs
     "run commands": r"(?:run|execut|typ|us)(?:e|ing)? (?:\w+ ){0,3}commands?",
 }
 # The same on buttons in other languages. Chinese, Japanese and Korean have no spaces between words.
@@ -57,7 +58,7 @@ def kinds(label: str, exe: str = "") -> set[str]:
     found = {k for k, words in KINDS.items() if re.search(rf"\b(?:{words})\b", label, re.I)} | foreign(label)
     if "reset" in found and (_WIPE.search(label) or exe.lower() in _SHELL):
         found = found - {"reset"} | {"wipe"}
-    return found or {"other"}
+    return found - {"close"} or {"other"}        # "Delete and close" is about deleting
 
 
 _AGAIN = r"(?: again(?: and again)?| any ?more| (?:each|every)(?: single)? time)"
@@ -93,6 +94,8 @@ class Heard:
         self.named: set[str] = set()     # may be done without asking
         self.withheld: set[str] = set()  # must be asked for
         self.ask_first = False           # "ask me first", without saying for what
+        self.again = False               # "don't ask": it lasts until a new chat, not only for the task
+        self.about: set[str] = set()     # what the other sentences are about: "Don't ask me. Close them"
         self.permits = False             # it says "permission" or "you can", not only "don't ask"
         text = re.sub(r"\s+", " ", text.replace("\u2019", "'")).strip().lower()
         self.agrees = bool(_AGREES.search(text))
@@ -107,6 +110,7 @@ class Heard:
                 continue
             if cut or may:
                 given, self.permits = True, self.permits or bool(may)
+                self.again = self.again or bool(cut)
             # A permission covers what comes after it; "don't ask" also what was said before it in the same sentence.
             around = _blank(sentence)
             if may and not cut:
@@ -122,7 +126,10 @@ class Heard:
                         self.withheld.add(kind)
                     elif cut or may:
                         self.named.add(kind)
+                    else:
+                        self.about.add(kind)
         self.named -= self.withheld
+        self.about -= self.withheld
         self.general = given and not self.named and not self.ask_first      # "don't ask me again", without saying for what
 
     @staticmethod
@@ -182,10 +189,15 @@ class Allowed:
     def __init__(self):
         self.barred: set[str] = set()    # ways it may not scroll, until the user asks for it again
         self.where: dict[str, str] = {}  # kind -> the program it is for; "" until it is first used
-        self.lasting = False             # "don't ask again": every yes from now on counts for the rest of the task
+        self.lasting = False             # "don't ask again": every yes from now on counts until a new chat
+        self.session: dict[str, set[str]] = {}   # kind -> the programs in which it is never asked again in this chat; "" until it is first used
+        self.latest: set[str] = set()    # what the user allowed last: "don't ask me that again" is about this,
+        self.latest_place = ""           # in this program
 
     def clear(self) -> None:
         self.where.clear()
+        self.session.clear()
+        self.latest = set()
         self.lasting = False
         self.barred = set()
 
@@ -198,49 +210,71 @@ class Allowed:
         self.barred = scrolling(text, self.barred)
         for kind in heard.withheld:
             self.where.pop(kind, None)
+            self.session.pop(kind, None)
+        self.latest -= heard.withheld
         if heard.ask_first:
             self.where.clear()
+            self.session.clear()
+            self.latest = set()
             self.lasting = False
         for kind in heard.named - EVERY_TIME:
             self.where[kind] = ""
+            if heard.again:
+                self.session.setdefault(kind, {""})
         if heard.general:
             self.lasting = True
+            if heard.again and not heard.refuses:
+                for kind in heard.about - EVERY_TIME:
+                    self.session.setdefault(kind, {""})
+                for kind in self.latest - EVERY_TIME:
+                    self.session.setdefault(kind, set()).add(self.latest_place)
         return heard
 
     def answer(self, text: str, asked: set[str], place: str) -> bool:
         """The user answered a question with more than yes or no. True if that allows what was asked."""
         if text == ALWAYS:
-            self.keep(asked, place)
+            self.keep(asked, place, True)
             return True
+        self.latest = set()              # these words are about the question, not about what was allowed before it
         heard = self.hear(text)
         if heard.named:
+            if heard.again and not heard.refuses and asked <= heard.named:
+                self.keep(asked, place, True)
             return asked <= heard.named and self.covers(asked, place)
         if not heard.general:
             return False
         if heard.refuses:                # "no, and don't ask again"
             self.refuse(asked)
             return False
-        if not (heard.permits or heard.agrees or asked <= WHOLE_CHAT):   # "don't ask me again" alone could also mean no
+        if not (heard.permits or heard.agrees or asked <= WHOLE_CHAT | heard.about):   # "don't ask me again" alone could also mean no
             return False
-        self.keep(asked, place)
+        self.keep(asked, place, heard.again)
         return True
 
-    def keep(self, asked: set[str], place: str) -> None:
+    def keep(self, asked: set[str], place: str, session: bool = False) -> None:
         for kind in asked - EVERY_TIME:
             self.where[kind] = place
+            if session or self.lasting or kind in self.session:
+                self.session[kind] = self.session.get(kind, set()) - {""} | {place}
 
     def refuse(self, asked: set[str]) -> None:
         self.lasting = False
+        self.latest -= asked
         for kind in asked:
             self.where.pop(kind, None)
+            self.session.pop(kind, None)
 
     def covers(self, asked: set[str], place: str) -> bool:
         if not asked or asked & EVERY_TIME:
             return False
-        if not all(self.where[k] in ("", place) if k in self.where else self.lasting and k in WHOLE_CHAT for k in asked):
+        def may(kind: str) -> bool:
+            if self.session.get(kind, set()) & {"", place}:
+                return True
+            return self.where[kind] in ("", place) if kind in self.where else self.lasting and kind in WHOLE_CHAT
+        if not all(may(kind) for kind in asked):
             return False
         self.keep(asked, place)
         return True
 
     def __str__(self) -> str:
-        return ", ".join(sorted(self.where))
+        return ", ".join(sorted({*self.where, *self.session}))
