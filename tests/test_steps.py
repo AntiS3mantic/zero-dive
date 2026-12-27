@@ -8,8 +8,8 @@ import pytest
 
 from test_early import bar  # noqa: F401 - a fixture
 from test_goal import make  # noqa: F401 - a fixture
-from test_quick import ear_with
-from zerodive.agent import TOO_EARLY, first_steps
+from test_quick import LOUD, QUIET, FakeLive, ear_with
+from zerodive.agent import TOO_EARLY, complete, first_steps
 from zerodive.app import Sofar
 from zerodive.runner import Denied, Result
 from zerodive.voice import Sentence
@@ -23,13 +23,15 @@ from zerodive.voice import Sentence
     ("Click the first video and scroll down.", True, "Click the first video and scroll down"), ("Search for", True, ""),
     ("Minimize the current tab and then open", False, "Minimize the current tab"), ("Minimize this and open Brave and go to the Wikipedia page", False, "Minimize this and open Brave"),
     ("Make the Brave window full screen. And then open the first link", False, "Make the Brave window full screen"), ("Can you maximize Brave and scroll", False, "maximize Brave"),
-    ("Fullscreen the Brave window", True, "Fullscreen the Brave window")])
+    ("Fullscreen the Brave window", True, "Fullscreen the Brave window"),
+    ("An open ChatGPT.", True, "open ChatGPT"), ("Close Brave and open", False, "Close Brave"), ("Oh. Close the brave. And also close", False, "Close the brave"),
+    ("Open Chrome and close Brave and search for it", True, "Open Chrome and close Brave and search for it")])
 def test_which_steps_are_over(said, paused, steps):
     assert first_steps(said, paused) == (steps, True)
 
 
 @pytest.mark.parametrize("said, steps", [
-    ("Close Brave and open Chrome", ""), ("Open Chrome and close Brave and search for it", "Open Chrome"), ("Open Discord and send hi to Sam.", "Open Discord"),
+    ("Close Brave", ""), ("Open Chrome and close Brave", "Open Chrome"), ("Close this and open Chrome", ""), ("Close Brave, no, Chrome.", ""), ("Open Discord and send hi to Sam.", "Open Discord"),
     ("Open Notepad and type hello.", "Open Notepad"), ("Open Brave, no wait, open Chrome.", ""), ("Close all of them except the 64 tabs.", ""),
     ("Click delete and open Brave.", ""), ("What is on the screen?", ""), ("Play the game.", ""), ("I told him to open it and then he left.", ""),
     ("Open the shop and buy the first one.", "Open the shop"), ("Don't open Brave.", ""),
@@ -174,3 +176,121 @@ def test_a_sentence_in_hand_gets_no_plan(monkeypatch):
     for _ in range(3):
         ear._tell_peek(ear._ticket, "Click the first red button and wait for it", True)
     ear.retire()
+
+
+# --- pauses in between ------------------------------------------------------------------------
+@pytest.mark.parametrize("said, good", [
+    ("Oh. Close the brave.", True), ("And also close Claude Code.", True), ("Minimize this tab and open Brave.", True), ("Oh.", False), ("Open the", False), ("Close all of them except Brave.", False),
+    ("Open Notepad and type hello.", False), ("Play this game.", False), ("Click delete.", False), ("What is this?", False), ("Open Brave, no, Chrome.", False)])
+def test_what_needs_no_more_words(said, good):
+    assert complete(said) == good
+
+
+def test_whole_steps_are_used_although_the_user_speaks_again():
+    s = Sentence(np.zeros(10), "")
+    s.write(0, "Oh. Close the brave.")
+    assert s.go_on()
+    began = time.perf_counter()
+    assert s.take(5, quiet=1.5, complete=complete) == "Oh. Close the brave." and time.perf_counter() - began < 0.5
+    assert s.more(np.zeros(20), "") == 0 and s.text == "Oh. Close the brave."            # the rest is a request of its own
+    s = Sentence(np.zeros(10), "")
+    s.write(0, "Send it to Sam.")
+    s.go_on()
+    assert s.take(0.3, complete=complete) == "Send it to Sam." and time.perf_counter() - began > 0.3     # that waited
+
+
+def test_the_words_after_a_pause_are_not_lost_when_the_first_are_in_use(monkeypatch):
+    ear, got, _, _ = ear_with(None, monkeypatch, live=FakeLive("Close Brave.", "And open Chrome."))
+    ear.feed(np.concatenate([LOUD(0.5), QUIET(0.95), LOUD(0.3)]))
+    assert got[0].take(1, complete=complete) == "Close Brave."            # the user is speaking again
+    ear.feed(np.concatenate([LOUD(0.3), QUIET(0.95)]))
+    assert len(got) == 2 and got[1].take(1) == "And open Chrome."
+    ear.retire()
+
+
+def test_a_careful_service_does_not_repeat_the_words_in_use(monkeypatch):
+    lengths = []
+    service = type("S", (), {"model": "s", "problem": "", "warm": lambda self: None,
+                             "__call__": lambda self, sound, names=(), wanted=None: lengths.append(len(sound)) or "Close Brave."})()
+    ear, got, _, _ = ear_with(service, monkeypatch)
+    ear.feed(np.concatenate([LOUD(0.5), QUIET(0.95), LOUD(0.5), QUIET(0.45)]))      # the second request already has both parts
+    assert got[0].take(1, complete=complete)
+    ear.feed(QUIET(0.5))
+    assert len(got) == 2 and got[1].take(1) and lengths[-1] < lengths[-2]
+    ear.retire()
+
+
+def test_each_step_begins_while_the_user_speaks_on_after_a_pause(bar, monkeypatch):  # noqa: F811
+    ear, got, _, _ = ear_with(None, monkeypatch, live=FakeLive("Minimize Brave.", "and open Chrome and scroll down."))
+    ear.progress = bar._progress
+    ear.feed(LOUD(0.5))
+    ear._words(ear._line, "Minimize Brave.", True)
+    shown(bar)
+    job = bar.jobs.get_nowait()
+    assert job.words == "Minimize Brave"
+    ear.feed(np.concatenate([QUIET(0.95), LOUD(0.5)]))
+    ear._words(ear._line, "and open Chrome and scroll", False)
+    shown(bar)
+    assert job.words == "Minimize Brave. and open Chrome" and len(got) == 1 and got[0].talking      # still being spoken
+    ear.retire()
+
+
+def test_no_step_is_begun_beside_the_request_itself(bar):  # noqa: F811
+    s = Sentence(np.zeros(10), "")
+    bar._progress("Open Brave and search", False, s)
+    shown(bar)
+    bar.jobs.get_nowait().ended = True
+    bar.busy = True
+    bar._progress("Open Brave and search Wikipedia and scroll", False, s)
+    shown(bar)
+    assert bar.jobs.empty()
+
+
+def test_whole_steps_are_taken_before_the_model_answers(agent):
+    a, _ = agent('click "Button 1"\n', 'done "ok"\n')
+    asked = []
+    exact = lambda: asked.append(len(a.model.asked)) or "Click the first button and scroll down."
+    exact.known = lambda: "Click the first button and scroll down."
+    a.run("Click the first button and scroll down.", exact=exact)
+    assert asked == [0]                  # the user can say the next thing meanwhile, and it is not held back
+
+
+# --- closing, and steps that need no model ------------------------------------------------------
+def with_windows(a, *names):
+    from types import SimpleNamespace
+    a.runner.window = lambda name: next((SimpleNamespace(hwnd=n, exe=x + ".exe", title=x) for n, x in enumerate(names, 1) if x.lower() == name.lower()), None)
+    a.runner.apps._apps = {x: x for x in names}
+
+
+def test_steps_without_a_model_are_done_at_once(agent):
+    a, ran = agent()
+    with_windows(a, "Brave", "Chrome", "Paint")
+    a.begin(so_far("Close Brave"))
+    a.begin(so_far("Close Brave and minimize Chrome and open Paint"))
+    assert ran == ['close "Brave"', 'minimize "Chrome"', 'open "Paint"'] and not a.model.asked
+    out = a.run("Close Brave and minimize Chrome and open Paint.", exact=lambda: "Close Brave and minimize Chrome and open Paint.")
+    assert out.status == "done" and len(ran) == 3 and not a.model.asked
+
+
+def test_the_model_goes_on_after_the_quick_steps(agent):
+    a, ran = agent('click "Button 1"\n', 'done "ok"\n')
+    with_windows(a, "Brave", "Paint")
+    a.begin(so_far("Open Paint and click the first button"))
+    assert ran == ['open "Paint"', 'click "Button 1"'] and 'open "Paint"' in a.model.asked[0][0]
+
+
+def test_a_half_done_request_does_not_begin_again(agent):
+    a, ran = agent('close "Paint"\n', 'done "ok"\n')
+    with_windows(a, "Brave", "Paint")
+    a.begin(so_far("Close Brave and click the first button"))
+    assert ran == ['close "Brave"'] and not a._finished            # "Paint" was only the model's idea
+    a.begin(so_far("Close Brave and click the first button and minimize Paint"))
+    assert ran.count('close "Brave"') == 1
+
+
+def test_claude_code_is_the_window_of_claude(monkeypatch):
+    from types import SimpleNamespace
+    from zerodive import runner
+    open_now = [SimpleNamespace(hwnd=1, title="Voice transcription", exe="claude.exe", cls=""), SimpleNamespace(hwnd=2, title="Home", exe="visual studio.exe", cls="")]
+    monkeypatch.setattr(runner.desktop, "windows", lambda minimized=False: open_now)
+    assert runner.Runner.window("Claude Code").hwnd == 1 and runner.Runner.window("Cloud Code") is None

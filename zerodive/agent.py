@@ -266,31 +266,68 @@ _ASKS = r"(?:i want you to|i need you to|i want to|can you|could you|would you|w
 _BOUND = re.compile(rf"(?:[.,;:!?]+\s+(?:{_ASKS}[\s,]+)*|\s+(?:and|then|also|i want you to|can you|could you|after that)[\s,]+(?:{_ASKS}[\s,]+)*)(?=(?:{_SAFE}|{_LATER})\b)", re.I)
 _LEAD = re.compile(rf"^(?:[\w']+[\s,.!]+){{0,5}}?(?:(?:i want you to|i need you to|can you|could you|would you|will you)\s+(?:please\s+|just\s+)?"
                    rf"|(?:listen|look|yo|yeah|yes|alright|all right|well)[\s,.!]+(?:so\s+)?)(?={_SAFE}\b)", re.I)
+_ALSO = re.compile(rf"^(?:{_ASKS}[\s,.]+)+", re.I)
 _BEGINS = re.compile(rf"^{_SAFE}\b", re.I)
 _CHANGES = re.compile(r"\b(?:no|not|don't|never|instead|wait|stop|cancel|actually|unless|until|if|except|without|only|before|rather|i mean|i meant)\b", re.I)
 _BIG = re.compile(r"\b(?:game|level|round|match|test|puzzle|quiz|trainer|training|all|every|everything)\b", re.I)       # these go on for long, or reach far
 
 
+def _closes(step: str) -> str:
+    """The window that this step closes by its name, or "". Unsaved work still asks before it is gone. "Close this" or "close all" is no name."""
+    simple = simple_command(step)
+    return simple[1] if simple and simple[0] == "close" and simple[1] not in ("this", "this tab") else ""
+
+
+# After a pause, "And open ..." is often written down as "An open ..." or "A closed ..."
+_AND = re.compile(r"^(?:(?:oh|uh+|um+)[\s,.]+)*an?\s+(?=(?:open|launch|close|minimi[sz]e|maximi[sz]e|click|scroll|go to|full ?screen)\b)", re.I)
+
+
+def _split(words: str) -> tuple[str, int, list[tuple[int, int, str]]]:
+    """The text, where its first order begins, and every order in it: (start, stop, words)."""
+    text = words.strip().replace("\u2019", "'")
+    lead = _AND.match(text) or _LEAD.match(text)
+    at = lead.end() if lead else 0
+    at += len(text[at:]) - len(_POLITE.sub("", text[at:]))
+    at += len(text[at:]) - len(_ALSO.sub("", text[at:]))
+    cuts = [(at, at)] + [(m.start(), m.end()) for m in _BOUND.finditer(text, at)]
+    stops = [cut[0] for cut in cuts[1:]] + [len(text)]
+    return text, at, [(start, stop, text[start:stop].strip(" .,;:!?")) for (_, start), stop in zip(cuts, stops)]
+
+
+def _can_begin(step: str) -> bool:
+    """May this be done before the whole request is known?"""
+    return bool((_BEGINS.match(step) or _closes(step)) and not (RISKY.search(step) or _BIG.search(step) or wants_answer(step)))
+
+
+def _is_whole(step: str) -> bool:
+    return len(step.split()) > 1 and not unfinished(step)
+
+
+def orders(words: str) -> list[str]:
+    """The single steps of a request, in order."""
+    return [step for _, _, step in _split(words)[2]]
+
+
+def complete(words: str) -> bool:
+    """Only whole steps of the kind that may begin early. More words after a pause add to them, so nobody has to wait for those."""
+    return not _CHANGES.search(words.replace("\u2019", "'")) and all(_can_begin(step) and _is_whole(step) for step in orders(words))
+
+
 def first_steps(words: str, paused: bool) -> tuple[str, bool]:
     """The part of a request that can be done while the user goes on speaking, and whether the request begins with something of that kind.
     "Open Brave and search Wikipedia and loo..." is "Open Brave and search Wikipedia" once the next order begins. A step is over when another
-    one begins or the speaker paused. Nothing after a step that has to wait is done either, because the order matters."""
-    text = words.strip().replace("\u2019", "'")
+    one begins or the speaker paused; closing a window waits for the next order, because "Close Brave ... no, Chrome" would be too late.
+    Nothing after a step that has to wait is done either, because the order matters."""
+    text, at, steps = _split(words)
     if _CHANGES.search(text):
         return "", False
-    lead = _LEAD.match(text)
-    at = lead.end() if lead else 0
-    at += len(text[at:]) - len(_POLITE.sub("", text[at:]))
-    cuts = [(at, at)] + [(m.start(), m.end()) for m in _BOUND.finditer(text, at)]
     end, begins = 0, False
-    for n, (_, start) in enumerate(cuts):
-        last = n == len(cuts) - 1
-        stop = len(text) if last else cuts[n + 1][0]
-        step = text[start:stop].strip(" .,;:!?")
-        if not _BEGINS.match(step) or RISKY.search(step) or _BIG.search(step) or wants_answer(step):
+    for n, (_, stop, step) in enumerate(steps):
+        last = n == len(steps) - 1
+        if not _can_begin(step):
             break
-        begins = True
-        if last and not paused or len(step.split()) < 2 or unfinished(step):
+        begins = begins or bool(_BEGINS.match(step)) or not last
+        if last and (not paused or _closes(step)) or not _is_whole(step):
             break
         end = stop
     return text[at:end].strip(" .,;:!?") if end else "", begins
@@ -816,11 +853,14 @@ class Agent:
                 self.hands.arm()
                 if self.newer():             # said before this one could even begin
                     raise Stopped(NEW_WORDS)
-            if exact and (self._begun or simple_command(task) or means_the_mark(task)):
-                self._heard_exactly()    # it runs without a model, so there is nothing to get ready
+            known = getattr(exact, "known", None)
+            if exact and (self._begun or simple_command(task) or means_the_mark(task) or known and complete(known())):
+                self._heard_exactly()    # it runs without a model, or its words are final: what is said from now on is a new request
             if not self._early and self._finished and self._all_done(self._finished[0]):
                 self.out.status, self.out.answer, self.out.calls = "done", self._finished[1].answer, self._finished[1].calls
                 return self.out          # it was all done before the last word was written down
+            if self._early and self._quick_steps(marked):
+                return self.out
             if self.exact or not self._quick(self.task, marked) or self._goes_on():
                 self._loop(marked)
         except Stopped as e:
@@ -910,6 +950,7 @@ class Agent:
     _begun: tuple = ()                   # what was done of the present request before it was all said
     _begun_at = 0.0
     _finished: tuple | None = None       # those words and their outcome, when that was all there is
+    _steps_done = 0                      # how many steps of the request that is being spoken are done
     EARLY_VERBS = {"open", "focus", "minimize", "maximize", "click", "type", "press", "scroll", "hover", "wait", "expect", "look", "read", "think", "done", "todo", "finished", "ignore"}
     _PUTS_AWAY = re.compile(r"\b(?:delete|backspace|close|quit|exit)\b|f4|ctrl\+(?:shift\+)?[wqzx]\b", re.I)
 
@@ -919,6 +960,8 @@ class Agent:
         if not self.model or self._pursuing:
             return
         confirm = self.runner.confirm
+        before = self._finished and self._begun and plain(speaking.words).startswith(self._finished[0])
+        self._steps_done = self._steps_done if before else 0
 
         def wait(_question):
             raise Stopped(TOO_EARLY)
@@ -930,7 +973,25 @@ class Agent:
         if out.history:
             self._begun, self._begun_at = tuple(out.history), time.perf_counter()
         if out.status == "done":
-            self._finished = plain(self.task), out
+            self._finished, self._steps_done = (plain(self.task), out), len(orders(self.task))
+        else:
+            self._steps_done = 0
+
+    def _quick_steps(self, marked: list) -> bool:
+        """"Close Brave and open Chrome": each step that needs no model is done at once. True when none is left."""
+        steps = orders(self.task)
+        if len(steps) == 1 or self._begun and not self._steps_done:
+            return False                     # a single one goes the usual way, and so does what is only half done
+        for n, step in enumerate(steps[self._steps_done:], self._steps_done):
+            simple = simple_command(step)
+            if not simple or n and simple[1] in ("this", "this tab"):
+                return False
+            if not self._quick(step, marked):
+                return False
+            self.hands.check()
+            if self._early.over():
+                raise Stopped(TOO_EARLY)
+        return bool(steps[self._steps_done:])
 
     def _all_done(self, steps: str) -> bool:
         """Is the whole request just these steps, with at most "can you" before them?"""
@@ -938,9 +999,15 @@ class Agent:
 
     def _not_yet(self, action: Action) -> None:
         """Raises when this has to wait for the whole request."""
-        if self._early and (self._early.over() or action.verb not in self.EARLY_VERBS or action.verb in ("press", "click") and self._PUTS_AWAY.search(action.raw)):
+        if self._early and (self._early.over() or action.verb not in self.EARLY_VERBS and not self._named_to_close(action) or action.verb in ("press", "click") and self._PUTS_AWAY.search(action.raw)):
             self._write(waits=action.raw)
             raise Stopped(TOO_EARLY)
+
+    def _named_to_close(self, action: Action) -> bool:
+        """Is it the window that the user has said to close, by its name? Never one that only the model thought of."""
+        window = self.runner.window(action.text) if action.verb == "close" and action.text and action.words != ("tab",) else None
+        named = (self.runner.window(name) for step in orders(self.task) if (name := _closes(step)))
+        return bool(window and any(x and x.hwnd == window.hwnd for x in named))
 
     def _set_task(self, task: str) -> None:
         self.task = self.runner.task = self._words = task

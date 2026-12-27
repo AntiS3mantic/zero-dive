@@ -678,8 +678,10 @@ class Sentence:
             self._lock.notify_all()
 
     def more(self, sound: np.ndarray, draft: str) -> int:
-        """The user said more, so everything is written down again, in one piece."""
+        """The user said more, so everything is written down again, in one piece. 0 when somebody already works with the first part."""
         with self._lock:
+            if self.taken:
+                return 0
             self.sound, self.draft, self.text = sound, draft, None
             self.talking, self.ended = False, time.perf_counter()
             self.version += 1
@@ -696,14 +698,17 @@ class Sentence:
                 self.text = text
                 self._lock.notify_all()
 
-    def take(self, seconds: float = 30, quiet: float = 0, cancelled=None) -> str:
+    def take(self, seconds: float = 30, quiet: float = 0, cancelled=None, complete=lambda text: False) -> str:
         """The exact words, as soon as they are there and the user was silent for `quiet` seconds, longer when the
-        sentence cannot be over yet. After this, more words are a new sentence."""
+        sentence cannot be over yet. After this, more words are a new sentence. Words that are `complete` can be used
+        at once, even when the user is speaking again."""
         end = time.perf_counter() + seconds
         with self._lock:
             while (now := time.perf_counter()) < end:
                 if cancelled and cancelled():
                     return ""
+                if self.text and complete(self.text):
+                    break
                 if self.text is None or self.talking:
                     self._lock.wait(min(0.1, end - now) if cancelled else end - now)
                     continue
@@ -711,7 +716,7 @@ class Sentence:
                 if rest <= 0:
                     break
                 self._lock.wait(min(0.1, rest) if cancelled else rest)
-            self.taken = True
+            self.taken, self.talking = True, False
             return self.draft if self.text is None else self.text
 
 
@@ -754,7 +759,7 @@ class Ear:
         self._last: Sentence | None = None    # the sentence before this one
         self._goes_on: Sentence | None = None  # the sentence that is being continued
         self._pool = ThreadPoolExecutor(8)
-        self._exact: tuple = (0, 0, None, [True])     # the same sound, already on its way to be written down
+        self._exact: tuple = (0, 0, None, [True], False)     # the same sound, already on its way to be written down
         self.gate = SpeechGate()
         self.live = live
         if live:
@@ -833,14 +838,26 @@ class Ear:
         self._blocks.put(None)
 
     # --- the words so far -------------------------------------------------------------------
-    def _tell_peek(self, ticket: int, text: str | None, paused: bool, live: bool = False) -> None:
-        """Keep showing words after the first action. Only one plan per utterance."""
+    def _continued(self) -> Sentence | None:
+        """The sentence that these words are added to, unless ZeroDive already works on it."""
+        before = self._goes_on
+        return before if before and not before.taken else None
+
+    def _tell_peek(self, ticket: int, text: str | None, paused: bool, live: bool = False, whole: bool = False) -> None:
+        """Keep showing words after the first action. Only one plan per utterance. `whole`: with the words before the pause."""
         sentence = self._preview
         if not sentence or not text or ticket != self._ticket or self._over or self.saying:
             return
+        before = self._continued()
+        if whole and not before:
+            return                       # its first part is being done already
         if not live and not self.live:
             self._so_far(text)
-        if self._goes_on or sentence.planning:
+        if before:                       # after a pause: the steps go on, but no second plan
+            if not before.planning:
+                self.progress(text if whole else joined([before.text or before.draft, text]), paused, before)
+            return
+        if sentence.planning:
             return
         words = plain(text)
         previous, self._previous = self._previous, words
@@ -874,7 +891,7 @@ class Ear:
 
     def _ask_scout(self) -> None:
         """Have the first words written down exactly while the rest is still being spoken."""
-        if (not self.scout or self.live or self._over or self.saying or self._goes_on or self._peek_over or self._scouted >= self.SCOUTS
+        if (not self.scout or self.live or self._over or self.saying or self._continued() or self._peek_over or self._scouted >= self.SCOUTS
                 or self._voiced * BLOCK / RATE < self.SCOUT * (self._scouted + 1) or not self.scouting()):
             return
         self._scouted += 1
@@ -1001,13 +1018,13 @@ class Ear:
             if quiet >= self.EARLY and self._early_at < 0:
                 self._early_at = length
                 if self.careful:
-                    sound = np.concatenate(self._sound)
-                    if self._goes_on:
-                        sound = np.concatenate([self._goes_on.sound, sound])
+                    sound, before = np.concatenate(self._sound), self._continued()
+                    if before:
+                        sound = np.concatenate([before.sound, sound])
                     wanted = [True]
-                    self._exact = (self._ticket, length, self._pool.submit(self.careful, sound, self._terms(), lambda: wanted[0]), wanted)
+                    self._exact = (self._ticket, length, self._pool.submit(self.careful, sound, self._terms(), lambda: wanted[0]), wanted, bool(before))
                     # It hears names better than the quick one, and may answer while the user goes on after this pause.
-                    self._exact[2].add_done_callback(lambda done, ticket=self._ticket: self._tell_peek(ticket, done.result(), True))
+                    self._exact[2].add_done_callback(lambda done, ticket=self._ticket, whole=bool(before): self._tell_peek(ticket, done.result(), True, whole=whole))
                 if self.live:
                     self.live.pause(self._line)
             enough = self.PAUSE if self._more == (self._ticket, self._early_at) else self.QUIET
@@ -1025,12 +1042,14 @@ class Ear:
         """The sentence seems to be over. Its exact words are on their way; until somebody uses them, the user can still add to it."""
         sound, before, over = np.concatenate(self._sound), self._goes_on, self._over
         ready = self._exact[:2] == (self._ticket, self._early_at)
-        if before:
-            sound = np.concatenate([before.sound, sound])
+        version = before.more(np.concatenate([before.sound, sound]), before.draft) if before else 0
+        if version:
             before.wanted[0] = False
-            sentence, version = before, before.more(sound, before.draft)
+            sentence, sound = before, before.sound
         else:
-            sentence, self._preview, version = self._preview, None, 0
+            if ready and self._exact[4]:     # ZeroDive began with the first part, so this is a request of its own, without those words
+                self._exact[3][0] = ready = False
+            sentence, self._preview = self._preview, None
             sentence.sound, sentence.ended = sound, time.perf_counter()
         self._goes_on, self._last = None, sentence
         sentence.wanted = wanted = self._exact[3] if ready else [True]

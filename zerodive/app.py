@@ -17,7 +17,7 @@ from tkinter import font as tkfont
 from PIL import Image, ImageDraw, ImageTk
 
 from . import ink, models
-from .agent import NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, beside, early_motion, first_steps, opens_first, steering, wants_answer
+from .agent import NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, beside, complete, early_motion, first_steps, opens_first, steering, wants_answer
 from .allow import ALWAYS
 from .eyes import Eyes
 from .hands import Hands
@@ -1007,7 +1007,7 @@ class App:
         stops = self.stops
 
         def wait():
-            exact = sentence.take(quiet=1.5 if self.busy and not self.interrupted else 0)
+            exact = sentence.take(quiet=1.5 if self.busy and not self.interrupted else 0, complete=complete)
             def finish():
                 if stops == self.stops:
                     self.submit(exact, spoken=True, over=over)
@@ -1022,7 +1022,7 @@ class App:
         if sentence.planning:
             text = sentence.take(seconds=55, cancelled=lambda: stops != self.stops or self.agent.hands.stopped)
         else:
-            text = sentence.take()
+            text = sentence.take(complete=complete)
         if stops != self.stops:
             return ""
         words = plain(text)
@@ -1186,6 +1186,8 @@ class App:
             if now and now.sentence is sentence:
                 if len(words) <= len(now.words):
                     return
+                if now.ended and self.busy:
+                    return                         # the request itself is being done by now
                 now.words = words
                 if not now.ended:
                     return                         # the one that runs goes on with it

@@ -43,7 +43,7 @@ Right-click the bar and choose a transcription provider and model. The choices i
 
 **Speaking in real time**
 
-With subtitles on, you can see draft words as you speak. For providers that return a transcript after a pause, a small English model on this PC (32 MB, downloaded once) supplies the live drafts. Your chosen transcription provider still supplies the final words.
+ZeroDive starts each step when you go on to the next one or pause, so you can keep talking: "close Brave, and open ChatGPT, and scroll down". With subtitles on, you can see draft words as you speak. For providers that return a transcript after a pause, a small English model on this PC (32 MB, downloaded once) supplies the live drafts. Your chosen transcription provider still supplies the final words.
 
 For any request, ZeroDive can start preparing a response once it recognizes a stable phrase. While idle, it can carry out one clear opening step locally. Try “Open Brave and search for Wikipedia”, “Scroll down and read the next paragraph” or “Move the mouse to the top right and tell me what’s there”. The rest of the request can follow without a pause. Speech recognition can make mistakes. Press Esc to stop.
 

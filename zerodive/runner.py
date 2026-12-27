@@ -1934,7 +1934,8 @@ class Runner(Reflex):
             for win in found:
                 if match(win):
                     return win
-        return None
+        app = re.sub(r" (?:code|app|application|desktop|browser)$", "", want).replace(" ", "")      # "Claude Code" lives in the app called Claude
+        return next((x for x in found if x.exe.lower().removesuffix(".exe").replace(" ", "") == app), None)
 
     def window_of(self, app: str) -> desktop.Window | None:
         """An open window of this app itself, not of another one with that word in its title."""

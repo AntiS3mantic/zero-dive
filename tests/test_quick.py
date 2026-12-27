@@ -426,7 +426,7 @@ class FakeLive:
     begin = lambda self: object()
     result = lambda self, line, seconds=0: self.texts.pop(0) if self.texts else None
     ready = lambda self, seconds=0: self.up
-    feed = pause = forget = want = lambda self, *a: None
+    feed = pause = forget = want = retire = lambda self, *a: None
 
 
 def test_live_words_are_used_at_once_and_a_pause_does_not_cut(monkeypatch):
