@@ -433,7 +433,9 @@ class Panel:
             state = "No key needed" if name == "pc" else f"On this {PC}" if name in LOCAL else "Key saved" if ready(name) else "Add an address" if name == "custom" else "Add a key"
             if name == "custom" and CONFIG.get("ZERODIVE_BASE_URL"):
                 state = "Address saved"
-            has = name in LOCAL or state.endswith("saved")
+            if name == "codex":
+                state = "Subscription"
+            has = name in LOCAL or name == "codex" or state.endswith("saved")
             y = self._row(self.body, y, f"p-{name}", TITLES[name], lambda n=name, h=has: self._try_ears(PC_EARS, models.speech_title(PC_EARS)) if n == "pc" else self.models(n) if h else self.key(n), state,
                           mark=TICK if name == current else NEXT)
         self._end(head, y)
@@ -463,7 +465,7 @@ class Panel:
         self.provider = provider
         self.ears = self.ears if ears is None else ears
         self._begin("models")
-        head = self._title(TITLES[provider], key=provider not in LOCAL)
+        head = self._title(TITLES[provider], key=provider not in LOCAL and provider != "codex")
         self.head_high = self._input(head, "Search models") + self.px(6)
         if len(self.offers.get((self.ears, provider), [])) > 1:      # a single one may be a limit of the key, lifted meanwhile
             self._list()
@@ -496,6 +498,8 @@ class Panel:
                     return
                 if not problem:
                     then(found)
+                elif self.page == "models" and provider == "codex":
+                    self._say(str(problem), True)
                 elif self.page == "models":
                     self.key(provider, f"{problem}.") if problem.status == 401 else self._say(f"{problem}. You can still type a model\u2019s exact name above and press Enter.", True)
                 elif self.page == "main":

@@ -11,6 +11,8 @@ from .eyes import changed_fraction
 from .system import desktop
 
 INTERVAL = 1 / 3
+AFTER_INPUT = 0.100
+RETRY_AFTER = 1.0
 
 
 def sample(rgb):
@@ -18,6 +20,21 @@ def sample(rgb):
     # never keeps a full desktop buffer alive.
     step = max(1, max(rgb.shape[:2]) // 240)
     return rgb[::step, ::step].astype(np.int16)
+
+
+def different(before, now):
+    """Keep small, localized changes such as a new target even on a large window."""
+    if before.shape != now.shape:
+        return True
+    mask = np.abs(before - now).max(axis=2) > 24
+    count = np.count_nonzero(mask)
+    if count >= mask.size * 0.004:
+        return True
+    if count < 9:
+        return False
+    # Nine changed samples in any 8 by 8 tile. Include partial tiles at the edges.
+    rows = np.add.reduceat(mask, np.arange(0, mask.shape[0], 8), axis=0)
+    return bool((np.add.reduceat(rows, np.arange(0, mask.shape[1], 8), axis=1) >= 9).any())
 
 
 class LocalFrame(NamedTuple):
@@ -59,7 +76,7 @@ class ForegroundStream:
             return
         prior = self.frame
         changed = started
-        if prior and prior[:2] == (hwnd, rect) and changed_fraction(prior.pixels, small) < 0.004:
+        if prior and prior[:2] == (hwnd, rect) and not different(prior.pixels, small):
             changed = prior.changed
         self.frame = LocalFrame(hwnd, rect, started, small, changed)
         self.count += 1
@@ -102,6 +119,34 @@ class LiveVision:
         self.next_send = 0.0
         self.previous = self.window = None
         self.observer = None
+        self.last_input = None
+        self.last_command = ""
+        self.input_number = 0
+        self.pending_input = False
+        self.observed = 0.0
+        self.same = False
+
+    def acted(self, when, command):
+        """Track delivery separately from model calls, checks and waiting."""
+        self.last_input = when
+        self.last_command = command
+        self.input_number += 1
+        self.pending_input = True
+
+    def defer_repeat(self, command):
+        """An old observation cannot authorize a retry just because decoding took time."""
+        if (self.last_input is None or not self.same or self.last_command != command
+                or self.observed >= self.last_input + RETRY_AFTER):
+            return False
+        self.next_send = max(self.next_send, self.last_input + RETRY_AFTER)
+        return True
+
+    def timing(self):
+        if self.last_input is None or self.observed < self.last_input:
+            return ""
+        age = self.observed - self.last_input
+        return f"observed {age:.2f}s after input {self.input_number}" + (
+            ", no visible change since the preceding image" if self.same else "")
 
     def observe(self, screen, window, view):
         """Keep sampling the same region across model calls and local actions."""
@@ -122,7 +167,10 @@ class LiveVision:
             self.observer = None
 
     def pace(self, sleep):
-        delay = self.next_send - time.perf_counter()
+        due = self.next_send
+        if self.pending_input:
+            due = max(due, self.last_input + AFTER_INPUT)
+        delay = due - time.perf_counter()
         if delay > 0:
             sleep(delay)
 
@@ -133,12 +181,31 @@ class LiveVision:
         """The last request was given up, so the next one may go out at once, with the same picture."""
         self.next_send, self.window = 0.0, None
 
-    def changed(self, window, rgb):
+    def changed(self, window, rgb, force=False):
+        self.observed = time.perf_counter()
         small = sample(rgb)
-        if self.window == window and changed_fraction(self.previous, small) < 0.004:
+        self.same = self.window == window and not different(self.previous, small)
+        if self.same and not (force or self.pending_input):
             return False
+        self.pending_input = False
         self.previous, self.window = small, window
         return True
+
+    def wait_for_change(self, hands, seconds):
+        """Watch locally until the observed window changes or a short poll expires."""
+        frame = self.observer
+        if not frame:
+            hands.sleep(min(seconds, INTERVAL))
+            return
+        end = time.perf_counter() + seconds
+        while (left := end - time.perf_counter()) > 0:
+            hands.check()
+            if getattr(hands, "meddled", False) or not frame.in_view():
+                return
+            rgb, rect = frame.screen.crop(frame.rect, fresh=True)
+            if rect != frame.rect or different(frame.original, sample(rgb)):
+                return
+            hands.sleep(min(INTERVAL, max(0, end - time.perf_counter())))
 
 
 class PendingFrame:

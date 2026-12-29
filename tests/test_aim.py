@@ -9,7 +9,7 @@ import pytest
 from test_goal import make  # noqa: F401 - make is a fixture
 from test_reflex import RECT, play  # noqa: F401 - play is a fixture
 from zerodive import aim, reflex
-from zerodive.aim import Aimer, Blob, Lens, Look, Scenery, arrival, blobs, fit, look_of, pick, playfield, recolour, see, roams, set_colour, stays, tiny, trainer
+from zerodive.aim import Aimer, Blob, Lens, Look, Scenery, arrival, blobs, figures, fit, heads, lit, lit_balls, look_of, pick, playfield, recolour, see, roams, set_colour, stays, tiny, trainer
 from zerodive.script import BadLine, parse
 from zerodive.system import MAC
 
@@ -739,3 +739,178 @@ def test_glints_on_the_gun_are_left_out_and_balls_are_not():
         view = tuple(rng.uniform(-250, 250, 2))
         balls = [Blob(float(x), float(y), 8, 8) for x, y in rng.uniform(-300, 300, (5, 2))]
         assert eye._gleams(view, balls) == balls
+
+
+def _lit_wall(at, wide=26):
+    """A blue wall with a pattern, and white balls lit from above: the lower half is hardly brighter than the wall."""
+    ys, xs = np.mgrid[:H, :W]
+    img = np.where((((xs // 9) + (ys // 9)) % 2 == 0)[..., None], (91, 102, 123), (98, 112, 133)).astype(np.uint8)
+    for x, y in at:
+        dx, dy = (xs + 0.5 - x) / (wide / 2), (ys + 0.5 - y) / (wide / 2)
+        light = np.interp(dy, (-1, -0.3, -0.1, 1), (245, 175, 135, 120))
+        img[np.hypot(dx, dy) <= 1] = np.stack([light] * 3, axis=2)[np.hypot(dx, dy) <= 1].astype(np.uint8)
+    return img
+
+
+def test_a_ball_that_is_lit_from_above_is_seen_as_a_whole():
+    img = _lit_wall([(700, 400), (1200, 640)])
+    look = lit(img, look_of((255, 255, 255)))
+    assert look and look.lit and look.exact
+    found = sorted(see(img, look), key=lambda b: b.x)
+    assert len(found) == 2
+    for b, (x, y) in zip(found, ((700, 400), (1200, 640))):
+        assert hypot(b.x - (x - W / 2), b.y - (y - H / 2)) < 3 and abs(b.wide - 26) < 5
+    assert lit(_lit_wall([]), look_of((255, 255, 255))) is None
+
+
+@pytest.mark.parametrize("dx, dy", [(0, 0), (8, 0), (-13, 2), (4, 11), (-6, -12), (15, -9)])
+def test_the_crosshair_on_the_edge_of_a_lit_ball_does_not_hide_it(dx, dy):
+    img = _lit_wall([(W // 2 + dx, H // 2 + dy)])
+    _cross(img)
+    for how in ({}, dict(close=True, size=26.0)):
+        found = lit_balls(img, (255, 255, 255), **how)
+        assert len(found) == 1 and hypot(found[0].x - dx, found[0].y - dy) < 7, (how, found)
+    empty = _lit_wall([])
+    _cross(empty)
+    assert not lit_balls(empty, (255, 255, 255)) and not lit_balls(empty, (255, 255, 255), close=True, size=26.0)
+
+
+def test_a_ball_that_runs_around_the_player_is_followed_past_a_full_turn_with_the_button_held():
+    g = Game(0.0012, 1, size=0.03, kind="track", mover=lambda t, s: (0.9 * max(t - 104, 0), 0.05))
+    presses, press, low = [], g.press, []
+
+    def count(down):
+        presses.append((g.t, down))
+        press(down)
+    g.press = count
+    a = Aimer((W, H), g, "auto", Lens(0.0012, g.far), clock=lambda: g.t, stay=True)
+    a.sure, a.late = True, g.late                # as they are once it has measured them
+    end = g.t + 20
+    on = total = 0
+    while g.t < end:
+        t = g.t
+        a.frame(t, g.look())
+        g.t = max(g.t, t + 1 / 120)
+        if g.t > 106:
+            total += 1
+            on += bool(g.down and g.aimed())
+            low.append(g.pitch)
+    assert a.led and g.yaw > 2 * pi + 1          # it goes all the way round, more than once
+    assert on / total > 0.85
+    assert sum(down for t, down in presses if t > 106) <= 5      # held, not tapped
+    assert max(abs(p) for p in low) < 0.3        # neither the floor nor the sky
+
+
+def test_with_nothing_that_leads_it_the_view_stays_in_front():
+    eye = Aimer((W, H), SimpleNamespace(turn=lambda x, y: None), stay=True)
+    eye.lens = Lens(0.0012, 764)
+    eye._turn(9000, 9000)
+    assert abs(eye.view[0] * 0.0012) <= eye.FENCE[0] + 0.01 and abs(eye.view[1] * 0.0012) <= eye.FENCE[1] + 0.01
+    eye.led = True                               # a ball that runs around it: to the sides anywhere, but no further up or down
+    eye._turn(9000, 9000)
+    assert eye.view[0] * 0.0012 > 2 * pi and abs(eye.view[1] * 0.0012) <= eye.FENCE[1] + 0.01
+
+
+def test_the_next_round_knows_how_late_the_picture_is_as_well(play, monkeypatch):  # noqa: F811
+    """Only the sensitivity was remembered. From the second round on it took the picture for far later than it was, and missed nearly everything."""
+    from contextlib import nullcontext
+
+    g, begun, frames = Game(0.0012, 1), [], []
+
+    class Round(Aimer):
+        def __init__(self, *args, **more):
+            super().__init__(*args, **more)
+            begun.append(self)
+
+        def frame(self, when, found):
+            if len(begun) == 1:                  # as after measuring
+                self.lens, self.late, self.sure, self.follows = Lens(0.0012, 764), 0.017, True, True
+            else:
+                seen.append((self.lens, self.late, self.sure))
+            return True
+
+    def paint():
+        frames.append(g.t)
+        return np.full((600, 800, 3), 140, np.uint8)
+
+    seen = []
+    r = play(paint)
+    r.lenses = {}
+    r.eyes.scene().window.exe = "aimlab_tb.exe"
+    r.hands.check, r.hands.sleep = lambda: None, g.sleep
+    r.hands.playing = lambda *args: nullcontext(g)
+    r._over, r.on_rhythm = lambda *args: [], lambda **entry: None
+    monkeypatch.setattr(reflex, "Aimer", Round)
+    monkeypatch.setattr(reflex, "time", SimpleNamespace(perf_counter=lambda: g.t))
+    monkeypatch.setattr(reflex, "set_colour", lambda window: look_of((255, 255, 255)))
+    monkeypatch.setattr(reflex.desktop, "pointer_hidden", lambda: not frames)
+    for _ in range(2):
+        g.t += 5
+        frames.clear()
+        r.world.count, r.world.captured = 1, g.t
+        r.do_aim(parse("aim"))
+    assert seen and seen[0] == (Lens(0.0012, 764), 0.017, True)
+
+
+TEAL, SHADE = (32, 255, 200), (13, 122, 112)
+
+
+def _street(people, colour=TEAL, shade=SHADE):
+    """Grey houses below a pale green sky, a dark teal tower far away, and figures: a head on a body, half of it in the shade."""
+    import cv2
+    img = np.full((H, W, 3), (70, 72, 76), np.uint8)
+    img[:420] = (170, 240, 224)
+    img[330:420, 1500:1640] = (62, 126, 134)
+    for x, y, h in people:                       # the middle of the head, and how tall the whole figure is
+        w, top = 0.32 * h, y - 0.09 * h
+        for rgb, cut in ((colour, 0), (shade, 1)):
+            part = img.copy()
+            cv2.ellipse(part, (round(x), round(y)), (round(0.36 * w), round(0.09 * h)), 0, 0, 360, rgb, -1)
+            r = round(w / 2)
+            cv2.circle(part, (round(x), round(top + 0.2 * h + r)), r, rgb, -1)
+            cv2.rectangle(part, (round(x) - r, round(top + 0.2 * h + r)), (round(x) + r, round(top + h - r)), rgb, -1)
+            cv2.circle(part, (round(x), round(top + h - r)), r, rgb, -1)
+            img[:, round(x) if cut else 0:] = part[:, round(x) if cut else 0:]
+    return img
+
+
+def test_figures_are_told_from_houses_and_balls_and_their_heads_are_found():
+    want = look_of((0, 255, 200))
+    people = [(500, 600, 100), (900, 500, 60), (1300, 560, 180), (1362, 580, 190)]           # the last two walk side by side
+    img = _street(people)
+    look = figures(img, want)
+    assert look and look.form == 3 and look.exact
+    found = sorted(see(img, look), key=lambda b: b.x)
+    assert len(found) == 4
+    for b, (x, y, h) in zip(found, people):
+        assert abs(b.x + W / 2 - x) < 0.12 * h and abs(b.y + H / 2 - y) < 0.08 * h, (b, x, y)
+    assert not heads(_street([]), want.rgb) and figures(_street([]), want) is None
+    import cv2
+    balls = _street([])
+    for x, y in ((600, 600), (610, 640), (1100, 500)):       # balls that touch are no figure
+        cv2.circle(balls, (x, y), 22, TEAL, -1)
+    assert figures(balls, want) is None
+    assert figures(img, look_of((255, 255, 255))) is None
+
+
+def test_the_nearest_figure_is_shot_first_and_each_only_with_single_shots():
+    done = []
+    hand = SimpleNamespace(turn=lambda x, y: None, press=done.append, sleep=lambda s: None)
+    now = [10.0]
+    eye = Aimer((W, H), hand, lens=Lens(0.0012, 764), clock=lambda: now[0], stay=True)
+    eye.sure = True
+    eye.walkers()
+    eye.frame(10.0, [Blob(20, 0, 8, 8), Blob(500, 60, 50, 45)])
+    assert eye.view[0] * 0.0012 > 0.5            # to the big one, although the small one is right there
+    assert not eye.follows and eye.mode == "shoot"
+    assert eye._within((1.6, -0.5)) and not eye._within((2.6, 0))        # they come from the sides, but not from behind
+    eye.tracks = []
+    seen = set()
+    for n in range(12):                          # nobody there: look to all sides, and never up
+        now[0] += 0.4
+        eye.shots = 1
+        eye.frame(now[0], [])
+        seen.add(round(eye.view[0] * 0.0012, 1))
+        assert abs(eye.view[1] * 0.0012) < 0.3
+    assert len(seen) == 3
+

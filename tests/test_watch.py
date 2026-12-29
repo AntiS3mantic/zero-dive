@@ -178,7 +178,7 @@ def runner(pc, monkeypatch):
         pc.open.sort(key=lambda w: w.hwnd != h)
         return True
     monkeypatch.setattr(undo_module.desktop, "activate", activate)
-    hands = SimpleNamespace(sleep=lambda s: None, disarm=lambda: None, arm=lambda: None, check=lambda: None, give_way=lambda: None, regain=lambda: None,
+    hands = SimpleNamespace(sleep=lambda s: None, disarm=lambda: None, arm=lambda: None, resume=lambda: None, check=lambda: None, give_way=lambda: None, regain=lambda: None,
                             meddled=False, sent=0, press=pc.keys.append, click=lambda *a: None, glide=lambda *a: None)
     r = Runner(pc.eyes, hands)
     r.do_minimize = lambda a: (pc.small.add(1), Result("ok", "minimized"))[1]

@@ -214,7 +214,7 @@ def test_a_big_window_that_may_be_the_spared_one_is_still_asked_for(monkeypatch,
     r.allowed.answer(ALWAYS, {"close"}, BRAVE)
     r.window = lambda name: None
     r.eyes = N(scene=lambda *_: N(controls=[N(role="tab", rect=(0, 5, 9, 30))] * tabs))
-    r.hands = N(arm=lambda: None, disarm=lambda: None)
+    r.hands = N(arm=lambda: None, resume=lambda: None, disarm=lambda: None)
     r.confirm = lambda q: questions.append(q) or True
     monkeypatch.setattr(module.desktop, "foreground", lambda: 0)
     r._many_tabs(N(title="x - Brave", exe="brave.exe", hwnd=5, rect=(0, 0, 900, 900)))

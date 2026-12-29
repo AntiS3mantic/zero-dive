@@ -4,6 +4,7 @@ import io
 import threading
 from pathlib import Path
 
+import numpy as np
 import pytest
 from PIL import Image
 
@@ -36,10 +37,15 @@ class Screen:
     taken = 0
     still = False
 
-    def jpeg(self, rect, max_edge=1280):
+    def jpeg(self, rect, max_edge=1280, *, ring=None, include=None):
         if not self.still:
             self.taken += 1
-        return jpeg(self.colours[self.taken % 12]), (1600, 900), rect
+        colour = self.colours[self.taken % 12]
+        if include is None:
+            self.shown = np.asarray(Image.new("RGB", (160, 90), colour))
+        elif not include(rect, self.shown):
+            return "", (0, 0), rect
+        return jpeg(colour), (1600, 900), rect
 
 
 class Eyes:
@@ -56,6 +62,9 @@ class Hands:
 
     def arm(self):
         self.reason = ""
+
+    def resume(self):
+        self.check()
 
     def check(self):
         if self.reason:
@@ -179,6 +188,51 @@ def test_the_same_picture_is_kept_once(make, monkeypatch):
     a.run("one")
     a.run("two")
     assert len(a.shots) == 1
+
+
+def test_request_starts_while_history_is_still_being_compressed(make, monkeypatch):
+    monkeypatch.setattr(agent_module, "EVERY_STEP", True)
+    started, release = threading.Event(), threading.Event()
+    shrink = agent_module.shrink
+    agent = make(controls=[control(1, "image", "photo", (0, 0, 1200, 800))])
+
+    def slow(image):
+        started.set()
+        assert release.wait(3)
+        return shrink(image)
+
+    def stream(*args, **kwargs):
+        try:
+            assert started.wait(2)
+            assert not agent.shots[-1].data.done()
+        finally:
+            release.set()
+        yield 'done "Ready"\n'
+
+    monkeypatch.setattr(agent_module, "shrink", slow)
+    agent.model.stream = stream
+    assert agent.run("describe this photo").status == "done"
+    assert agent.shots[-1].data.done()
+    earlier = agent._earlier()
+    with Image.open(io.BytesIO(base64.b64decode(earlier[0][1]))) as image:
+        assert image.size == (768, 432)
+    agent.new_chat()
+    assert not agent._earlier()
+
+
+def test_failed_history_compression_does_not_block_a_fresh_screen(make, monkeypatch):
+    monkeypatch.setattr(agent_module, "EVERY_STEP", True)
+    agent = make('done "a"\n', 'done "b"\n', controls=[control(1, "image", "photo", (0, 0, 1200, 800))])
+
+    def broken(image):
+        raise OSError("could not encode the thumbnail")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_module, "shrink", broken)
+        agent.run("describe the photo")
+    assert agent.run("what about this one?").status == "done"
+    assert agent.model.asked[-1][1:] == (True, [])
+    assert len(agent._earlier()) == 1
 
 
 def test_no_code_writes_a_screenshot_to_disk(make, monkeypatch):

@@ -11,6 +11,7 @@ import re
 import time
 from collections import Counter, deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 from math import atan2, cos, hypot, pi, sin
 from pathlib import Path
 from typing import NamedTuple
@@ -94,16 +95,26 @@ class Look(NamedTuple):
     strong: int = 120            # how pale it may get
     rgb: tuple[int, int, int] | None = None      # the very colour, when it is known
     near: int = 0                # above 0: found by that colour, at most so far off, because the hue does not tell it from the rest
-    form: int = 0                # 0: discs, rings and bodies. 1: also boxes, triangles and the like. 2: any shape, such as a star
+    form: int = 0                # 0: discs, rings and bodies. 1: also boxes, triangles and the like. 2: any shape, such as a star. 3: figures with a head, to be shot in the head
     back: tuple[int, int, int] | None = None     # for balls of a few pixels: the colour of the wall that they are on
     size: float = 0.0            # and how many pixels wide they are
+    lit: bool = False            # a ball that has this colour only on top, where the light falls: its shaded half is hardly told from the wall
+
+    @property
+    def exact(self) -> bool:
+        """Found by more than its colour, so nothing else is taken for it."""
+        return bool(self.back) or self.lit or self.form == 3
 
     @property
     def plain(self) -> bool:
         """Black, white, grey, or nearly so."""
-        return not self.back and (self.colour in _PLAIN or bool(self.rgb) and max(self.rgb) - min(self.rgb) < 60)
+        return not self.exact and (self.colour in _PLAIN or bool(self.rgb) and max(self.rgb) - min(self.rgb) < 60)
 
     def like(self, other: "Look") -> bool:
+        if self.form == 3 or other.form == 3:
+            return self.form == other.form
+        if self.lit or other.lit:
+            return self.lit and other.lit and _off(self.rgb, other.rgb) <= 30
         if self.back or other.back:
             return bool(self.back and other.back) and _off(self.back, other.back) <= 30 and _off(self.rgb, other.rgb) <= 30
         if bool(self.near) != bool(other.near):      # one found by its colour, the other by its hue
@@ -281,7 +292,190 @@ def tiny(img: np.ndarray, want: Look | None) -> Look | None:
     return Look(want.colour, want.dark, want.hue, want.strong, want.rgb, 70, 0, *best[1:]) if best else None
 
 
+@lru_cache(maxsize=256)
+def _cap(size: int) -> np.ndarray:
+    """What belongs to the lit cap of a ball so many half pixels wide (1), and what lies right around it (-1)."""
+    r = size / 4
+    n = int(r + 3)
+    ys, xs = np.mgrid[-n:n + 1, -n:n + 1].astype(float)
+    far, low = np.hypot(xs, ys), -0.28 * r       # so far down it has the colour. A little further it depends on the light
+    return np.where((far <= r - 0.3) & (ys <= low), 1.0, np.where((far > r + 0.7) & (far <= r + 3) & (ys <= low), -1.0, 0.0)).astype(np.float32)
+
+
+def _at_cross(img: np.ndarray, rgb, near: int, size: float = 0.0) -> Blob | None:
+    """The lit ball that the crosshair lies on or touches. What the cross hides counts neither for it nor against it."""
+    import cv2
+    tall, wide = img.shape[:2]
+    reach, most = (34, min(round(1.25 * size) + 1, 64)) if size else (46, 56)
+    n = reach + most // 2 + 4
+    if tall < 2 * n or wide < 2 * n:
+        return None
+    part = img[tall // 2 - n:tall // 2 + n, wide // 2 - n:wide // 2 + n]
+    mask = cv2.inRange(part, tuple(max(c - near, 0) for c in rgb), tuple(min(c + near, 255) for c in rgb))
+    is_ = np.where(mask > 0, 1.0, -1.0).astype(np.float32)
+    is_[n - 14:n + 14, n - 3:n + 3] = 0
+    is_[n - 3:n + 3, n - 14:n + 14] = 0
+    if (is_ > 0).sum() < 6:
+        return None
+    known = np.abs(is_)
+    sizes = [size * k for k in (0.8, 0.9, 1.0, 1.1, 1.25)] if size else [11 * 1.16 ** k for k in range(12)]
+    best = None
+    for d in sorted({min(max(round(2 * d), 22), 2 * most) for d in sizes}):
+        k = _cap(d)
+        full, body = np.abs(k), np.maximum(k, 0)
+        got = cv2.filter2D(is_, -1, k, borderType=cv2.BORDER_CONSTANT)[n - reach:n + reach, n - reach:n + reach]
+        of = cv2.filter2D(known, -1, full, borderType=cv2.BORDER_CONSTANT)[n - reach:n + reach, n - reach:n + reach]
+        seen = cv2.filter2D(known, -1, body, borderType=cv2.BORDER_CONSTANT)[n - reach:n + reach, n - reach:n + reach]
+        good = (got > 0.74 * of) & (of > 0.35 * full.sum()) & (seen > 0.25 * body.sum())
+        if not good.any():
+            continue
+        score = np.where(good, got * (got / np.maximum(of, 1)) ** 3, 0)       # all around it must fit, or a larger one would do as well
+        top = float(score.max())
+        if best is None or top > best[0]:
+            ys, xs = np.nonzero(score >= 0.97 * top)
+            best = top, float(xs.mean()) - reach + 0.5, float(ys.mean()) - reach + 0.5, d / 2
+    if not best:
+        return None
+    b = Blob(best[1], best[2], best[3], best[3])
+    ys, xs = np.mgrid[-n:n, -n:n] + 0.5
+    cap = (np.hypot(xs - b.x, ys - b.y) < b.half - 0.5) & (is_ > 0)
+    light = part.max(axis=2)[cap]
+    return b if len(light) >= 6 and np.percentile(light, 90) - np.percentile(light, 10) > 22 else None      # a bright spot on the floor is evenly bright
+
+
+def lit_balls(img: np.ndarray, rgb, least: int = 11, close: bool = False, size: float = 0.0) -> list[Blob]:
+    """Balls that are lit from above. Only the cap has their colour, brightest at the top, and it tells how big the whole ball is.
+    `close`: only around the crosshair, which is quick. `size`: how big it was a moment ago."""
+    import cv2
+    tall, wide = img.shape[:2]
+    if close and tall > 520 and wide > 720:
+        t, l = tall // 2 - 220, wide // 2 - 320
+        return lit_balls(img[t:t + 440, l:l + 640], rgb, least, size=size)
+    if tall < 100 or wide < 100:
+        return []
+    out: list[Blob] = []
+    for near in (100, 60):                       # the lower half may be as bright as this as well, or the wall
+        if out:
+            break
+        if here := _at_cross(img, rgb, near, size):
+            out.append(here)
+        mask = cv2.inRange(img, tuple(max(c - near, 0) for c in rgb), tuple(min(c + near, 255) for c in rgb))
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=4)
+        w, h = stats[:, 2], stats[:, 3]
+        for n in np.flatnonzero((w >= least) & (w <= 160) & (h >= 0.18 * w) & (h <= 0.95 * w) & (h >= 3)):
+            if not n:
+                continue
+            x, y, w_, h_, _ = (int(v) for v in stats[n])
+            whole = float(w_) if h_ >= w_ / 2 else w_ * w_ / (4 * h_) + h_
+            if whole > 1.6 * w_:
+                continue
+            cap = labels[y:y + h_, x:x + w_] == n
+            ys, xs = np.mgrid[:h_, :w_] + 0.5
+            ideal = np.hypot(xs - w_ / 2, ys - whole / 2) <= whole / 2
+            if (cap & ideal).sum() < 0.7 * (cap | ideal).sum():
+                continue
+            light = img[y:y + h_, x:x + w_].max(axis=2).astype(float)
+            third = max(h_ // 3, 1)
+            top, low = light[:third + 1][cap[:third + 1]], light[-third:][cap[-third:]]
+            if not len(top) or not len(low) or top.mean() - low.mean() < 12:
+                continue                         # evenly bright: a sign, a letter, a lamp
+            b = Blob(x + w_ / 2 - wide / 2, y + whole / 2 - tall / 2, whole, whole)
+            if all(hypot(b.x - o.x, b.y - o.y) > max(b.wide, o.wide) / 2 for o in out):
+                out.append(b)
+    return out
+
+
+def lit(img: np.ndarray, want: Look | None) -> Look | None:
+    """The look of balls lit from above, when some are there, of one size and not far from the middle."""
+    if not want or not want.rgb:
+        return None
+    tall, wide = img.shape[:2]
+    found = [b for b in lit_balls(img, want.rgb) if hypot(b.x / wide, b.y / tall) < 0.46]
+    if not 1 <= len(found) <= 12 or max(b.wide for b in found) > 2.5 * min(b.wide for b in found):
+        return None
+    return Look(want.colour, want.dark, want.hue, want.strong, want.rgb, lit=True)
+
+
+def heads(img: np.ndarray, rgb, least: int = 30) -> list[tuple[Blob, bool]]:
+    """The heads of all figures of this strong colour, and whether the whole figure below can be told. They walk in groups and hide one another,
+    so each bump on top of a group is a head. Their shaded side has the same hue and is as strong, which nothing painted on the houses is."""
+    import cv2
+    hue = _hue_of(rgb)
+    hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+    mask = cv2.inRange(hsv, (max(hue - 7, 0), 180, 90), (min(hue + 7, 179), 255, 255))
+    if hue < 7 or hue > 172:
+        mask |= cv2.inRange(hsv, ((hue - 7) % 180, 180, 90) if hue < 7 else (0, 180, 90), (179, 255, 255) if hue < 7 else ((hue + 7) % 180, 255, 255))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 1), np.uint8))        # a head may float a few pixels above its body
+    tall, wide = mask.shape
+    mid = np.s_[tall // 2 - 20:tall // 2 + 20, wide // 2 - 20:wide // 2 + 20]
+    mask[mid] = cv2.morphologyEx(mask[mid], cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))       # what the crosshair hides
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=4)
+    out: list[tuple[Blob, bool]] = []
+    for n in range(1, count):
+        x, y, w, h, area = (int(v) for v in stats[n])
+        if area < least or h < 0.8 * w and w < 30 or h < 7 or w < 4:
+            continue
+        body = labels[y:y + h, x:x + w] == n
+        top = np.where(body.any(axis=0), body.argmax(axis=0), h).astype(int)
+        free = np.ones(w, bool)
+        for _ in range(8):
+            if not free.any():
+                break
+            at = np.where(free, top, h + 1)
+            low = int(at.min())
+            if low >= h:
+                break
+            cols = np.flatnonzero(at == low)
+            col = int(cols[len(cols) // 2])
+            rim = [c for c in (int(cols[0]) - 1, int(cols[-1]) + 1) if 0 <= c < w and not free[c]]
+            if rim:                              # only the slope of the one beside it
+                free[cols] = False
+                continue
+            spans = []                           # how wide it is, row by row, from the top down
+            c = col
+            for row in body[low:]:
+                if not row[c]:
+                    break
+                gaps = np.flatnonzero(~row)
+                at_ = int(np.searchsorted(gaps, c))
+                a = int(gaps[at_ - 1]) + 1 if at_ else 0
+                b = int(gaps[at_]) if at_ < len(gaps) else w
+                spans.append((a, b))
+                if len(spans) < 4:
+                    c = (a + b) // 2
+            widths = np.array([b - a for a, b in spans])
+            neck = next((i for i in range(3, len(widths) - 2) if widths[i] < 0.92 * widths[:i].max() and widths[i] <= widths[i + 1:i + 4].min()
+                         and widths[i:i + 3 * i].max() > 1.12 * widths[i]), None)
+            if neck and neck < 1.6 * widths[:neck].max():
+                a, b = spans[int(widths[:neck].argmax())]
+                high, size = neck, b - a
+            else:                                # too far away for a neck: the head is the top fifth
+                high = max(0.2 * len(widths), 3.0)
+                a, b = spans[min(int(high / 2), len(spans) - 1)]
+                size, neck = min(b - a, 1.4 * high), None
+            if len(spans) >= 5 and size >= 3:
+                blob = Blob(x + (a + b) / 2 - wide / 2, y + low + high / 2 - tall / 2, float(size), float(min(high, size)))
+                whole = bool(neck) and len(widths) > 3 * neck and widths[neck:].max() > 1.2 * size and len(widths) > 2.2 * widths[neck:].max()
+                out.append((blob, whole))
+            free[max(int((a + b) / 2 - 0.85 * size), 0):int((a + b) / 2 + 0.85 * size) + 1] = False
+            free[cols] = False
+    return out
+
+
+def figures(img: np.ndarray, want: Look | None) -> Look | None:
+    """The look of figures with a head and a body, when some are there."""
+    if not want or not want.rgb or max(want.rgb) - min(want.rgb) < 120:
+        return None
+    if not any(whole for _, whole in heads(img, want.rgb)):
+        return None
+    return Look(want.colour, want.dark, want.hue, want.strong, want.rgb, form=3)
+
+
 def see(img: np.ndarray, look: Look) -> list[Blob]:
+    if look.form == 3:
+        return [b for b, _ in heads(img, look.rgb)]
+    if look.lit:
+        return lit_balls(img, look.rgb)
     if look.back:
         near = look.size / 2 + 14                # there the crosshair spoils it
         found = [b for b, back in dots(img, look.rgb, look.near) if _off(back, look.back) <= 30 and hypot(b.x, b.y) > near]
@@ -654,18 +848,19 @@ class Track:
     rest: float = 0.0            # until when it is left alone for that
     deaths: int = 0
     fresh: bool = False          # it came up in plain view, so it is no scenery
+    since: float = 0.0           # when it was first followed with the button down
 
-    def speed(self) -> tuple[float, float]:
+    def speed(self, span: float = 0.12) -> tuple[float, float]:
         new = self.past[-1] if self.past else None
-        old = next((p for p in self.past if new[0] - p[0] < 0.12), None)
+        old = next((p for p in self.past if new[0] - p[0] < span), None)
         if not old or new[0] - old[0] < 0.03:
             return 0.0, 0.0
         gap = new[0] - old[0]
         vx, vy = (new[1] - old[1]) / gap, (new[2] - old[2]) / gap
         return (vx, vy) if hypot(vx, vy) * gap > 0.15 * self.half else (0.0, 0.0)
 
-    def at(self, when: float) -> tuple[float, float]:
-        vx, vy = self.speed()
+    def at(self, when: float, span: float = 0.12) -> tuple[float, float]:
+        vx, vy = self.speed(span)
         ahead = min(max(when - self.seen, 0), 0.2)
         return self.place[0] + vx * ahead, self.place[1] + vy * ahead
 
@@ -711,6 +906,7 @@ class Aimer:
     SPECK = 0.008                # half the size, in radians, of what may be a star or the end of a sign as well
     LATE = 0.045                 # seconds from a move to the first picture that shows it, until it is measured
     REST = 0.055                 # seconds between two shots
+    LEAD = 0.026                 # seconds until the view that is ordered now is on the screen, for one that is followed
     FADE = 0.09                  # a target that was hit is still on the screen for so long
 
     def __init__(self, size: tuple[int, int], hand, mode: str = "auto", lens: Lens | None = None, clock=time.perf_counter, stay: bool = False):
@@ -747,18 +943,41 @@ class Aimer:
         self.scene: Scenery | None = None        # the picture that the next call of frame is about, for measuring
         self.sure = False                        # the lens was measured from the walls, so misses say nothing against it
         self.failed = 0                          # times that the walls did not agree
+        self.last = None                         # where the one that was followed went out of sight, and to which side it ran
+        self.crowd = False                       # figures that walk up to the player: the nearest first, each shot in the head
+        self.led = False                         # a target that it followed may lead the view anywhere
         self.stones: list[tuple[float, float]] = []      # where something stands that no shot has changed, again and again
 
     # --- the hand ---------------------------------------------------------------------------
     FENCE = (0.75, 0.5)          # with `stay`, the view never turns further than this from where the round began, whatever it takes for a target
     BLIND = 600                  # and before it knows how far the mouse turns the view, no further than so many counts
 
+    ALONG = 1.0                  # seconds that it must have followed one target, before that may lead the view out of the fence
+
+    def walkers(self) -> None:
+        """The targets are figures that come nearer from all sides. They are told by their shape, so nothing about place or size speaks against one."""
+        self.crowd, self.FENCE, self.SPECK = True, (2.0, 0.8), 0.0
+        self.mode = "shoot" if self.mode == "auto" else self.mode
+        self.follows = self.mode == "track"
+        self._hold(False)
+        self.tracks, self.halves, self.fixed, self.stones, self.target = [], [], [], [], None
+        self.went.clear()
+        self.ghosts.clear()
+
+    def _fence(self) -> tuple[float, float]:
+        """A target that runs on around the player is followed to wherever it goes, but no further up or down."""
+        t = self.target
+        led = self.follows and t is not None and t.since and t.seen - t.since > self.ALONG and any(t.speed())
+        self.led = self.led or bool(led)
+        return (1e9 if self.led else self.FENCE[0]), self.FENCE[1]
+
     def _within(self, place) -> bool:
-        return abs(place[0]) <= self.FENCE[0] and abs(place[1] - self.lens.tilt) <= self.FENCE[1]
+        wide, high = self._fence()
+        return abs(place[0]) <= wide and abs(place[1] - self.lens.tilt) <= high
 
     def _turn(self, dx: float, dy: float) -> None:
         if self.stay:
-            most = [f / self.lens.turn for f in self.FENCE] if self.lens else (self.BLIND, self.BLIND)
+            most = [f / self.lens.turn for f in self._fence()] if self.lens else (self.BLIND, 0.4 * self.BLIND)       # the floor and the sky tell nothing
             dx, dy = (min(max(at + d, -m), m) - at for at, d, m in zip(self.view, (dx, dy), most))
         x, y = round(self.view[0] + dx) - self.view[0], round(self.view[1] + dy) - self.view[1]
         if x or y:
@@ -803,10 +1022,11 @@ class Aimer:
             return bool(found)
         found = self.likely(self.real(found), when)
         view, sure = self._view_at(when)
-        if not self.SPECK:
+        if not self.SPECK and not self.crowd:
             found = self._gleams(view, found)
         if sure:
-            self._glass(view, found)
+            if not self.crowd:
+                self._glass(view, found)
             self._follow(when, view, found)
         if found:
             self.roamed = self.glances > self.NEAR or self.roamed and when - self.saw < 0.5
@@ -817,13 +1037,14 @@ class Aimer:
 
     def real(self, found: list[Blob]) -> list[Blob]:
         """Without the specks: stars in the sky are far smaller than the targets."""
-        if not self.lens or not (self.halves or self.big):
+        if not self.lens or self.crowd or not (self.halves or self.big):
             return found
         least = max(0.25 * float(np.median(self.halves)) if self.halves else 0, 0.2 * self.big)
         return [b for b in found if b.half * self.lens.turn_per_pixel(b.x, b.y) >= least]
 
     # Where to look for targets that are out of sight, in radians from where they usually come up. To the sides first: hardly any come from the sky.
     GLANCES = ((0.9, 0.0), (-0.9, 0.0), (1.8, 0.0), (2.7, 0.0), (3.6, 0.0), (4.5, 0.0), (0.0, 0.35), (0.0, -0.35))
+    SWEEP = (0.3, 1.0, 0.3, -0.5)                # and for figures that walk up
     PEEK = (0.33, -0.2)          # to see what the gun hides, with all the rest still in the picture
     NEAR = 3                     # the first looks: back to the usual place, the peek, and back again
     REGION = 0.35                # so far from earlier targets another one may come up
@@ -851,10 +1072,18 @@ class Aimer:
 
     def _search(self, when: float) -> None:
         """Nothing is in sight. The next target nearly always comes up where the others did, so wait there, and look elsewhere only when none comes."""
-        if self.glances and when < self.next:
+        if self.glances and when < self.next or self.follows and self.target and when - self.saw < 0.35:
             return
         rest = self._rest()
-        if self.glances == 0:
+        if self.crowd:                           # they come from everywhere in front, so look to all sides in turn
+            self._face((self.SWEEP[self.glances % len(self.SWEEP)], self.lens.tilt - 0.12))
+            self.glances, self.next = self.glances + 1, when + 0.3
+        elif self.led and self.last:               # it runs around the player, so it is not awaited where the round began
+            (x, y), way = self.last
+            off = (0.0, 0.8, -0.8, 1.6, -1.6, 2.4, pi)[self.glances % 7]
+            self._face((x + (way or 1) * off, 0.5 * (y + rest[1])))
+            self.glances, self.next = self.glances + 1, when + 0.16
+        elif self.glances == 0:
             turned = self._face(rest)
             self.glances = 1 if self.patience > 0.5 else self.NEAR
             self.next = when + (0.0 if not turned and self.glances == self.NEAR else 0.2)
@@ -886,7 +1115,7 @@ class Aimer:
         view, _ = self._view_at(when)
         if self.stay:
             found = [b for b in found if self._within(self.lens.place(b.x, b.y, view))]
-        if self.follows or self.glances > self.NEAR:
+        if self.follows or self.crowd or self.glances > self.NEAR:
             return found
         spots = list(self.went) if len(self.went) >= 4 else [*self.went, self._rest()]
         reach = 0.6 if self.stay else 0.75
@@ -988,6 +1217,8 @@ class Aimer:
                         t.dead, t.rest = True, when + 8
                 self.tracks.append(t)
             t.place, t.half, t.seen = place, half, when
+            if self.follows and t is self.target:
+                self.last = place, (1 if t.speed()[0] > 0 else -1)
             if t.fresh and half < 0.15:
                 self.big = max(self.big, half)
             t.past.append((when, *place))
@@ -996,10 +1227,12 @@ class Aimer:
             if t.seen == when and len(t.past) % 6 == 1:
                 self.stood.append((*t.place, when))
         for t in free:                           # not in this picture any more
-            if when - t.seen < (0.1 if self.many else 0.03) or not self._in_sight(t, view):
+            if when - t.seen < (0.1 if self.many or self.follows and (t is self.target or t.since) else 0.03) or not self._in_sight(t, view):
                 if when - t.seen < 1.5:
                     continue
-            elif t.shot and when > t.shot or self.follows and t is self.target:
+            elif self.follows and self._goes_on(t):
+                pass                             # it turned round while it could not be seen, and is followed on already
+            elif t.shot and when > t.shot or self.follows and (t is self.target or t.since):
                 self._gone(t)
             self.tracks.remove(t)
         for t in self.tracks:                    # shot, and still there
@@ -1015,7 +1248,7 @@ class Aimer:
                     continue
                 # Aimed well, and it stays. Before the first hit that may be the countdown, in which no shot counts.
                 live = [o for o in self.tracks if not o.dead]
-                if self.mode != "shoot" and all(o.tries >= 4 for o in live) and (self.kills or len(live) == 1 or when - self.began > 5):
+                if self.mode != "shoot" and all(o.tries >= (2 if len(live) == 1 else 4) for o in live) and (self.kills or len(live) == 1 or when - self.began > 5):
                     self.follows = True          # it wants to be followed, not hit once
                 elif t.tries >= 6 and self.kills:
                     t.dead, t.rest, t.deaths = True, when + 2 * 2 ** t.deaths, t.deaths + 1
@@ -1033,6 +1266,14 @@ class Aimer:
             self.last_view, self.big = None, 0.0
             self.went.clear()                    # those directions were reckoned with the wrong lens
             self.lens, self._test, self.misses, self.tracks, self.settled = None, {}, 0, [], None        # measured wrongly, or the user changed it
+
+    def _goes_on(self, t: Track) -> bool:
+        """The one that is followed now came up right where this one was lost."""
+        o = self.target
+        if not t.since or o is None or o is t or not o.past:
+            return False
+        at, x, y = o.past[0]
+        return 0 < at - t.seen < 0.15 and self._between((x, y), t.place) < 1.5 * t.half + 0.5 * (at - t.seen)
 
     def _gone(self, t: Track) -> None:
         self.kills += 1
@@ -1053,7 +1294,7 @@ class Aimer:
         self.went.append(t.place)
         for o in self.tracks:                    # what did not react during the countdown may do so now
             o.tries, o.dead = (0, False) if self.kills == 1 and o is not t else (o.tries, o.dead)
-        if self.follows and self.mode == "auto" and not self.many:
+        if self.follows and self.mode == "auto" and not self.many and not self.led:
             self.quick = self.quick + 1 if t.tries <= 1 and t.seen < self.pressed + self.late + 0.1 else 0
             if self.quick >= (4 if self.sure else 2):                  # one press was enough each time, so these are to be shot
                 self.follows, self.quick = False, 0
@@ -1077,21 +1318,29 @@ class Aimer:
             if self.follows and not any(now - t.seen < 0.08 for t in self.tracks):
                 self._hold(False)
             return False
+        if self.follows and len(todo) > 1:       # one that turned round is where it was seen last, not where it would have gone
+            last = max(t.seen for t in todo)
+            todo = [t for t in todo if t.seen == last]
         big = max(t.half for t in todo)
         # Until it has hit a few, what has just come up goes before what stands there, and a ball before a speck.
         new = len(self.went) < 4
-        t = min(todo, key=lambda t: hypot(t.place[0] - here[0], t.place[1] - here[1]) + 0.05 * t.tries + (new and (0.6 * (not t.fresh) + 0.6 * (t.half < 0.4 * big))))
+        t = min(todo, key=lambda t: hypot(t.place[0] - here[0], t.place[1] - here[1]) + 0.05 * t.tries - (40 * t.half if self.crowd else 0) + (new and not self.crowd and (0.6 * (not t.fresh) + 0.6 * (t.half < 0.4 * big))))
         if self.many and any(t is self.target for t in todo):
             t = self.target                      # to the end, instead of a little of each
         if self.follows:
-            to = self.lens.counts(t.at(now + 0.012))
+            to = self.lens.counts(t.at(now + self.LEAD, 0.075))      # it may turn round at any moment, so only the last pictures count
             self._turn(to[0] - self.view[0], to[1] - self.view[1])
-            if self.held and (t is not self.target or now - self.pressed > (1.5 if self.many else 0.4)):     # some count only a new press
+            # Some count only a new press, and a press in the countdown may be lost. One that has not gone after a few is to be held on: no more tapping.
+            again = 5.0 if self.led or t.tries >= 4 else 1.5 if self.many else 0.4
+            if self.held and self.led and t is not self.target and now - self.pressed < again:
+                t.since, self.target = self.target.since, t      # the same one, lost for a moment: do not let go
+            if self.held and (t is not self.target or now - self.pressed > again):
                 self._hold(False)
                 self.hand.sleep(0.01)
             if not self.held:
                 self._hold(True)
                 self.pressed, self.target = self.clock(), t
+                t.since = t.since or self.pressed
                 self.shots += 1
                 t.tries += 1
             return True

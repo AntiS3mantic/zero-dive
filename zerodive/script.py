@@ -48,6 +48,7 @@ class Target:
     role: str | None = None
     point: tuple[float, float] | None = None
     near: str = ""                       # which of several with that name: the one next to these words
+    said: str = ""                       # what the model called the control with this number: click #4 "Save"
 
     def __str__(self) -> str:
         if self.id is not None:
@@ -125,17 +126,28 @@ def _target(tokens: list, verb: str) -> Target:
         return Target(name=colour, role="dot", point=near[1])
     if len(tokens) > 1 and tokens[0][0] == "word" and tokens[0][1].lower() in _ROLES and tokens[1][0] == "str":
         role = tokens.pop(0)[1].lower()
+    elif len(tokens) > 1 and tokens[0][0] == "word" and tokens[0][1].lower() in _ROLES and tokens[1][0] == "id":
+        tokens.pop(0)                        # click button #4
     if len(tokens) > 1 and tokens[0][0] == tokens[1][0] == "word" and (m := THING.fullmatch(f"{tokens[0][1]} {tokens[1][1]}")) and m[2]:
         del tokens[:2]                       # click red circle, without the quotes
         return Target(name=m[0], role="shape")
     if not tokens or tokens[0][0] == "word":
         raise BadLine(f'{verb} needs a target such as #4, "Save" or 640,360')
     kind, value = tokens.pop(0)
-    near = ""
+    near = said = ""
+    if kind == "id" and verb in ("click", "doubleclick", "rightclick", "hover", "hold", "type", "drag"):
+        # Many models copy the whole line of the list: click #4 "Save", click #4 button "Save", click #4 "Add" by "Milk"
+        if len(tokens) > 1 and tokens[0][0] == "word" and tokens[0][1].lower() in _ROLES and tokens[1][0] == "str":
+            tokens.pop(0)
+        if tokens and tokens[0][0] == "str":
+            said = str(tokens.pop(0)[1])
+        if len(tokens) > 1 and tokens[0][0] == "word" and tokens[0][1].lower() in ("by", "near", "beside", "for") and tokens[1][0] == "str":
+            near = str(tokens[1][1])
+            del tokens[:2]
     if kind == "str" and len(tokens) > 1 and tokens[0][0] == "word" and tokens[0][1].lower() in ("by", "near", "beside", "for") and tokens[1][0] == "str":
         near = tokens[1][1]                  # click "Add to cart" by "Oat milk"
         del tokens[:2]
-    return Target(id=value) if kind == "id" else Target(point=value) if kind == "point" else Target(name=value, role=role, near=near)
+    return Target(id=value, near=near, said=said) if kind == "id" else Target(point=value) if kind == "point" else Target(name=value, role=role, near=near)
 
 
 def _drawing(verb: str, rest: str, raw: str) -> Action:
@@ -332,6 +344,8 @@ def parse(line: str) -> Action | None:
         return Action(verb, target=first, amount=int(min(number, 30) * 1000), raw=raw)
     if verb == "set":                        # set #5 37 | set "Town" "Oslo" | set #3 on
         first = _target(tokens, verb)
+        if first.id is not None and len(tokens) > 1 and tokens[0][0] == "str":       # set #5 "Brightness" 30
+            first = Target(id=first.id, said=str(tokens.pop(0)[1]))
         value = next((t[1] for t in tokens if t[0] == "str"), None)
         if value is None:
             value = " ".join(t[1] for t in tokens if t[0] == "word" and t[1].lower() not in ("to", "=", "is", "at"))

@@ -22,7 +22,7 @@ def runner(monkeypatch):
     now = SimpleNamespace(controls=BARE)
     window = SimpleNamespace(hwnd=1, title="* (Unsaved) - Blender", exe="blender.exe", pid=7, rect=(0, 0, 1000, 800), cls="x")
     eyes = SimpleNamespace(scene=lambda *a, **k: Scene(window, now.controls))
-    r = Runner(eyes, SimpleNamespace(sleep=lambda s: None, disarm=lambda: None, arm=lambda: None))
+    r = Runner(eyes, SimpleNamespace(sleep=lambda s: None, disarm=lambda: None, arm=lambda: None, resume=lambda: None))
     r.settle, r.now, r.win = lambda s=0: None, now, window
     return r
 

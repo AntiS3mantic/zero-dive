@@ -82,6 +82,8 @@ class App:
     stops = 0                                      # invalidates pending speech on stop, new chat or typed input
     interrupted = ""                               # task stopped by a partial correction, awaiting its final words
     opening = False                                # an app is being opened while the user still speaks
+    running = False                                # the agent works on a request. `busy` is what the window shows, and can be ahead or behind
+    halted = ""                                    # why the user stopped what the agent is at
     asides = 0                                     # counts up when what is being answered on the side is no longer wanted
 
     MIC_MINUTES = (3, 5, 10, 30, 0)     # quiet minutes before the microphone turns itself off; 0 is never
@@ -865,6 +867,8 @@ class App:
             words = "\u2026" + words[-room:] if len(words) > room else words      # the newest words matter
         elif self.waiting:
             words, colour = "Say yes or no" if self.waiting == "confirm" else "Say or type your answer", BLUE
+        elif self.busy and self.halted:
+            words, colour = "Stopping\u2026", DIM
         elif self.busy and self.panel.shown:
             words, colour = "Paused for the settings", HOT
         elif self.busy and self.typing:
@@ -1022,7 +1026,7 @@ class App:
         if sentence.planning:
             text = sentence.take(seconds=55, cancelled=lambda: stops != self.stops or self.agent.hands.stopped)
         else:
-            text = sentence.take(complete=complete)
+            text = sentence.take(cancelled=lambda: stops != self.stops, complete=complete)
         if stops != self.stops:
             return ""
         words = plain(text)
@@ -1117,6 +1121,7 @@ class App:
         self._halt("you pressed stop")
         if asked:
             self.answers.put(None)                 # after the stop, so that this is no answer
+        self._show_status()
 
     def _halts(self, words: str) -> bool:
         """"Wait" and "don't do it" end what runs. As the answer to a question they mean something else."""
@@ -1133,12 +1138,13 @@ class App:
         for job in waiting:
             if isinstance(job, Model) or job == FORGET:      # but a newly chosen model stays chosen
                 self.jobs.put(job)
-            elif self._is_request(job) and job[2]:
+            elif self._is_request(job) and job[2] and not self.running:
                 self.busy = False                  # it was only getting ready for this one
                 self._show_status()
-        if (self.busy or self.opening) and self.agent:
+        if (self.busy or self.opening or self.running) and self.agent:
+            self.halted = reason
             self.agent.hands.stop(reason)
-        if not self.busy and self.agent:
+        if not (self.busy or self.running) and self.agent:
             self.jobs.put(None)                    # take the drawings off the screen, and let go of the goal
 
     def _peeked(self, text: str, paused: bool) -> bool:            # from the ear's threads
@@ -1329,7 +1335,8 @@ class App:
             if isinstance(job, Model):
                 self.jobs.put(job)
         self.asides += 1
-        if self.agent and (self.busy or self.waiting):
+        if self.agent and (self.busy or self.waiting or self.opening or self.running):
+            self.halted = NEW_CHAT_ASKED
             self.agent.hands.stop(NEW_CHAT_ASKED)
             if self.waiting:
                 self.waiting = ""
@@ -1501,6 +1508,7 @@ class App:
         self.agent.write_out = self._write_out
         self.agent.on_ignore, self.agent.screen_reader = self._ignored, self.screen_reader
         self.agent.newer = lambda: self.closing or bool(self.interrupted) or any(self._is_request(job) for job in list(self.jobs.queue))
+        self.agent.halted = lambda: self.halted
         self.overlay, self.eyes = overlay, eyes
         if models.CONFIG.get("ZERODIVE_IDLE_FPS") == "1" and not self.closing:
             eyes.screen.foreground_stream = self.foreground_stream = ForegroundStream(
@@ -1516,6 +1524,7 @@ class App:
             except queue.Empty:
                 self.agent.runner.follow_marks()
                 continue
+            self.halted = ""                       # that was about the one before
             if self.closing or task == QUIT:
                 try:
                     overlay.close()
@@ -1553,7 +1562,11 @@ class App:
                 self.agent.new_chat()
                 self.agent.runner.clear_marks()
                 continue
-            self._run(*task)
+            self.running = True
+            try:
+                self._run(*task)
+            finally:
+                self.running = False
 
     def _run(self, task: str, during: str = "", sentence=None, spoken: bool = False) -> None:
         self.doing = f"{during} ... {task}"[-6000:] if during and not Instructions.read(task).replace else task

@@ -48,6 +48,7 @@ class Hands:
         self._same_app = False           # also when the user went to another window of the same program
         self.meddled = False             # the user clicked or typed since ZeroDive last looked, so the screen may be another one
         self.sent = 0                    # clicks and keys sent so far; moving the mouse alone does not count
+        self.last_input_at = 0.0         # monotonic time of the latest completed input
         self.waited = 0.0                # seconds spent waiting for the user to let go
         self.on_pause = lambda paused: None
         self.on_move = lambda x, y: None  # ZeroDive moved the pointer, not the user
@@ -67,8 +68,17 @@ class Hands:
 
     # --- stopping -------------------------------------------------------------------------
     def arm(self) -> None:
+        """A new task begins, so an earlier stop is over."""
         self._stop.clear()
         self._reason = ""
+        self._begin()
+
+    def resume(self) -> None:
+        """The same task goes on, after a question for example. A stop that came meanwhile still counts."""
+        self.check()
+        self._begin()
+
+    def _begin(self) -> None:
         with self._lock:
             self._front, self._lost, self.meddled = desktop.foreground(), 0, False
             self._known, self._drift, self._until = desktop.cursor(), 0, 0.0
@@ -304,6 +314,7 @@ class Hands:
             try:
                 with keys.pinned(*points[0]):
                     yield
+                self.last_input_at = time.perf_counter()
             finally:
                 if self._resting:
                     time.sleep(0.05)     # the program must have received the click first
@@ -403,12 +414,14 @@ class Hands:
                 self._send(keys.key(vk))
         finally:
             keys.post(*[keys.key(vk, up=True) for vk in reversed(vks)])
+            self.last_input_at = time.perf_counter()
 
     def insert(self, text: str) -> bool:
         """Hand the whole text to the text field in one step. False if that is not possible there."""
         self._yield()
         if not keys.insert(text):
             return False
+        self.last_input_at = time.perf_counter()
         self.sent += 1
         return True
 
@@ -424,6 +437,7 @@ class Hands:
                 self.type(ch, slow=True)  # not on this keyboard
                 continue
             self._send(*events)
+            self.last_input_at = time.perf_counter()
             self.sleep(0.016)
 
     def type(self, text: str, slow: bool = False) -> None:
@@ -435,6 +449,7 @@ class Hands:
         for start in range(0, len(text), size):
             self._still_typing()
             self._send(*keys.text(text[start:start + size]))
+            self.last_input_at = time.perf_counter()
             self.sleep(pause)
 
 

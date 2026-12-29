@@ -11,6 +11,7 @@ import multiprocessing as mp
 import re
 import time
 from dataclasses import dataclass, field
+from typing import Callable
 
 import numpy as np
 
@@ -372,10 +373,14 @@ class Screen:
     def thumb(self, rect: desktop.Rect) -> np.ndarray:
         return self.crop(rect)[0][::3, ::3].astype(np.int16)
 
-    def jpeg(self, rect: desktop.Rect, max_edge: int = 1280, quality: int = 80, ring: tuple[int, int] | None = None) -> tuple[str, tuple[int, int], desktop.Rect]:
-        """`ring`: a place on the screen to put a ring around, in the picture only."""
-        from PIL import Image
+    def jpeg(self, rect: desktop.Rect, max_edge: int = 1280, quality: int = 80, ring: tuple[int, int] | None = None,
+             *, include: Callable[[desktop.Rect, np.ndarray], bool] | None = None) -> tuple[str, tuple[int, int], desktop.Rect]:
+        """Check fresh, masked pixels before resizing. A rejected frame has no JPEG or model coordinates."""
         img, actual = self.crop(rect, fresh=True)
+        if include is not None and not include(actual, img):
+            self.pointer = self.shown = None
+            return "", (0, 0), actual
+        from PIL import Image
         self.pointer = desktop.cursor()
         self.shown = img
         im = Image.fromarray(img)
@@ -442,15 +447,14 @@ def nearest_dot(img: np.ndarray, colour: str, at: tuple[int, int], skip: list = 
     return None
 
 
-def shrink(jpeg: str, max_edge: int = 768) -> tuple[str, np.ndarray]:
-    """A smaller copy of a screenshot to remember, and a tiny one to tell whether the next is any different."""
+def shrink(jpeg: str, max_edge: int = 768) -> str:
+    """Make a history image from the exact JPEG sent, including any pointer ring."""
     from PIL import Image
     im = Image.open(io.BytesIO(base64.b64decode(jpeg)))
-    tiny = np.asarray(im.convert("RGB").resize((160, 90))).astype(np.int16)
     im.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     im.save(buf, "JPEG", quality=75)
-    return base64.b64encode(buf.getvalue()).decode(), tiny
+    return base64.b64encode(buf.getvalue()).decode()
 
 
 def changed_fraction(a: np.ndarray, b: np.ndarray) -> float:

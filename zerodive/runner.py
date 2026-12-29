@@ -13,6 +13,7 @@ from .aim import TRAINERS
 from .allow import EVERY_TIME, Allowed, kinds, foreign
 from .files import Downloads, find, size
 from .timer import Timer, spell
+from . import ground
 from .eyes import ACTIONABLE, Control, Eyes, Pane, Scene, changed_fraction, hides, labels, nearest_dot, tells_nothing
 from .hands import Hands, InputBlocked, Interrupted
 from .instructions import Instructions
@@ -40,6 +41,7 @@ class View:
     scale: str = "1000"  # "1000": 0-1000 across the image | "px": image pixels | "1": 0-1
     swap: bool = False   # True when the model writes y first
     image: np.ndarray | None = None      # the pixels it saw, to tell later whether a place still looks the same
+    ring: tuple[int, int] | None = None  # annotation visible in the JPEG only
 
     @property
     def span(self) -> tuple[int, int]:
@@ -804,7 +806,7 @@ class Runner(Reflex):
             raise Denied(refused, words)
         if front:
             desktop.activate(front)
-        self.hands.arm()
+        self.hands.resume()
 
     def _guard(self, what: str, label: str) -> None:
         # The label under a coordinate, or the newly focused button, can be
@@ -2217,7 +2219,9 @@ class Runner(Reflex):
         else:
             found = self.apps.find(what)
             if not found:
-                return Result("fail", f'no installed app is called "{what}"')
+                close = ground.close_names(what, list(self.apps._apps))
+                return Result("fail", f'no installed app is called "{what}"' + (
+                    f'. Somewhat like it: {", ".join(close)}. Unless one of them is clearly meant, ask the user' if close else ""))
             wanted = norm(found[0])
             old = self.window_of(what) if not re.search(r"\b(?:new|another|second|fresh)\b", self.task, re.I) else None
             if old and old.exe.lower() in BROWSERS and desktop.activate(old.hwnd, 1.5):        # with the tabs they have; starting it again would only add an empty window

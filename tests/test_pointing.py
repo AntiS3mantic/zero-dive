@@ -74,7 +74,7 @@ def test_the_model_is_told_what_is_there(make, desk):  # noqa: F811
 def test_something_without_a_name_is_shown_in_a_picture(make, desk):  # noqa: F811
     a = make('done "A red bird."\n', controls=[control(1, "image", "photo", (0, 0, 1200, 800))])
     a.pointing, rings, old = lambda spoken: desk["mouse"], [], a.eyes.screen.jpeg
-    a.eyes.screen.jpeg = lambda rect, edge=1280, ring=None: (rings.append(ring), old(rect, edge))[1]
+    a.eyes.screen.jpeg = lambda rect, edge=1280, ring=None, **kwargs: (rings.append(ring), old(rect, edge, **kwargs))[1]
     a.run("What is this?", spoken=True)
     assert a.model.asked[0][1] and rings == [(700, 400)] and "magenta ring" in a.model.asked[0][0]
 

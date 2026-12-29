@@ -8,6 +8,7 @@ import pytest
 
 from test_goal import make  # noqa: F401
 from zerodive import live
+from zerodive.hands import Stopped
 from zerodive.models import CONFIG, ModelError
 from zerodive.result import Result
 from zerodive.script import parse
@@ -61,6 +62,126 @@ def test_same_window_skips_duplicate_and_never_sends_history(visual):
     # A plan ending after a wait requests a new observation.
     agent.run("inspect the form")
     assert [(image, old) for _, image, old in agent.model.asked] == [(True, []), (False, [])]
+
+
+def test_input_closes_the_old_plan_and_sends_a_new_frame_even_if_unchanged(visual):
+    agent = visual()
+    agent.hands.sent = 0
+    executed, requests, closed = [], [], []
+
+    def execute(action):
+        executed.append(action.raw)
+        agent.hands.sent += 1
+        return Result("ok", "accepted")
+
+    def stream(system, text, image, **kwargs):
+        requests.append((system, text, image))
+        if len(requests) == 1:
+            try:
+                yield 'click #2\npress enter\ndone "guessed"\n'
+                pytest.fail("read more of the reply after delivering input")
+            finally:
+                closed.append(True)
+        else:
+            yield 'done "Checked"\n'
+
+    agent.model.stream = stream
+    agent.runner.run = execute
+    agent.runner.settle = lambda: pytest.fail("waited for the whole window to stop moving")
+    out = agent.run("inspect the panel")
+    assert executed == ["click #2"] and closed and out.answer == "Checked"
+    assert len(requests) == 2 and all(image for _, _, image in requests)
+    assert "one desktop action" in requests[0][0] and "Write consecutive steps" not in requests[0][0]
+    assert "after input 1" in requests[1][1] and "no visible change" in requests[1][1]
+
+
+def test_delivery_clock_does_not_restart_on_observation_or_wait(monkeypatch):
+    now = [20.0]
+    monkeypatch.setattr(live, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+    feed = live.LiveVision()
+    rgb = np.zeros((145, 250, 3), np.uint8)
+    assert feed.changed(1, rgb)
+    feed.acted(now[0], "press tab")
+    delays = []
+    feed.pace(delays.append)
+    assert delays == [pytest.approx(.1)]
+    now[0] += .12
+    assert feed.changed(1, rgb) and not feed.pending_input
+    assert not feed.defer_repeat("press down")
+    assert feed.defer_repeat("press tab")
+    feed.pace(delays.append)
+    assert delays[-1] == pytest.approx(.88)
+    now[0] += 1
+    assert not feed.changed(1, rgb)
+    assert "1.12s after input 1" in feed.timing()
+    assert not feed.defer_repeat("press tab")
+    feed.acted(now[0], "press tab")
+    rgb[20:60] = 255
+    assert feed.changed(1, rgb) and not feed.defer_repeat("press tab")
+    assert "after input 2" in feed.timing()
+
+
+def test_multi_target_click_needs_a_new_decision(visual):
+    agent = visual('click #1 #2\n', 'done "No input sent"\n')
+    agent.runner.run = lambda a: pytest.fail("sent an input from an ambiguous sequence")
+    agent.run("inspect the panel")
+    assert "Select one target" in agent.model.asked[-1][0]
+
+
+def test_a_failed_check_cannot_be_erased_by_an_unrelated_success(visual):
+    agent = visual('expect "missing"\n', 'press tab\n', 'expect "Button 2"\ndone "guessed"\n', 'done "Unable to verify"\n')
+    agent.eyes.scene = agent.runner.look
+    agent.hands.sent = 0
+    def execute(action):
+        if action.verb == "press":
+            agent.hands.sent += 1
+        return Result("fail" if action.text == "missing" else "ok")
+    agent.runner.run = execute
+    out = agent.run("inspect the panel")
+    assert out.answer == "Unable to verify" and len(agent.model.asked) == 4
+    prompt, image, _ = agent.model.asked[-1]
+    assert image and 'checks failed or were inconclusive: expect "missing"' in prompt
+
+
+def test_watch_wakes_on_change_and_discards_following_input(visual, monkeypatch):
+    agent = visual('wait 20s\npress tab\n', 'done "Checked"\n')
+    now = [2.]
+    monkeypatch.setattr(live, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+    def sleep(delay):
+        now[0] += delay
+        agent.eyes.screen.shown[:] = 255
+    agent.hands.sleep = sleep
+    agent.runner.run = lambda a: pytest.fail("executed a blind delay or its following line")
+    out = agent.run("observe the panel for changes")
+    assert out.answer == "Checked" and now[0] == pytest.approx(2 + live.INTERVAL)
+    assert [image for _, image, _ in agent.model.asked] == [True, True]
+
+
+def test_stop_interrupts_the_local_watch():
+    feed = live.LiveVision()
+    feed.observer = SimpleNamespace(in_view=lambda: True)
+    def stop():
+        raise Stopped()
+    with pytest.raises(Stopped):
+        feed.wait_for_change(SimpleNamespace(check=stop), 1)
+
+
+@pytest.mark.parametrize("words, ms", [("twenty seconds", 20000), ("1.5 seconds", 1500)])
+def test_explicit_delay_stays_with_the_timer(visual, words, ms):
+    agent = visual(f'wait {ms}ms\n', 'done "Checked"\n')
+    actions = []
+    agent.runner.run = lambda a: actions.append(a.amount) or Result("ok")
+    agent.run(f"wait {words} before inspecting the panel")
+    assert actions == [ms]
+
+
+def test_nonadaptive_mode_keeps_streaming_known_steps(make, monkeypatch):
+    monkeypatch.setitem(CONFIG, "ZERODIVE_ADAPTIVE_FPS", "0")
+    agent = make('click #2\npress enter\ndone "Checked"\n')
+    actions = []
+    agent.runner.run = lambda a: actions.append(a.raw) or Result("ok", proves=True)
+    assert agent.run("inspect the panel").answer == "Checked"
+    assert actions == ["click #2", "press enter"] and len(agent.model.asked) == 1
 
 
 def test_provider_failure_cleans_up(visual):
@@ -211,6 +332,50 @@ def test_pacing_and_change_threshold(monkeypatch):
     rgb[:20] = 255
     assert feed.changed(1, rgb)
     assert feed.changed(2, rgb)
+
+
+def test_local_change_survives_a_large_window_and_scattered_noise():
+    feed = live.LiveVision()
+    rgb = np.zeros((135, 240, 3), np.uint8)
+    assert feed.changed(1, rgb)
+    rgb[::20, ::20] = 255
+    assert not feed.changed(1, rgb)
+    rgb[:] = 0
+    rgb[-3:, -3:] = 255
+    assert feed.changed(1, rgb)
+    assert not feed.changed(1, rgb)
+    assert feed.changed(1, rgb, force=True)
+    feed.again()
+    assert feed.changed(1, rgb)
+
+
+def test_unchanged_pixels_skip_jpeg_but_new_target_and_look_are_encoded(visual, monkeypatch):
+    from PIL import Image
+    from zerodive.eyes import Screen
+
+    agent = visual("wait 100\n", "wait 100\n", "look\n", 'done "Ready"\n')
+    screen = agent.eyes.screen
+    screen.jpeg = Screen.jpeg.__get__(screen)
+    rgb = np.zeros((900, 1600, 3), np.uint8)
+    grabs, encoded = [], []
+
+    def crop(rect, fresh):
+        grabs.append(fresh)
+        if len(grabs) == 3:
+            rgb[480:504, 960:984] = 255
+        return rgb.copy(), rect
+
+    screen.crop = crop
+    monkeypatch.setattr(live.desktop, "cursor", lambda: (0, 0))
+    save = Image.Image.save
+    def record(image, *args, **kwargs):
+        encoded.append(len(grabs))
+        return save(image, *args, **kwargs)
+    monkeypatch.setattr(Image.Image, "save", record)
+    assert agent.run("inspect the form").status == "done"
+    assert grabs == [True] * 5  # four observations and the final stale-screen check
+    assert encoded == [1, 3, 4]
+    assert [image for _, image, _ in agent.model.asked] == [True, False, True, True]
 
 
 def test_a_shop_page_that_never_stands_still_is_worked_in(visual):

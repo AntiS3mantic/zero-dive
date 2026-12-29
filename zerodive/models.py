@@ -5,17 +5,22 @@ import base64
 import io
 import json
 import os
+import queue
 import random
 import re
 import statistics
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator
+from typing import TYPE_CHECKING, Iterator
 
 import httpx
+
+if TYPE_CHECKING:
+    from .codex import Client as CodexClient
 
 ROOT = Path(__file__).resolve().parents[1]
 ENV = ROOT / ".env"
@@ -37,6 +42,7 @@ PROVIDERS = {
     "openrouter": Provider("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "deepseek/deepseek-v4.1-flash-1214",
                            {"reasoning": {"enabled": False}, "provider": {"sort": "latency"}}),
     "openai": Provider("https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-6-luna", {"reasoning_effort": "none"}),
+    "codex": Provider("", "", "default"),
     "anthropic": Provider("https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "claude-haiku-5-5"),
     "gemini": Provider("https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "gemini-3.5-flash-lite"),
     "moonshot": Provider("https://api.moonshot.ai/v1", "MOONSHOT_API_KEY", "kimi-k3.2-flash", {"reasoning_effort": "low"}),
@@ -57,6 +63,7 @@ FREE_BACKUPS = ["google/gemma-4-31b-it:free", "google/gemma-4-26b-a4b-it:free"]
 
 
 TITLES = {"deepseek": "DeepSeek", "openrouter": "OpenRouter", "openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Google Gemini",
+          "codex": "ChatGPT (via Codex)",
           "moonshot": "Moonshot (Kimi)", "fireworks": "Fireworks", "groq": "Groq", "ollama": "Ollama", "lmstudio": "LM Studio",
           "custom": "Other address", "mistral": "Mistral", "pc": "This Mac" if sys.platform == "darwin" else "This PC"}
 LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
@@ -67,6 +74,8 @@ _NOT_CHAT = re.compile(r"embed|tts|whisper|audio|image|moderation|realtime|trans
 
 def levels_of(provider: str, model: str) -> list[str]:
     """Thinking efforts a provider's own documentation lists. OpenRouter says it per model instead, see `list_models`."""
+    if provider == "codex":
+        return []                    # the signed-in account's model list supplies the choices
     if provider == "deepseek":
         return ["none", "low", "high", "max"]
     if provider == "openai":
@@ -297,6 +306,9 @@ def list_transcribers(provider: str) -> list[Offer]:
 
 
 def list_models(provider: str) -> list[Offer]:
+    if provider == "codex":
+        from .codex import offers
+        return offers()
     found = []
     for m in _rows(provider):
         name = str(m.get("id", "")).removeprefix("models/")
@@ -346,7 +358,7 @@ class Model:
             known, effort = CHOICE, effort or CHOICE.get("effort", "")
         known = known or {}
         p = PROVIDERS[self.provider]
-        self.url, headers = address(self.provider)
+        self.url, headers = ("", {}) if self.provider == "codex" else address(self.provider)
         self.title = known.get("title") or self.name.rpartition("/")[2]
         self.levels = known["levels"] if known.get("levels") is not None else None if self.provider == "openrouter" else levels_of(self.provider, self.name)
         self.most = known.get("most") or 0
@@ -361,6 +373,8 @@ class Model:
         if self.provider == "openrouter" and self.name.endswith(":free") and CONFIG.get("ZERODIVE_BACKUPS") == "1":
             # Free models are often busy. OpenRouter then moves on to the next one in this list.
             self.extra["models"] = [self.name] + [m for m in FREE_BACKUPS if m != self.name]
+        if self.provider in ("ollama", "lmstudio"):
+            self.extra["temperature"] = 0        # small models: always the likeliest command, never a lucky draw
         # The same without thinking, for the quick steps. None when it always thinks, or never does.
         self.quick: dict | None = None
         if effort and effort != "none" and (self.levels is None or "none" in self.levels):
@@ -368,16 +382,23 @@ class Model:
         self.vision = p.vision and known.get("vision", True) and CONFIG.get("ZERODIVE_VISION", "auto") != "never"
         self.timing = Timing()
         self.sleep = time.sleep          # the agent swaps in a sleep that Esc can interrupt
-        self.http = httpx.Client(http2=True, headers=headers, timeout=httpx.Timeout(180 if self.room else 60, connect=10),
-                                 limits=httpx.Limits(keepalive_expiry=300))
+        if self.provider == "codex":
+            from .codex import Client
+            self.codex = Client()
+        else:
+            self.http = httpx.Client(http2=True, headers=headers, timeout=httpx.Timeout(180 if self.room else 60, connect=10),
+                                     limits=httpx.Limits(keepalive_expiry=300))
         saved = {}
         if SETTINGS.exists():
             saved = json.loads(SETTINGS.read_text(encoding="utf-8")).get(f"{self.provider}:{self.name}", {})
         self.scale, self.swap = saved.get("scale", "1000"), saved.get("swap", False)
         self.calibrated = saved.get("checked") == 2      # an older check used other instructions than a real task
 
-    def apart(self) -> httpx.Client:
+    def apart(self) -> httpx.Client | CodexClient:
         """Give this copy a connection of its own, for long work beside a task: what ends the task's connection then does not end it too."""
+        if self.provider == "codex":
+            self.codex = type(self.codex)()
+            return self.codex
         self.http = httpx.Client(http2=True, headers=self.http.headers, timeout=httpx.Timeout(180, connect=10))
         return self.http
 
@@ -399,10 +420,14 @@ class Model:
         return time.perf_counter() - started
 
     def close(self) -> None:
+        if self.provider == "codex":
+            return self.codex.close()
         self.http.close()
 
     def warm(self) -> None:
         """Open the connection early so the first request skips the handshake."""
+        if self.provider == "codex":
+            return
         try:
             self.http.head(self.url + "/models", timeout=5)
         except httpx.HTTPError:
@@ -422,6 +447,43 @@ class Model:
         quick, room, extra = bool(self.quick) and not think and not deep, 0, {}
         if deep and self.effort in ("", "none") and "low" in (["low"] if self.levels is None else self.levels):
             extra, room = {k: v for k, v in self._switches(PROVIDERS[self.provider], "low").items() if k in ("reasoning", "reasoning_effort", "thinking")}, 2 * ROOM["low"]
+        if self.provider == "codex":
+            effort = "none" if quick else extra.get("reasoning_effort", self.effort)
+            yield from self.codex.stream(self, system, text, image, earlier, effort, max_tokens)      # it listens for a stop itself
+            return
+        over, got = threading.Event(), queue.Queue()
+
+        def read() -> None:
+            try:
+                for piece in self._read(over, text, image, earlier, system, max_tokens, tries, quick, room, extra):
+                    got.put((piece, None))
+                got.put((None, None))
+            except BaseException as e:  # noqa: BLE001 - it is raised where the reply is read
+                got.put((None, e))
+        # On a thread of its own: a provider can be silent for minutes, and a stop must not wait for its next word.
+        threading.Thread(target=read, daemon=True, name="ZeroDive reply").start()
+        try:
+            while True:
+                try:
+                    piece, problem = got.get(timeout=0.02)
+                except queue.Empty:
+                    self.tick()
+                    continue
+                if problem:
+                    raise problem
+                if piece is None:
+                    return
+                yield piece
+        finally:
+            over.set()
+            self.thinking = False
+
+    def _read(self, over, text, image, earlier, system, max_tokens, tries, quick, room, extra) -> Iterator[str]:
+        """The request itself. Once `over` is set nobody wants the reply any more: it is dropped, and not asked for again."""
+        def go_on() -> None:
+            if over.is_set():
+                raise GeneratorExit
+            self.tick()
         content: object = text
         if image:
             content = [{"type": "text", "text": text}]
@@ -433,7 +495,7 @@ class Model:
         self.timing, unseen = Timing(), False
         t = self.timing
         for attempt in range(4):
-            self.tick()
+            go_on()
             started, got_text, ended, complete = time.perf_counter(), False, "", False
             last = attempt >= tries - 1
             try:
@@ -470,7 +532,7 @@ class Model:
                     if unseen:
                         self.vision = False      # it was the picture, so no more of them
                     for line in r.iter_lines():
-                        self.tick()              # thinking can take long, and Esc must work meanwhile
+                        go_on()
                         if not line.startswith("data:"):
                             continue
                         data = line[5:].strip()
@@ -517,7 +579,8 @@ class Model:
                     raise ModelError(f"lost the connection to {self.provider}: {type(e).__name__}") from e
                 self.sleep(0.3)
             finally:
-                self.thinking = False
+                if not over.is_set():            # it may be the next request that is thinking now
+                    self.thinking = False
         raise ModelError(f"{self.provider} did not accept the request")
 
     def _length(self, words: int) -> int:

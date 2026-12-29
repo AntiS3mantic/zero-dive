@@ -12,7 +12,7 @@ from collections import deque
 
 import numpy as np
 
-from .aim import Aimer, Scenery, arrival, look_of, named_look, pick, playfield, recolour, see, set_colour, tiny, trainer
+from .aim import Aimer, Scenery, arrival, look_of, lit, figures, lit_balls, named_look, pick, playfield, recolour, see, set_colour, tiny, trainer
 from .eyes import ACTIONABLE, Control, Scene, changed_fraction, words_of
 from .result import Miss, Result, Unseen
 from .rhythm import Lanes, Rings
@@ -528,7 +528,7 @@ class Reflex:
     # --- aim trainers -------------------------------------------------------------------------
     aimed = -1e9                             # when the last training was over
     aim_stays = True                         # look only at the place in front, unless the user or the training says that targets come up all around
-    lenses: dict[tuple, object] = {}         # program and size of its window: how the mouse turned the view there last time
+    lenses: dict[tuple, tuple] = {}          # program and size of its window: how the mouse turned the view there last time, how late the picture showed it, and whether that was certain
 
     @staticmethod
     def _over(hwnd: int, area) -> list[tuple[int, int, int, int]]:
@@ -576,10 +576,13 @@ class Reflex:
         chosen, tried = None, start          # the look that is being measured, and since when
         clicked = start                      # to begin
         known: list = []                     # every look that a target has had
+        formed = 0.0                         # when it last looked for figures
         came = None                          # the look of what came up while the view stood still
         calm = None                          # until when it only watches what comes up, because the colour alone does not tell the targets
         with self.hands.playing((area[0] + area[2]) // 2, (area[1] + area[3]) // 2) as quick:
-            eye = Aimer((key[1], key[2]), quick, a.words[0], self.lenses.get(key), stay=self.aim_stays and "around" not in a.words)
+            lens, late, sure = self.lenses.get(key, (None, Aimer.LATE, False))
+            eye = Aimer((key[1], key[2]), quick, a.words[0], lens, stay=self.aim_stays and "around" not in a.words)
+            eye.late, eye.sure = late, sure
             try:
                 while not a.amount or eye.kills < a.amount:
                     self.hands.check()
@@ -599,7 +602,7 @@ class Reflex:
                     if now - start > 600:
                         ended = "ten minutes were over"
                         break
-                    if now - quiet > 12:
+                    if now - quiet > (30 if eye.crowd else 12):
                         ended = f"no {look[0] if look else 'coloured'} target was seen for 12 seconds"
                         break
                     img, _ = screen.crop(area)
@@ -613,7 +616,7 @@ class Reflex:
                     img = playfield(img, key[0].startswith("aimlab"), over, gun=not aimed_at or aimed_at.plain, begins=not eye.kills and now - start < 9)
                     if first and now - max(quiet, start) > (2.5 if named else 3.5):
                         named, first, look, eye.tracks, eye.halves = "", False, None, [], []        # this training has its own colour
-                    if want and not first and look and not look.back and not eye.kills and now - asked > 0.15 and want not in banned and not look.like(want):
+                    if want and not first and look and not look.exact and not eye.kills and now - asked > 0.15 and want not in banned and not look.like(want):
                         asked = now              # the scenery was taken for the targets, and now they are there
                         if eye.real(see(img, want)):
                             look, eye.tracks, eye.halves = want, [], []
@@ -628,20 +631,31 @@ class Reflex:
                         # Two pictures from the same view: what differs is no wall.
                         before = still[1] if still and still[0] == eye.view and eye.moves[-1][0] < now - 0.25 else None
                         still = eye.view, img.copy()
-                    if (not look or not look.back and not eye.kills and now - quiet > (0.4 if first else 1.5)) and now - searched > 0.15:
+                    if (not look or not look.exact and not eye.kills and now - quiet > (0.4 if first else 1.5)) and now - searched > 0.15:
                         searched, look = now, (pick(img, want=want, any_=2, before=before) if first else
                                                     pick(img, named, skip=banned, any_=2 if now - quiet > 1 else 1, before=before)) or look
-                    if not eye.kills and glanced == now and not (look and look.back) and not (found and look.form == 0 and any(b.half >= 9 for b in found)):
+                    if not eye.kills and glanced == now and not (look and look.exact) and not (found and look.form == 0 and any(b.half >= 9 for b in found)):
                         small = tiny(img, want or setting)
                         if small and not any(small.like(o) for o in banned):
                             look, first, eye.tracks, eye.halves = small, False, [], []
-                    if look and look.back:
+                    if not eye.kills and not eye.follows and glanced == now and not (look and look.exact):
+                        ball = lit(img, want or setting)         # shaded so much that only its upper half has the colour
+                        if ball and not any(ball.like(o) for o in banned):
+                            look, first, eye.tracks, eye.halves = ball, False, [], []
+                    if not (look and look.form == 3) and eye.kills < 12 and now - formed > 0.15:
+                        formed = now             # figures that walk up. Some of the scenery may have been shot by then
+                        walk = figures(img, want or setting)
+                        if walk:
+                            look, first = walk, False
+                            known[:] = []
+                            eye.walkers()
+                    if look and look.exact:
                         calm = 0.0               # nothing else looks like that
-                    eye.SPECK = 0.0 if look and look.back else Aimer.SPECK
+                    eye.SPECK = 0.0 if look and (look.back or look.form == 3) else Aimer.SPECK
                     if eye.lens and calm is None:
                         calm = now + 1.5 if not want or want.plain or not first else 0.0
                     eye.hold = bool(calm and now < calm and not eye.kills)
-                    if before is not None and not (look and look.back) and still[0] == eye.view and glanced == now and eye.lens and eye.kills < 3 and not tally.get(look, (0, 0))[1]:
+                    if before is not None and not (look and look.exact) and still[0] == eye.view and glanced == now and eye.lens and eye.kills < 3 and not tally.get(look, (0, 0))[1]:
                         came = arrival(img, before, want if first and want.rgb else None, banned) or came
                         if came and came != look:
                             if look and not look.like(came):
@@ -652,7 +666,7 @@ class Reflex:
                             calm, eye.hold = 0.0, False
                     if look is not chosen:
                         chosen, tried, stood, goes = look, now, [], False
-                    if look and not eye.lens and now - tried > (8 if goes else 5 if first else 2.5):
+                    if look and look.form != 3 and not eye.lens and now - tried > (8 if goes else 5 if first else 2.5):
                         # The mouse has turned to and fro, and this did not go along: a sign, a part of the menu, the sky.
                         banned += [look, want] if first else [look]
                         first, named = False, ""
@@ -663,14 +677,15 @@ class Reflex:
                     if look and look.rgb and not look.near and eye.kills >= 3 and any(t.dead for t in eye.tracks):
                         exact = look._replace(near=15)           # a sign has the hue of the targets, but hardly the very colour
                         look = exact if see(img, exact) else look
-                    found = eye.likely(eye.real(see(img, look)), screen.captured) if look else []
+                    found = lit_balls(img, look.rgb, close=now - eye.saw < 0.12, size=found[0].wide if len(found) == 1 else 0.0) if look and look.lit and eye.follows else see(img, look) if look else []
+                    found = eye.likely(eye.real(found), screen.captured)
                     if len(found) > 40:          # a pattern on the wall. The targets are hardly the smallest
                         found = sorted(found, key=lambda b: -b.half)[:40]
                     if found and not eye.lens and not goes:
                         stood = stood or found
                         goes = all(abs(b.x - o.x) + abs(b.y - o.y) > 15 for b in found for o in stood)
                     idle = not found or eye.tracks and all(t.dead for t in eye.tracks)
-                    if look and idle and eye.lens and (not first or eye.follows or eye.kills):
+                    if look and idle and eye.lens and look.form != 3 and not (look.lit and now - quiet < 6) and (not first or eye.follows or eye.kills):
                         def there(new):              # what a gap between two targets shows is scenery, unless it is where and as big as they were
                             return eye.alike(eye.likely(eye.real(see(img, new)), screen.captured))
                         for new in known:            # it may have changed its colour, or the next one has another
@@ -679,7 +694,7 @@ class Reflex:
                                 break
                         else:
                             # After a few hits a gap means that the next one is not there yet, not that the sky is a target now.
-                            settled = look.back and now - quiet < 6 or (tally.get(look, (0, 0))[1] >= 1 or look == came) and now - quiet < (3 if want and look.like(want) else 1)
+                            settled = look.exact and now - quiet < 6 or (tally.get(look, (0, 0))[1] >= 1 or look == came) and now - quiet < (3 if want and look.like(want) else 1)
                             new = recolour(img, look.colour, banned) if eye.tracks and not settled else None
                             sure = eye.kills >= 3 and (look.rgb or first and want.rgb)         # this colour was right: look for it more closely first
                             if not new and not settled and now - max(quiet, searched) > 0.15:
@@ -696,19 +711,20 @@ class Reflex:
                         judged = now
                         eye.takes_many(img, found)       # one shot each, or many
                     shots, hits = eye.shots, eye.kills
-                    eye.scene = Scenery(img) if not eye.lens else None
+                    # A ball that stands still until the round begins says it better than a wall whose pattern looks the same one tile further.
+                    eye.scene = Scenery(img) if not eye.lens and not (look and look.lit and found) else None
                     if eye.frame(screen.captured, found):
                         quiet = time.perf_counter()
                     if look and eye.shots > shots or eye.kills != hits:
                         t = tally.setdefault(look, [0, 0])
                         t[0], t[1] = t[0] + eye.shots - shots, t[1] + eye.kills - hits
                         weak = t[0] >= 8 and t[1] < 0.3 * t[0] and not eye.follows and now - eye.began > 3.5
-                    if look and not look.back and eye.kills != hits and eye.scenery():
+                    if look and not look.exact and eye.kills != hits and eye.scenery():
                         banned.append(look)
                         known[:] = [o for o in known if not o.like(look)]
                         look, weak, beside, calm = None, False, 0, now + 1.5
                         eye.forget()
-                    if weak and not (want and look.like(want) and tally.get(look, (0, 0))[1] >= 2) and now - compared > 0.1:
+                    if weak and not eye.crowd and not (want and look.like(want) and tally.get(look, (0, 0))[1] >= 2) and now - compared > 0.1:
                         compared = now
                         other = next((o for o in known if not o.like(look) and tally.get(o, (0, 0))[1] > 0.3 * tally.get(o, (0, 0))[0] and see(img, o)), None) or pick(img, named, (165,), [*banned, look], any_=1)
                         never = tally[look][1] < 2 if look in tally else False       # not one of them has gone
@@ -721,7 +737,7 @@ class Reflex:
                 eye.let_go()
                 self.aimed = time.perf_counter()
         if eye.lens and (eye.follows or eye.proven):
-            self.lenses[key] = eye.proven or eye.lens
+            self.lenses[key] = eye.proven or eye.lens, eye.late, eye.sure
         self.on_rhythm(aim=eye.mode, setting_rgb=setting and setting.rgb, colour=look, ended=ended,
                        shots=eye.shots, gone=eye.kills, follows=eye.follows, health_bars=eye.many, late_ms=round(eye.late * 1000),
                        turn=eye.lens and round(eye.lens.turn, 6), far=eye.lens and round(eye.lens.far))
