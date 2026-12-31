@@ -12,9 +12,11 @@ import threading
 import time
 import tkinter as tk
 from dataclasses import dataclass
+from pathlib import Path
 from tkinter import font as tkfont
 
 from PIL import Image, ImageDraw, ImageTk
+from .workflows import Workflows
 
 from . import dictation, ink, models
 from .agent import NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, beside, complete, early_motion, first_steps, opens_first, steering, wants_answer
@@ -1586,6 +1588,7 @@ class App:
         eyes.screen.covered = self._covered
         self.agent = Agent(self.model, eyes, Hands(), confirm=self._confirm, ask=self._ask, overlay=overlay,
                            show=lambda s: self.ui.put(lambda: self._add("step", s, None)), say=self._tell)
+        self.agent.workflows = Workflows(Path.home() / ".zerodive-workflows.sqlite3")
         self.agent.hands.aside, self.agent.hands.on_bar = self._aside, self._on_bar
         self.pointing = Pointing(lambda: self.agent.hands.sent, lambda: getattr(self.ear, "last_voice", 0.0))
         self.agent.pointing = self.pointing.spot

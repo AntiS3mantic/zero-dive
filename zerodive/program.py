@@ -124,12 +124,12 @@ def _times(a, b):
     return a * b
 
 
-def inspect(source: str) -> ast.Module:
+def inspect(source: str, step: bool = True, attributes=None, longest: int = LONGEST) -> ast.Module:
     """The program as a tree, when every part of it is allowed. Raises Refused with the line otherwise."""
     if not isinstance(source, str) or not source.strip():
         raise Refused("there is no program")
-    if len(source) > LONGEST:
-        raise Refused(f"the program is longer than {LONGEST} characters")
+    if len(source) > longest:
+        raise Refused(f"the program is longer than {longest} characters")
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError, MemoryError) as e:
@@ -138,7 +138,7 @@ def inspect(source: str) -> ast.Module:
         line = getattr(node, "lineno", 0)
         if not isinstance(node, _NODES):
             raise Refused(f"line {line}: {type(node).__name__} is not allowed")
-        if isinstance(node, ast.Attribute) and node.attr not in _ATTRIBUTES:
+        if isinstance(node, ast.Attribute) and node.attr not in (_ATTRIBUTES if attributes is None else attributes):
             raise Refused(f"line {line}: .{node.attr} is not allowed")
         for name in ([node.id] if isinstance(node, ast.Name) else [node.name] if isinstance(node, ast.FunctionDef) else [node.arg] if isinstance(node, (ast.arg, ast.keyword)) and node.arg
                      else node.names if isinstance(node, (ast.Global, ast.Nonlocal)) else []):
@@ -152,9 +152,27 @@ def inspect(source: str) -> ast.Module:
             for part in node.format_spec.values:
                 if not isinstance(part, ast.Constant) or len(str(part.value)) > 6 or any(int(n) > 40 for n in "".join(c if c.isdigit() else " " for c in str(part.value)).split()):
                     raise Refused(f"line {line}: this format is not allowed")
-    if not any(isinstance(n, ast.FunctionDef) and n.name == "step" and len(n.args.args) == 1 for n in tree.body):
+    if step and not any(isinstance(n, ast.FunctionDef) and n.name == "step" and len(n.args.args) == 1 for n in tree.body):
         raise Refused("it must define step(t)")
     return tree
+
+
+def unknown_names(tree: ast.Module, space: dict) -> list[str]:
+    """Names that the program uses and that neither it nor its space has."""
+    names = [n for n in ast.walk(tree) if isinstance(n, ast.Name)]
+    given = {n.id for n in names if not isinstance(n.ctx, ast.Load)} | {n.arg for n in ast.walk(tree) if isinstance(n, ast.arg)} \
+        | {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)} | set(space) | set(space["__builtins__"])
+    return sorted({n.id for n in names} - given)
+
+
+def where(e: BaseException) -> str:
+    """What went wrong, with the line of the program."""
+    line, tb = 0, e.__traceback__
+    while tb:
+        if tb.tb_frame.f_code.co_filename == "<program>":
+            line = tb.tb_lineno
+        tb = tb.tb_next
+    return f"{type(e).__name__} in line {line}: {str(e)[:200]}"
 
 
 @dataclass(slots=True)
@@ -249,9 +267,7 @@ class Program:
         self.steps = 0
         self.found: list[tuple] = []                      # what this step saw: (name, x1, y1, x2, y2)
         self.space = self._space()
-        given = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)} | {n.arg for n in ast.walk(tree) if isinstance(n, ast.arg)} \
-            | {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)} | set(self.space) | set(self.space["__builtins__"])
-        if odd := sorted({n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} - given):
+        if odd := unknown_names(tree, self.space):
             raise Refused(f"these names do not exist: {', '.join(odd)[:200]}")
         self._until = time.perf_counter() + 2.0
         try:
@@ -261,14 +277,7 @@ class Program:
         except Exception as e:
             raise Refused(f"it fails before the first step: {self.where(e)}") from None
 
-    @staticmethod
-    def where(e: BaseException) -> str:
-        line, tb = 0, e.__traceback__
-        while tb:
-            if tb.tb_frame.f_code.co_filename == "<program>":
-                line = tb.tb_lineno
-            tb = tb.tb_next
-        return f"{type(e).__name__} in line {line}: {str(e)[:200]}"
+    where = staticmethod(where)
 
     def _tick(self) -> bool:
         if time.perf_counter() > self._until:

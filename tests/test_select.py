@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from test_goal import FakeModel, control, make  # noqa: F401 - make is a fixture
-from zerodive import live, selecting
+from zerodive import agent as agent_module, live, selecting
 from zerodive.eyes import Control, Scene
 from zerodive.passage import spans
 from zerodive.result import Result
@@ -202,15 +202,15 @@ def test_it_never_acts_before_and_tells_what_else_is_new(moment):
 def test_a_wait_for_words_also_ends_with_other_news(moment, monkeypatch):
     monkeypatch.setattr(Runner, "_until", lambda self, test, *a: next(Result("ok", "there") for _ in range(20) if test(self.eyes.scene())))
     monkeypatch.setattr(Runner, "_mine", lambda self: None)
-    for watchful, note in ((True, "Reveal: the third gate"), (False, "there")):
+    for watchful, note in ((True, "A page is missing"), (False, "there")):
         monkeypatch.setattr(Runner, "watchful", property(lambda self: watchful, lambda self, value: None), raising=False)
-        result, _ = moment('wait "Break" 60', *[price("1:00:01")] * 6, *[price("1:00:09", control(3, "text", "Reveal: the third gate", (0, 80, 90, 99)))] * 6, price("Break"))
+        result, _ = moment('wait "Finished" 60', *[price("1:00:01")] * 6, *[price("1:00:09", control(3, "text", "A page is missing", (0, 80, 90, 99)))] * 6, price("Finished"))
         assert note in result.note
 
 
 @pytest.mark.parametrize("before, now, seconds, only_time", [
-    ("39 Panel Arming", "36 Panel Arming", 3, True), ("2 min ago", "3 min ago", 5, True),
-    ("39 Panel Arming", "Panel Armed", 3, False), ("$41.20", "$39.90", 3, False), ("410 left", "250 left", 3, False),
+    ("39 Backup starting", "36 Backup starting", 3, True), ("2 min ago", "3 min ago", 5, True),
+    ("39 Backup starting", "Backup started", 3, False), ("$41.20", "$39.90", 3, False), ("410 left", "250 left", 3, False),
 ])
 def test_a_countdown_is_no_event(page, before, now, seconds, only_time):
     runner, _, _ = page("")
@@ -227,10 +227,10 @@ def test_colours_and_shapes_of_the_list_are_no_change(page):
 
 
 def test_a_button_with_a_new_price_is_still_that_button():
-    old = control(3, "button", "Buy at 28.86", (0, 40, 50, 60))
-    scene = lambda *more: Scene(None, [control(8, "button", "Buy at 29.06", (0, 40, 50, 60)), *more])
+    old = control(3, "button", "Order for 64.47", (0, 40, 50, 60))
+    scene = lambda *more: Scene(None, [control(8, "button", "Order for 64.61", (0, 40, 50, 60)), *more])
     assert Runner._same_control(scene(), old).id == 8
-    assert Runner._same_control(scene(control(9, "button", "Buy at 31", (0, 80, 50, 99))), old) is None
+    assert Runner._same_control(scene(control(9, "button", "Order for 31", (0, 80, 50, 99))), old) is None
 
 
 def test_the_news_tells_what_is_said_before_its_buttons():
@@ -245,20 +245,20 @@ def test_a_wait_for_words_that_are_there_says_so(moment, monkeypatch):
 
 
 def test_a_bare_number_means_seconds():
-    assert [parse(x).amount for x in ("wait 30", "wait 5", "wait 500", "wait 80ms")] == [20000, 5000, 500, 80]
+    assert [parse(x).amount for x in ("wait 30", "wait 5", "wait 500", "wait 80ms", "wait 55")] == [30000, 5000, 500, 80, 50000]
 
 
 def test_words_that_are_there_already_are_no_event(moment):
-    result, clicked = moment('when "Door opens" click #2', price("12 Door opens, lights"))
+    result, clicked = moment('when "Library opens" click #2', price("12 Library opens, all floors"))
     assert result.status == "fail" and "on the screen already" in result.note and not clicked
     result, clicked = moment('when gone "Loading" click #2', price("Here"))
     assert result.status == "fail" and not clicked
 
 
 @pytest.mark.parametrize("line, how, value", [
-    ('when text "Declined" click #4', "there", ""), ('when "Declined" appears click #4', "there", ""), ('when "Declined" shows up, click #4', "there", ""),
+    ('when text "Delivered" click #4', "there", ""), ('when "Delivered" appears click #4', "there", ""), ('when "Delivered" shows up, click #4', "there", ""),
     ('when "Loading" disappears click #4', "gone", ""), ('when #5 changes to "Open" click #4', "=", "Open"), ('when #5 becomes "Open" then click #4', "=", "Open"),
-    ('when #5 says "Open" click #4', "=", "Open"), ("when #5 goes above 28.90 click #4", ">", "28.90"), ("when #5 at least 7 click #4", ">=", "7"),
+    ('when #5 says "Open" click #4', "=", "Open"), ("when #5 goes above 64.50 click #4", ">", "64.50"), ("when #5 at least 7 click #4", ">=", "7"),
     ("when #5 changes click #4", "changes", ""), ('when #5 is "Open" click #4', "=", "Open"),
 ])
 def test_when_understands_other_wordings(line, how, value):
@@ -267,31 +267,31 @@ def test_when_understands_other_wordings(line, how, value):
 
 
 def test_a_limit_is_watched_as_a_number(moment):
-    result, clicked = moment('when "28.9" click #2', price("$28.86"), price("$28.93"))
-    assert result.status == "fail" and "when #1 > 28.9" in result.note and not clicked
-    result, clicked = moment("when #1 > 28.9 click #2", price("$28.86"), price("$28.93"))
+    result, clicked = moment('when "64.5" click #2', price("$64.47"), price("$64.53"))
+    assert result.status == "fail" and "when #1 > 64.5" in result.note and not clicked
+    result, clicked = moment("when #1 > 64.5 click #2", price("$64.47"), price("$64.53"))
     assert result.status == "ok" and clicked == ["#2"]
 
 
 def test_no_number_like_it_is_no_reason_to_object(moment):
-    result, clicked = moment('when "28.9" click #2', price("Closed"), price("Closed"), price("28.9"))
+    result, clicked = moment('when "64.5" click #2', price("Closed"), price("Closed"), price("64.5"))
     assert result.status == "ok" and clicked == ["#2"]
 
 
 def test_words_that_come_up_once_more(moment, monkeypatch):
-    twice = price("Disarmed", control(3, "text", "Disarmed", (0, 80, 90, 99)))
-    line = 'when "Disarmed" click #2'
-    monkeypatch.setattr(Runner, "_waited_for", ("disarmed", 0.0))        # it was told that they are there, and writes the same again
-    result, clicked = moment(line, *[price("Disarmed")] * 4, twice)
+    twice = price("Disconnected", control(3, "text", "Disconnected", (0, 80, 90, 99)))
+    line = 'when "Disconnected" click #2'
+    monkeypatch.setattr(Runner, "_waited_for", ("disconnected", 0.0))        # it was told that they are there, and writes the same again
+    result, clicked = moment(line, *[price("Disconnected")] * 4, twice)
     assert result.status == "ok" and clicked == ["#2"] and "after" in result.note
-    result, clicked = moment(line, price("Disarmed"), price("Arming"), price("Disarmed"))
+    result, clicked = moment(line, price("Disconnected"), price("Connecting"), price("Disconnected"))
     assert result.status == "ok" and clicked == ["#2"]
 
 
 def test_a_word_that_is_there_twice_now_is_news():
-    one = [control(1, "text", "Disarmed", (0, 0, 9, 9))]
-    two = one + [control(2, "text", "Disarmed", (0, 20, 9, 29))]
-    assert "Disarmed" in Runner._what_is_new(Scene(None, two), Runner._names(Scene(None, one)))
+    one = [control(1, "text", "Disconnected", (0, 0, 9, 9))]
+    two = one + [control(2, "text", "Disconnected", (0, 20, 9, 29))]
+    assert "Disconnected" in Runner._what_is_new(Scene(None, two), Runner._names(Scene(None, one)))
     assert not Runner._what_is_new(Scene(None, one), Runner._names(Scene(None, two)))
 
 
@@ -350,7 +350,7 @@ def test_a_video_does_not_end_the_watch_but_new_words_do(monkeypatch):
     hands = SimpleNamespace(check=lambda: None, sleep=sleep)
     feed.observer = SimpleNamespace(in_view=lambda: True, screen=SimpleNamespace(crop=lambda r, fresh: (pixels.copy(), rect)), rect=rect, original=live.sample(pixels.copy()))
     feed.wait_for_change(hands, 20, tells=True)
-    assert 3 < now[0] < 4
+    assert 4 < now[0] < 5
     now[0] = 0.0
     feed.wait_for_change(hands, 20, same=lambda: now[0] < 1, tells=True)
     assert 1 <= now[0] < 1.5
@@ -366,8 +366,8 @@ def steps(agent, monkeypatch, result=lambda a: Result("ok", "now shows something
 def test_a_step_before_the_moment_is_questioned_once(make, monkeypatch):
     agent = make("click #1\n", "click #1\n", 'done "Started it."\n')
     did = steps(agent, monkeypatch)
-    agent.run("start the timer as soon as the door opens")
-    assert did == ["click #1"] and "as soon as the door opens" in agent.model.asked[1][0] and len(agent.model.asked) >= 3
+    agent.run("start the timer as soon as the library opens")
+    assert did == ["click #1"] and "as soon as the library opens" in agent.model.asked[1][0] and len(agent.model.asked) >= 3
 
 
 def test_selected_is_not_copied(make, monkeypatch):
@@ -384,7 +384,7 @@ def test_selected_is_not_copied(make, monkeypatch):
 def test_a_step_after_watching_is_not_held_up(make, monkeypatch):
     agent = make('wait "Open" 5\n', "click #1\n", 'done "Started it."\n')
     did = steps(agent, monkeypatch)
-    agent.run("start the timer as soon as the door opens")
+    agent.run("start the timer as soon as the library opens")
     assert did == ['wait "Open" 5', "click #1"] and not any("tied to a moment" in x[0] for x in agent.model.asked)
 
 
@@ -412,11 +412,11 @@ def test_a_question_that_nobody_answers_is_not_the_end(make, monkeypatch):
     agent = make('ask "Which hours?"\n', 'click #1\n', 'done "Booked from the note."\n')
     did = steps(agent, monkeypatch)
     agent.ask = lambda question: "(no answer)"
-    out = agent.run("book the pickup for the hours in the note")
+    out = agent.run("book the room for the hours in the note")
     assert did == ["click #1"] and out.status == "done" and "Nobody answered" in agent.model.asked[1][0]
     agent = make('ask "Which hours?"\n', 'ask "Which hours?"\n')
     agent.ask = lambda question: "(no answer)"
-    assert "didn't receive" in agent.run("book the pickup for the hours in the note").answer
+    assert "didn't receive" in agent.run("book the room for the hours in the note").answer
 
 
 def test_the_same_words_from_other_screens_are_not_sent_a_third_time(make):
@@ -436,14 +436,14 @@ def test_refused_words_are_not_sent_again_and_again(make, monkeypatch):
 
 
 def test_a_sentence_before_the_command_does_no_harm(make, monkeypatch):
-    agent = make('The door is open now, so I press it.\nclick #1\n', 'done "Pressed it."\n', 'done "Pressed it."\n')
+    agent = make('The page is open now, so I press it.\nclick #1\n', 'done "Pressed it."\n', 'done "Pressed it."\n')
     did = steps(agent, monkeypatch)
     agent.run("press button 1")
     assert did == ["click #1"]
 
 
 def test_only_a_sentence_is_told(make, monkeypatch):
-    agent = make("The door is open now, so I press it.\n", "click #1\n", 'done "Pressed it."\n', 'done "Pressed it."\n')
+    agent = make("The page is open now, so I press it.\n", "click #1\n", 'done "Pressed it."\n', 'done "Pressed it."\n')
     did = steps(agent, monkeypatch)
     agent.run("press button 1")
     assert did == ["click #1"] and "a thought and not a command" in agent.model.asked[1][0]
@@ -462,26 +462,27 @@ def test_a_page_drawn_anew_does_not_end_the_watch(monkeypatch):
 
 
 def test_choosing_an_entry_is_not_held_back(make, monkeypatch):
-    agent = make("click #2\n", 'when "opens" click #1\n', 'done "Started it."\n', 'done "Started it."\n', controls=[control(1, "button", "GO", (0, 0, 50, 40)), control(2, "button", "Select S18 rain", (60, 100, 90, 120))])
+    agent = make("click #2\n", 'when "opens" click #1\n', 'done "Started it."\n', 'done "Started it."\n', controls=[control(1, "button", "Go", (0, 0, 50, 40)), control(2, "button", "Select the timer", (60, 100, 90, 120))])
     did = steps(agent, monkeypatch)
-    agent.run("start S18 as soon as the door opens")
+    agent.run("start the timer as soon as the library opens")
     assert did[0] == "click #2"
 
 
 def test_when_seen():
-    assert parse('when seen "door open" click "GO"').target.name == "door open"
+    assert parse('when seen "lid open" click "Go"').target.name == "lid open"
 
 
 def test_what_a_waiting_button_works_on_is_asked_once(make, monkeypatch):
     line = 'when "opens" click #1\n'
-    agent = make(line, line, 'done "Started it."\n', 'done "Started it."\n', controls=[control(1, "button", "GO", (0, 0, 50, 40))])
+    agent = make(line, line, 'done "Started it."\n', 'done "Started it."\n', controls=[control(1, "button", "Submit", (0, 0, 50, 40))])
     did = steps(agent, monkeypatch)
-    agent.run("start the rain when the door opens")
+    agent.run("start the timer when the library opens")
     assert "does not say what it works on" in agent.model.asked[1][0] and did == [line.strip()]
-    agent = make(line, 'done "Started it."\n', 'done "Started it."\n', controls=[control(1, "button", "Start rain", (0, 0, 50, 40))])
-    did = steps(agent, monkeypatch)
-    agent.run("start the rain when the door opens")
-    assert did == [line.strip()]
+    for name in ("Start timer", "Go"):          # what can be taken back is not worth a whole reply
+        agent = make(line, 'done "Started it."\n', 'done "Started it."\n', controls=[control(1, "button", name, (0, 0, 50, 40))])
+        did = steps(agent, monkeypatch)
+        agent.run("start the timer when the library opens")
+        assert did == [line.strip()] and "does not say what it works on" not in agent.model.asked[1][0]
 
 
 def test_a_thought_is_given_back_whole(make, monkeypatch):
@@ -493,25 +494,32 @@ def test_a_thought_is_given_back_whole(make, monkeypatch):
 
 
 def test_a_click_tells_what_went_away():
-    a, b = control(1, "text", "Rain", (0, 0, 9, 9)), control(2, "text", "Rain", (0, 20, 9, 29))
-    other = control(3, "text", "Wind", (0, 40, 9, 49))
+    a, b = control(1, "text", "Milk", (0, 0, 9, 9)), control(2, "text", "Milk", (0, 20, 9, 29))
+    other = control(3, "text", "Bread", (0, 40, 9, 49))
     tell = lambda x, y: Runner._difference(Scene(None, x), Scene(None, y))
-    assert tell([a, other], [a]) == 'no longer shows text "Wind"'
-    assert tell([a], [a, b]) == 'now shows once more text "Rain"'
-    assert "Check on the screen" in tell([a], [control(1, "text", "Rain", (0, 50, 9, 59))])
+    assert tell([a, other], [a]) == 'no longer shows text "Bread"'
+    assert tell([a], [a, b]) == 'now shows once more text "Milk"'
+    assert "Check on the screen" in tell([a], [control(1, "text", "Milk", (0, 50, 9, 59))])
 
 
 def test_another_item_is_news_and_a_counter_is_not():
     new = lambda x, y: Runner._what_is_new(Scene(None, [control(1, "text", y, (0, 0, 9, 9))]), Runner._names(Scene(None, [control(1, "text", x, (0, 0, 9, 9))])))
     assert new("Gate B12 next", "Gate B14 next") and new("INV-204", "INV-205")
-    assert not new("39 seats left", "38 seats left") and not new("Buy at $28.86", "Buy at $29.06")
+    assert not new("39 seats left", "38 seats left") and not new("Order for $64.47", "Order for $64.61")
 
 
-def test_it_is_told_to_use_the_time_before_the_moment(make, monkeypatch):
-    agent = make("wait 20\n", "wait 20\n", 'done "It opened."\n', 'done "It opened."\n')
+@pytest.mark.parametrize("before, now, another", [
+    ("Invoice #12", "Invoice #13", True), ("Chapter No. 4", "Chapter No. 5", True), ("Due 14 March", "Due 15 March", True), ("Part 20417-3", "Part 20417-5", True),
+    ("Score 120", "Score 135", False), ("Page views 88", "Page views 91", False), ("5 marks", "6 marks", False), ("Marks 5", "Marks 6", False), ("Volume 40", "Volume 45", False)])
+def test_only_a_number_that_names_something_makes_another_thing(before, now, another):
+    assert (Runner._news_key("text", before) != Runner._news_key("text", now)) == another
+
+
+def test_the_first_wait_is_not_questioned(make, monkeypatch):
+    agent = make("wait 20\n", 'done "It opened."\n', 'done "It opened."\n')
     did = steps(agent, monkeypatch)
-    agent.run("start the rain as soon as the door opens")
-    assert "use the time before the moment comes" in agent.model.asked[1][0] and did == ["wait 20"]
+    agent.run("start the timer as soon as the library opens")
+    assert did == ["wait 20"] and "Before the moment comes, find out" in agent_module.LIVE_SYSTEM
     agent = make("wait 2\n", 'done "Waited."\n', 'done "Waited."\n')
     did = steps(agent, monkeypatch)
     agent.run("wait two seconds")
@@ -573,22 +581,22 @@ def test_what_its_own_step_brought_is_no_news(page, monkeypatch):
 
 
 @pytest.mark.parametrize("second, did", [('when "opens" click #1', ["click #2", 'when "opens" click #1']), ("click #1", ["click #2"]),
-    ('expect "Rain"\nwhen "opens" click #1', ["click #2", 'expect "Rain"', 'when "opens" click #1']), ('expect "Rain"\nclick #1', ["click #2", 'expect "Rain"'])])
+    ('expect "Timer"\nwhen "opens" click #1', ["click #2", 'expect "Timer"', 'when "opens" click #1']), ('expect "Timer"\nclick #1', ["click #2", 'expect "Timer"'])])
 def test_only_the_watching_may_follow_in_one_reply(make, monkeypatch, second, did):
-    rows = [control(1, "button", "GO", (0, 0, 50, 40)), control(2, "button", "Select rain", (0, 60, 90, 80))]
+    rows = [control(1, "button", "Go", (0, 0, 50, 40)), control(2, "button", "Select timer", (0, 60, 90, 80))]
     agent = make(f"click #2\n{second}\n", 'done "Did it."\n', 'done "Did it."\n', controls=rows)
     monkeypatch.setattr(agent, "live", live.LiveVision())
     monkeypatch.setattr(agent, "_image", lambda *a, **k: "")
     agent.model.vision = True
-    monkeypatch.setattr(agent.runner, "_made", {("text", "Rain")})
+    monkeypatch.setattr(agent.runner, "_made", {("text", "Timer")})
     agent.eyes.scene = lambda *a, **k: agent.runner.look()
     done = steps(agent, monkeypatch)
-    agent.run("start the rain as soon as the door opens")
+    agent.run("start the timer as soon as the library opens")
     assert done == did
 
 
 def test_a_when_line_right_behind_a_preparation(make):
-    agent = make(controls=[control(1, "button", "GO", (0, 0, 50, 40))])
+    agent = make(controls=[control(1, "button", "Go", (0, 0, 50, 40))])
     scene = agent.runner.look()
     agent.eyes.scene = lambda *a, **k: scene
     assert agent._still_there(parse('when "opens" click #1'), scene)
@@ -642,22 +650,22 @@ def test_a_step_for_good_is_looked_over_for_each_entry_and_not_while_it_is_grey(
 
 
 def test_a_wait_inside_a_dialog_for_what_comes_behind_it(moment):
-    dialog = control(5, "dialog", "Add a helper", (0, 0, 400, 300))
+    dialog = control(5, "dialog", "Add a note", (0, 0, 400, 300))
     save = control(6, "button", "Save", (10, 200, 60, 220))
-    result, clicked = moment('when "Declined" click #6', *[[dialog, save]] * 5)
+    result, clicked = moment('when "Delivered" click #6', *[[dialog, save]] * 5)
     assert result.status == "fail" and "close the dialog" in result.note and not clicked
 
 
 def test_what_it_typed_itself_is_no_event():
     runner = Runner.__new__(Runner)
-    runner._own_words = ["please help, sam has declined"]
-    page = Scene(None, [Control(1, "edit", "Message", (0, 0, 9, 9), value="Please help, Sam has declined"), control(2, "text", "Pending")])
-    assert not Runner._has_text(runner._without_own(page), "Declined") and Runner._has_text(page, "Declined")
-    page.controls.append(control(3, "text", "Declined"))
-    assert Runner._has_text(runner._without_own(page), "Declined")
+    runner._own_words = ["please order more, the tray is empty"]
+    page = Scene(None, [Control(1, "edit", "Message", (0, 0, 9, 9), value="Please order more, the tray is empty"), control(2, "text", "Pending")])
+    assert not Runner._has_text(runner._without_own(page), "Empty") and Runner._has_text(page, "Empty")
+    page.controls.append(control(3, "text", "Empty"))
+    assert Runner._has_text(runner._without_own(page), "Empty")
 
 
-@pytest.mark.parametrize("words, refuses", [("Change not recorded", True), ("Please select a date", True), ("Declined", False), ("Saved", False)])
+@pytest.mark.parametrize("words, refuses", [("Change not recorded", True), ("Please select a date", True), ("Rejected", False), ("Saved", False)])
 def test_a_refusal_is_told_as_one(words, refuses):
     before = Scene(None, [control(1, "button", "Save")])
     assert ("seems to refuse" in Runner._difference(before, Scene(None, [*before.controls, control(2, "text", words)]))) == refuses
@@ -665,20 +673,20 @@ def test_a_refusal_is_told_as_one(words, refuses):
 
 def test_before_the_moment_a_form_can_be_filled_in_one_reply_but_not_sent(make, monkeypatch):
     fields = [control(1, "edit", "Name", (0, 0, 50, 20)), control(2, "edit", "Reason", (0, 30, 50, 50)), control(3, "button", "Next", (0, 60, 50, 80))]
-    agent = make(*['type #1 "rain"\ntype #2 "wet"\nclick #3\n'] * 2, 'done "Did it."\n', 'done "Did it."\n', controls=fields)
+    agent = make('type #1 "Ada"\ntype #2 "late"\nclick #3\n', *['done "Did it."\n'] * 3, controls=fields)
     monkeypatch.setattr(agent, "live", live.LiveVision())
     monkeypatch.setattr(agent, "_image", lambda *a, **k: "")
     agent.model.vision = True
     agent.eyes.scene = lambda *a, **k: agent.runner.look()
     done = steps(agent, monkeypatch)
-    agent.run("fill in rain and wet, and go on as soon as the door opens")
-    assert done == ['type #1 "rain"', 'type #2 "wet"']
+    agent.run("fill in Ada and late, and go on as soon as the library opens")
+    assert done == ['type #1 "Ada"', 'type #2 "late"']
 
 
-@pytest.mark.parametrize("came, did", [(True, ['wait "opens" 20', 'type #1 "rain"', "click #2"]), (False, ['wait "opens" 20', 'type #1 "rain"'])])
+@pytest.mark.parametrize("came, did", [(True, ['wait "opens" 20', 'type #1 "Ada"', "click #2"]), (False, ['wait "opens" 20', 'type #1 "Ada"'])])
 def test_once_the_words_waited_for_are_there_the_steps_follow_each_other(make, monkeypatch, came, did):
     fields = [control(1, "edit", "Name", (0, 0, 50, 20)), control(2, "button", "Next", (0, 60, 50, 80))]
-    agent = make('wait "opens" 20\n', *['type #1 "rain"\nclick #2\n'], 'done "Did it."\n', 'done "Did it."\n', controls=fields)
+    agent = make('wait "opens" 20\n', *['type #1 "Ada"\nclick #2\n'], 'done "Did it."\n', 'done "Did it."\n', controls=fields)
     monkeypatch.setattr(agent, "live", live.LiveVision())
     monkeypatch.setattr(agent, "_image", lambda *a, **k: "")
     monkeypatch.setattr(agent, "_not_yet", lambda *a, **k: None)
@@ -691,18 +699,18 @@ def test_once_the_words_waited_for_are_there_the_steps_follow_each_other(make, m
         done.append(action.raw)
         return Result("ok", '"opens" appeared' if came and action.verb == "wait" else "it worked")
     monkeypatch.setattr(agent.runner, "run", run)
-    agent.run("fill in rain and go on as soon as the door opens")
+    agent.run("fill in Ada and go on as soon as the library opens")
     assert done == did
 
 
 def test_its_own_words_stay_in_front_of_it(make, monkeypatch):
-    agent = make("# Pia is on call, button 1 pages her\nclick #1\n", 'done "Pressed it."\n', 'done "Pressed it."\n')
+    agent = make("# The draft is saved, button 1 closes it\nclick #1\n", 'done "Pressed it."\n', 'done "Pressed it."\n')
     did = steps(agent, monkeypatch)
     monkeypatch.setattr(type(agent), "live", property(lambda self: SimpleNamespace(**{n: lambda *a, **k: "" for n in ("timing", "observe", "sent", "again", "close")}, observer=None),
                                                       lambda self, value: None), raising=False)
     agent.model.vision = False
     agent.run("press button 1")
-    assert did == ["click #1"] and "# Pia is on call, button 1 pages her" in agent.model.asked[1][0]
+    assert did == ["click #1"] and "# The draft is saved, button 1 closes it" in agent.model.asked[1][0]
 
 
 def test_its_words_do_not_count_as_steps(make):
@@ -713,8 +721,8 @@ def test_its_words_do_not_count_as_steps(make):
 
 
 @pytest.mark.parametrize("text, want, there", [
-    ("Disarmed", "Armed", False), ("Armed night", "Armed", True), ("28.90", "8.90", False), ("$28.90", "28.90", True), ("Declined at 9:41", "decline", True),
-    ("(Armed)", "Armed", True), ("\u5df2\u5b8c\u6210", "\u5b8c\u6210", True), ("12:41", "41", False), ("anything", "", True)])
+    ("Disconnected", "Connected", False), ("Connected twice", "Connected", True), ("64.50", "4.50", False), ("$64.50", "64.50", True), ("Delivered at 9:41", "deliver", True),
+    ("(Connected)", "Connected", True), ("\u5df2\u5b8c\u6210", "\u5b8c\u6210", True), ("12:41", "41", False), ("anything", "", True)])
 def test_words_count_from_their_beginning(text, want, there):
     from zerodive.runner import norm, says
     assert says(norm(text), norm(want)) is there
@@ -736,7 +744,7 @@ def test_enter_belongs_to_the_text_before_it(make, monkeypatch):
 
 def test_a_form_that_was_opened_anew_is_filled_in_again(make):
     agent = make()
-    agent.during, agent._told_moment, agent.task = "", True, "ask for help when they decline"
+    agent.during, agent._told_moment, agent.task = "", True, "ask for help when it is empty"
     agent.runner.look()
     typed = 'type #1 "please help"  -> ok'
     agent.out = SimpleNamespace(history=[typed, typed, 'click #2  -> ok at +9.10s: now shows dialog "Request"'], actions=3)
@@ -767,12 +775,12 @@ def test_a_remark_must_name_the_control_it_is_about(make):
 
 def test_what_was_just_compared_is_not_asked_again(make):
     a = make()
-    a.task = "Book Site 008 in Alderwake for August 22 on my account"
-    a.out = SimpleNamespace(history=["click #1  -> ok"], thoughts=[(1, "The review shows Site 008 in Alderwake for August 22, as asked.")])
+    a.task = "Reserve table 12 at Cafe Verano for March 14 on my account"
+    a.out = SimpleNamespace(history=["click #1  -> ok"], thoughts=[(1, "The review shows table 12 at Cafe Verano for March 14, as asked.")])
     assert a._looked_over()
     a.out.thoughts = [(1, "Now I place the order.")]
     assert not a._looked_over()
-    a.out.thoughts = [(0, "The review shows Site 008 in Alderwake for August 22, as asked.")]       # before an earlier step
+    a.out.thoughts = [(0, "The review shows table 12 at Cafe Verano for March 14, as asked.")]       # before an earlier step
     assert not a._looked_over()
 
 

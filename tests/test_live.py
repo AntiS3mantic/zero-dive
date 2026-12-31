@@ -216,7 +216,7 @@ def test_watch_wakes_on_change_and_discards_following_input(visual, monkeypatch)
     agent.eyes.scene = lambda: agent.runner.look()
     agent.runner.run = lambda a: pytest.fail("executed a blind delay or its following line")
     out = agent.run("observe the panel for changes")
-    assert out.answer == "Checked" and now[0] == pytest.approx(2 + live.INTERVAL + 0.15)      # the second look tells a change from a video
+    assert out.answer == "Checked" and now[0] == pytest.approx(2 + live.INTERVAL + 3 * 0.15)      # three more looks tell a change from a slow video
     assert [image for _, image, _ in agent.model.asked] == [True, True]
 
 
@@ -521,13 +521,13 @@ def test_a_step_runs_while_the_line_about_it_is_still_being_written(visual, monk
     def first(did):
         yield "click #1\n"
         seen.append(list(did))
-        yield "# Pia is on call, "
-        yield "so button 1 pages her\n"
+        yield "# The draft is saved, "
+        yield "so button 1 closes it\n"
     did = written(agent, monkeypatch, first, lambda did: ['done "Pressed it."\n'], lambda did: ['done "Pressed it."\n'])
     agent.run("press button 1")
     assert did == ["click #1"] == seen[0]
     told = agent.model.asked[1][0]
-    assert told.index("# Pia is on call, so button 1 pages her") < told.index("  -> ok at")       # what it saw stands before the step
+    assert told.index("# The draft is saved, so button 1 closes it") < told.index("  -> ok at")       # what it saw stands before the step
 
 
 def test_a_line_that_does_not_come_holds_nothing_up(visual, monkeypatch):

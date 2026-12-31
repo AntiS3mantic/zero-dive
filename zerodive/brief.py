@@ -71,7 +71,7 @@ MORE = [(re.compile(words, re.I), text) for words, text in (
     (r"\b(?:delete|remove|trash)\b", "to delete a file or another item: click it once, then press delete"),
     (r"\brename\b", "to rename a file: click it once, press f2, then type \"new name\\n\""),
     (r"\b(?:copy|paste|duplicate|select)\b", f'select "exact words" selects text with the mouse. Also select word "part of it" for a whole ID, select sentence "words of it", select "first words" -> "last words", select #12. Then press {_KEY}+c copies it, press {_KEY}+v pastes it'),
-    (r"\b(?:when|as soon as|once|until)\b", 'when "Ready" click #4 waits for those words and clicks at once. wait watches until something changes'),
+    (r"\b(?:when|as soon as|once|until)\b", 'when "Ready" click #4 reacts to new words. For two independent events on one screen use one line with distinct confirmations: when all 30s #1 = "Ready" click #2 verify "A recorded" | #3 > 40 click #4 verify "B recorded"'),
     (r"\bzero[\s-]?dive\b|\byour ?self\b", 'close "ZeroDive" closes this program itself, only when the user asks for that'),
 )]
 IGNORE = "ignore when these words were clearly said to someone else or come from a video"

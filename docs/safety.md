@@ -14,6 +14,9 @@
 - The natural voice (Kokoro) speaks on this PC, and the text goes nowhere. Its files are downloaded once from GitHub, into `voice_model/`.
 - While a mark is showing, ZeroDive keeps reading that window on this PC so the mark can follow the button. That is not sent anywhere.
 - `logs/` keeps a record of every action on this PC as text, including what you said, typed text and its questions; `logs/speech.jsonl` also says which service wrote down each sentence. A new chat does not delete it.
+- [Named workflows](workflows.md) save the request, notes, subtask descriptions and progress in an unencrypted SQLite file in your home directory. Use `/forget name` to delete a workflow. New chats leave it on disk. Relevant notes and progress can be sent to your model when you start or resume that workflow.
+- [Quick programs](local-plans.md#quick-programs) that the model writes run in a restricted language without files or network. Their clicks and keys pass the same permission questions as single steps.
+- [Optional planning and message models](local-plans.md#optional-models) can send screen context to additional providers. The planner can receive the current screenshot. Message matching sends new text and nearby labels.
 - Only keys in `.env` are used, unless it says `ZERODIVE_USE_SYSTEM_KEYS=1`.
 
 - To be able to undo, ZeroDive remembers the last 200 steps of a chat in memory, with the old text of fields it typed into. This is not saved or sent, and a new chat forgets it.

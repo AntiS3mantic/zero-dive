@@ -338,14 +338,15 @@ class Screen:
         return self._last
 
     def crop(self, rect: desktop.Rect, fresh: bool = False) -> tuple[np.ndarray, desktop.Rect]:
-        if MAC:
+        if MAC or self._cam is None:
             return self._part(rect)
         before = self.count
         img = self.frame()
         if fresh and before == self.count:
             # DXGI returns no frame on an idle desktop, but it can also stall
             # during a window switch. Verify with a direct grab for the model.
-            img = self._capture()
+            self._last = None
+            return self._part(rect)
         ox, oy = self._origin
         h, wd = img.shape[:2]
         l, t = max(rect[0] - ox, 0), max(rect[1] - oy, 0)
@@ -368,7 +369,7 @@ class Screen:
         return img
 
     def _part(self, rect: desktop.Rect) -> tuple[np.ndarray, desktop.Rect]:
-        """A Mac copies the whole screen slowly, so only this part of it is asked for."""
+        """Copy just the requested region when capturing directly with MSS."""
         x, y, wd, h = desktop.virtual_screen()
         l, t, r, b = max(rect[0], x), max(rect[1], y), min(rect[2], x + wd), min(rect[3], y + h)
         if r - l < 2 or b - t < 2:
@@ -379,7 +380,7 @@ class Screen:
         return self._blank(np.asarray(shot)[:, :, 2::-1].copy(), (l, t, r, b)), (l, t, r, b)
 
     def thumb(self, rect: desktop.Rect) -> np.ndarray:
-        return self.crop(rect)[0][::3, ::3].astype(np.int16)
+        return thumbnail(self.crop(rect)[0])
 
     def jpeg(self, rect: desktop.Rect, max_edge: int = 1280, quality: int = 80, ring: tuple[int, int] | None = None,
              *, include: Callable[[desktop.Rect, np.ndarray], bool] | None = None) -> tuple[str, tuple[int, int], desktop.Rect]:
@@ -463,6 +464,10 @@ def shrink(jpeg: str, max_edge: int = 768) -> str:
     buf = io.BytesIO()
     im.save(buf, "JPEG", quality=75)
     return base64.b64encode(buf.getvalue()).decode()
+
+
+def thumbnail(rgb: np.ndarray) -> np.ndarray:
+    return rgb[::3, ::3].astype(np.int16)
 
 
 def changed_fraction(a: np.ndarray, b: np.ndarray) -> float:

@@ -214,6 +214,12 @@ The OpenDive and Opensky tasks were also used to find and fix mistakes in ZeroDi
 
 ZeroDive checks for changes on your computer. By default, it asks the operating system what's on screen first.
 
+For time-sensitive tasks on one screen, ZeroDive can [watch several conditions locally](docs/local-plans.md). It checks the target again before a click or field entry and waits for a separate confirmation for each result. You can ask it to watch two rows and record each one as soon as it becomes ready. For several steps in a short moment, the model can write a [small restricted program](docs/local-plans.md#quick-programs) that runs on your PC.
+
+You can also give a time limit such as “finish within 30 seconds”. For longer tasks, [optional models](docs/local-plans.md#optional-models) can handle background planning or flag new messages by meaning. Message matching is off by default.
+
+To keep notes and progress across restarts, start a [named workflow](docs/workflows.md). Type `/remember trip destination = Kyoto`, then `/work trip Check the itinerary for my saved destination`. After an interruption, `/resume trip` checks for uncertain inputs before continuing. Named workflows are stored locally in an unencrypted database. Use `/forget trip` to remove one.
+
 When ZeroDive needs a screenshot, it prepares a smaller copy for chat history in the background while the model works. For tasks with frequent visual changes, set `ZERODIVE_ADAPTIVE_FPS=1` in `.env` and restart ZeroDive. In this experimental mode the model chooses one desktop command per observation, except for known steps such as the keys of a calculator or the fields of a form, which run in one go while their controls stay where they are. It sees a fresh frame after input, even when the app looks unchanged. Extra model calls can increase latency and cost. [How adaptive vision works](docs/vision-latency.md).
 
 Set `ZERODIVE_IDLE_FPS=1` in `.env` to sample the foreground window locally while ZeroDive is open, including between requests. It targets 3 FPS and keeps the latest thumbnail in memory and checks for changes. It sends no idle frames to the model. Visual questions use a fresh screenshot. Closing ZeroDive stops sampling. This option requires a vision model and respects `ZERODIVE_VISION=never`.

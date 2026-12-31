@@ -15,16 +15,21 @@ from .allow import EVERY_TIME, Allowed, kinds, foreign
 from .files import Downloads, find, size
 from .timer import Timer, spell
 from . import ground
-from .eyes import ACTIONABLE, Control, Eyes, Pane, Scene, changed_fraction, hides, labels, nearest_dot, tells_nothing
+from .eyes import ACTIONABLE, Control, Eyes, Pane, Scene, changed_fraction, hides, labels, nearest_dot, tells_nothing, thumbnail
 from .hands import Hands, InputBlocked, Interrupted
 from .instructions import Instructions
+from .local_plan import LocalPlan, Reaction
+from .messages import wait_message
+from .observation import Changes
 from .overlay import Drawing, Overlay, edge_point
+from .quick import Quick
 from .reflex import Reflex
 from .result import Locked, Miss, Result, Unseen
 from .script import THING, Action, Target, number_in
 from .selecting import Selecting, shown
 from .system import MAC, SYSTEM, desktop, keys
 from .undo import BROWSERS, Field, Steps
+from .verification import masked, matches_state, positive_phrase, same_entry
 from .watch import Surprise, Watch
 from . import webosu
 
@@ -75,7 +80,7 @@ def norm(s: str) -> str:
 
 
 def says(text: str, want: str) -> bool:
-    """Is this in the text, from the beginning of a word or a number on? "Armed" is not in "Disarmed", nor 8.90 in 28.90. Both are as norm() gives them."""
+    """Is this in the text, from the beginning of a word or a number on? "Connected" is not in "Disconnected", nor 4.50 in 64.50. Both are as norm() gives them."""
     if not want or want not in text:
         return not want
     if want[0].isdigit():
@@ -96,7 +101,7 @@ def _countless(s: str) -> str:
 
 
 def _counts(before: str, now: str, seconds: float) -> bool:
-    """Does it only count the time, as "39 Arming" or "2 min ago" does? A step no larger than the seconds that passed."""
+    """Does it only count the time, as "39 Starting" or "2 min ago" does? A step no larger than the seconds that passed."""
     if _countless(before) != _countless(now):
         return False
     pairs = [(x, y) for x, y in zip(re.findall(r"\d+(?:[.,]\d+)*", _timeless(before)), re.findall(r"\d+(?:[.,]\d+)*", _timeless(now))) if x != y]
@@ -116,7 +121,21 @@ RISKY = re.compile(
     r"\b(send|delete|remove|erase|discard|don.?t save|pay|buy|purchase|checkout|place order|order now|submit|publish|post|add to (?:cart|bag|basket)|subscribe|"
     r"tweet|transfer|uninstall|format|reset|sign out|log ?out|shut ?down|restart|empty (?:recycle )?bin|empty trash|move to trash|unsubscribe|"
     r"deactivate|confirm|install|accept|agree|share)\b", re.I)
-# What a program says when it has not done what was asked. "Declined" or "Rejected" is left out: that is often the state of an entry.
+COMMIT = re.compile(r"\b(?:send|submit|pay|buy|purchase|checkout|place order|order now|publish|post|transfer|"
+                    r"book|reserve|register|sign up|confirm|notify|escalate|delete|cancel booking)\b", re.I)
+# "Cancel" alone closes a dialog, "Cancel order 4" does not
+_ENDS = re.compile(r"(?:yes,?\s+)?(?:cancel|void|refund|withdraw|decline|reject|terminate)\s+(?!changes|edit|and\s+(?:close|return))\w", re.I)
+# This goes to a page where one pays, and pays nothing itself
+_LEADS_TO = re.compile(r"(?:proceed|continue|go|return|back)\s+to\s+(?:the\s+|your\s+)?(?:secure\s+)?(?:checkout|cart|basket|payment)(?:\s+[—-]\s.*)?$", re.I)
+_MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?")
+# Numbers that tell one thing from another: 20417-3, #12, No. 12 and dates. Any other number can be a count or a price that moves
+_IDENTITY = re.compile(r"(?<![\w-])\d{3,}-\d+\b|\b\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}\b|#\s?\d+\b|\bno\. ?\d+\b|"
+                       rf"\b{_MONTH} \d{{1,2}}\b|\b\d{{1,2}}\.? {_MONTH}(?!\w)", re.I)
+SEEKS = re.compile(r"\b(?:search|filter|find)\b", re.I)      # what is looked for is not what is submitted
+PRESSED = ("button", "link", "menuitem", "custom")      # a file or a list entry can be called "Transfer" too
+PROGRESS = re.compile(r"\b(?:processing|sending|submitting|saving|loading|please wait|pending|sent|submitted|received|recorded|"
+                      r"success(?:ful(?:ly)?)?|thank(?:s| you)|confirmed|complete[d]?)\b", re.I)
+# What a program says when it has not done what was asked. "Rejected" is left out: that is often the state of an entry.
 REFUSES = re.compile(r"\bnot (?:be )?(?:saved|sent|recorded|added|created|found|allowed|permitted|possible|available|valid|completed)\b|\bcould(?: not|n['\u2019]t)\b|\bcan(?:not|['\u2019]t) be\b|"
                      r"\bunable to\b|\binvalid\b|\berror\b|\bfailed to\b|\b(?:is|are) required\b|\balready (?:been|exists?)\b|\bplease (?:enter|choose|select|try again)\b", re.I)
 CONSOLES = {"windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "openconsole.exe",
@@ -205,8 +224,9 @@ class Picture:
     def __init__(self, screen, rect: desktop.Rect, spot: tuple[int, int] | None = None):
         self.screen, self.rect = screen, rect
         self.near = (spot[0] - 60, spot[1] - 40, spot[0] + 60, spot[1] + 40) if spot else None
-        self.wide, self.close = self._take()
-        self.full = screen.crop(rect)[0].copy()
+        frame, self.actual = screen.crop(rect)
+        self.full = frame.copy()
+        self.wide, self.close = self._samples(self.full, self.actual)
 
     def detail(self, wait) -> tuple[int, int] | None:
         """Where something small changed for good, such as one word that is bold now. Not a blinking cursor, nor what moves by itself."""
@@ -224,14 +244,22 @@ class Picture:
         if len(xs) < 20 or xs.max() - xs.min() < 4:
             return None
         n = len(xs) // 2                     # a real spot in the middle of the change
-        return int(xs[n]) + max(self.rect[0], 0), int(ys[n]) + max(self.rect[1], 0)
+        return int(xs[n]) + self.actual[0], int(ys[n]) + self.actual[1]
 
-    def _take(self):
-        wide = self.screen.thumb(self.rect)
-        return wide, self.screen.crop(self.near)[0].astype("int16") if self.near else None
+    def _samples(self, frame, actual):
+        """The overview and click area should describe the same instant."""
+        close = None
+        if self.near:
+            x, y, right, bottom = actual
+            l, t, r, b = self.near
+            if x <= l < r <= right and y <= t < b <= bottom:
+                close = frame[t-y:b-y, l-x:r-x].astype(np.int16)
+            else:
+                close = self.screen.crop(self.near)[0].astype(np.int16)
+        return thumbnail(frame), close
 
     def changed(self) -> bool:
-        wide, close = self._take()
+        wide, close = self._samples(*self.screen.crop(self.rect))
         if close is not None and changed_fraction(self.close, close) * close.shape[0] * close.shape[1] >= 12:
             return True
         return changed_fraction(self.wide, wide) > 0.0004
@@ -256,6 +284,11 @@ class Mark:
 
 class Runner(Selecting, Reflex):
     instructions = Instructions()
+    _plan: LocalPlan | Quick | None = None
+    vet = staticmethod(lambda action, scene: "")      # the agent's own objection to a step inside a program
+    deadline: float | None = None
+    workflow = None
+    previous_submissions = frozenset()
     STILL = 2.5      # a screen without any movement for this long is not loading any more
     REACT = 0.7      # how long an app gets to show a reaction
     FIND = 4.0       # how long to wait for a control to appear
@@ -309,8 +342,179 @@ class Runner(Selecting, Reflex):
         self._turned = 0
         self.twins = ""                  # which of the buttons that turn over have shown the same
         self.missed = ""                 # a question behind the window that the model is shown
+        self.on_message = lambda **entry: None
+        self.next_task()
+
+    def next_task(self) -> None:
+        """The same request may span multiple replies, reads and local actions."""
+        self.checks: dict[tuple, str] = {}
+        self._submitted: dict[tuple, tuple[set, dict]] = {}       # each final action, with the screen it was for
+        self._fields: dict[tuple, tuple[str, str, str]] = {}
+        self._reactions: dict[tuple, Reaction] = {}
+        self._exact_checks: set[tuple] = set()
+        self.changes = Changes()
+        self.seen_sequence = self.message_calls = 0
+        self.deadline = None
+
+    @staticmethod
+    def _field_key(scene: Scene, field: Control) -> tuple:
+        return (scene.window.hwnd if scene.window else None, field.role, field.key or (field.name, field.rect))
+
+    def check_key(self, check: Action, scene: Scene) -> tuple:
+        """A fresh list can reuse an old number for a different item."""
+        t = check.target
+        c = scene.by_id(t.id) if t and t.id else None
+        identity = (self._field_key(scene, c), t.near) if c else t
+        window = scene.window.hwnd if scene.window and check.words[0] != "window" else None
+        return window, check.words, identity, _flat(check.text).casefold()
+
+    def _same_fields(self, scene: Scene, entry: tuple, held: tuple) -> list[Control]:
+        (_, role, key), (name, near, _) = entry, held
+        visible = [c for c in scene.controls if c.role == role and self._in_scope(scene, c, near)]
+        return [c for c in visible if (c.key or (c.name, c.rect)) == key] or [c for c in visible if name and c.name == name]
+
+    def _leave_fields(self, scene: Scene) -> None:
+        """A field that went away with its page or its dialog is no part of the next form."""
+        if not (self._fields and scene.window and scene.readable and not scene.truncated):
+            return
+        for entry, held in list(self._fields.items()):
+            if entry[0] == scene.window.hwnd and not self._same_fields(scene, entry, held):
+                del self._fields[entry]
+                self.checks.pop(("typed", entry), None)
+
+    def _check_fields(self, scene: Scene) -> None:
+        self._leave_fields(scene)
+        if not self._fields:
+            return
+        if not scene.readable or not scene.window:
+            raise Miss("the form is unreadable. Check it before submitting")
+        for entry, held in self._fields.items():
+            name, _, wanted = held
+            if entry[0] != scene.window.hwnd or SEEKS.search(name):
+                continue
+            found = self._same_fields(scene, entry, held)
+            if len(found) != 1 or found[0].name != name or not self._shows(found[0], wanted):
+                raise Miss(f'could not verify "{name[:60]}" again. Check the form before submitting')
+
+    def record_check(self, action: Action, scene: Scene, success: bool) -> bool:
+        key = self.check_key(action, scene)
+        if not success:
+            self.checks[key] = action.raw
+            return False
+        for rule in self._reactions.values():
+            if rule.proof == key and rule.fired:
+                rule.verified = True
+        if action.words[0] == "value" and action.target:
+            found = [scene.by_id(action.target.id)] if action.target.id else self._match_name(scene, action.target)
+            if len(found) == 1 and found[0]:
+                field_key = self._field_key(scene, found[0])
+                if field_key in self._fields and same_entry(self._fields[field_key][2], _flat(action.text)):
+                    self.checks.pop(("typed", field_key), None)
+        met = self.checks.pop(key, None) is not None
+        if action.words[0] == "text":
+            # "Changes saved" also answers a failed "Saved" in the same place. "Not saved" does not.
+            for old in [k for k in self.checks if k[0] != "typed" and k[:3] == key[:3] and positive_phrase(k[3], key[3])]:
+                del self.checks[old]
+                met = True
+        return met
+
+    def settle_wording(self) -> None:
+        """After the model was told what is missing, it saw the result in other words. Fields and planned steps keep their own proof."""
+        for key in [k for k in self.checks if k[0] != "typed" and k[1] == ("text",) and k not in self._exact_checks]:
+            del self.checks[key]
+
+    @staticmethod
+    def _shows(field: Control, want: str) -> bool:
+        return same_entry(want, _flat(field.value), address=bool(re.search(r"\baddress\b.*\bbar\b", field.name, re.I)))
+
+    @staticmethod
+    def _occasion(scene: Scene) -> tuple[set, dict]:
+        """What a final action is about: the words on the screen and what the fields hold."""
+        words = {Runner._news_key(c.role, c.name) for c in scene.controls if c.name and c.role not in TEXT_FIELDS}
+        return words, {(c.role, c.name): _flat(c.value) for c in scene.controls if c.role in TEXT_FIELDS and c.value}
+
+    @staticmethod
+    def _another(kind: str, before: tuple[set, dict], now: tuple[set, dict]) -> bool:
+        """Is the same button there for something else now? Its own progress or receipt does not count, nor a field it emptied."""
+        if any(value != before[1].get(field) for field, value in now[1].items()):
+            return True
+        gone, came = before[0] - now[0], {w for w in now[0] - before[0] if not PROGRESS.search(w[1])}
+        return bool(gone and (came or kind in ("delete", "confirm", "cancel booking")))
+
+    def _commit(self, before: Scene, control: Control, *, near: str = "", keyboard: bool = False) -> None:
+        """After permission and hover, right before a final input. Never infer a retry from a timeout."""
+        now = self.eyes.scene()
+        if not now.readable or not before.window or not now.window or now.window.hwnd != before.window.hwnd:
+            raise Miss("the window changed before submission")
+        label = labels(before.controls).get(control.id, "")
+        current = self._same_control(now, control, label)
+        if (not current or not current.enabled or current.name != control.name
+                or control.key and current.key != control.key
+                or not self._in_scope(now, current, near) or (keyboard and not current.focused)
+                or (not keyboard and current.rect != control.rect)
+                # The same control is the only one of its name now: then nothing stands beside it to compare
+                or label and labels(now.controls).get(current.id, label if control.key else "") != label):
+            raise Miss("the target changed before submission. Check the row again")
+        self._check_fields(now)
+        self._check_time()
+        if (match := COMMIT.search(control.name)) and not _LEADS_TO.match(control.name.strip()):
+            key = self._commit_key(now, current, label)
+            about = self._occasion(now)
+            if key in self._submitted and not self._another(match[0].casefold(), self._submitted[key], about):
+                raise Miss("already attempted this action. Verify the existing result before continuing")
+            if self.workflow:
+                kind = match[0].casefold()
+                if kind in self.previous_submissions:
+                    raise Miss("this submission was attempted before interruption. Verify it without repeating it")
+                self.workflow.submitted(kind)
+                self._check_time()
+            self._submitted[key] = about
+
+    @staticmethod
+    def _commit_key(scene: Scene, control: Control, label: str) -> tuple:
+        x, y = control.center
+        inside = any(d.role == "dialog" and d.rect[0] <= x < d.rect[2] and d.rect[1] <= y < d.rect[3] for d in scene.controls)
+        return scene.window.hwnd, _timeless(control.name), label or control.auto_id or "", inside
+
+    def _only_asked(self, before: Scene, control: Control) -> None:
+        """A click that only brought the question "really?" has submitted nothing yet. The button in that dialog is the final one."""
+        key = self._commit_key(before, control, labels(before.controls).get(control.id, ""))
+        now = self.eyes.scene()
+        if key[-1] or key not in self._submitted or not now.readable or any(c.role == "dialog" for c in before.controls):
+            return
+        box = next((c for c in now.controls if c.role == "dialog"), None)
+        if not box:
+            return
+        old = {(c.role, c.name) for c in before.controls}
+        l, t, r, b = box.rect
+        within = [c for c in now.controls if l <= c.center[0] < r and t <= c.center[1] < b]
+        if any(c.role in PRESSED and COMMIT.search(c.name) for c in within) and not any(PROGRESS.search(c.name) for c in now.controls if (c.role, c.name) not in old):
+            del self._submitted[key]
+
+    def _remember_field(self, scene: Scene, field: Control, near: str, want: str) -> tuple:
+        key = self._field_key(scene, field)
+        # A form may recreate its input with a new runtime ID. A correction
+        # replaces the old requirement only for an unambiguous replacement.
+        if field.name and sum(c.role == field.role and c.name == field.name and self._in_scope(scene, c, near)
+                              for c in scene.controls) == 1:
+            for old, (label, scope, _) in list(self._fields.items()):
+                if old != key and old[:2] == key[:2] and (label, scope) == (field.name, near):
+                    del self._fields[old]
+                    self.checks.pop(("typed", old), None)
+        self._fields[key] = field.name, near, want
+        self.checks["typed", key] = f'check the entry in "{field.name[:60]}"'
+        return "typed", key
 
     # --- entry ----------------------------------------------------------------------------
+    def _check_time(self) -> None:
+        if self.deadline is not None and time.perf_counter() >= self.deadline:
+            raise Miss("the requested time limit passed. Check what was completed and report any unfinished work")
+
+    def budget(self, seconds: float) -> float:
+        if self.deadline is None:
+            return seconds
+        return min(seconds, max(0.0, self.deadline - time.perf_counter()))
+
     def run(self, action: Action) -> Result:
         start, first = time.perf_counter(), self.hands.sent
         was = self.steps.before(action)
@@ -327,6 +531,8 @@ class Runner(Selecting, Reflex):
                     self.closed = (0, "")
                 if self.hands.meddled and action.verb not in ("expect", "wait", "read", "watch", "files"):
                     raise Interrupted()
+                if action.verb not in ("expect", "read", "files", "watch"):
+                    self._check_time()
                 result = getattr(self, "do_" + action.verb)(action)
             except Interrupted:
                 if again and not self.hands.meddled and self.hands.sent == sent:
@@ -384,6 +590,9 @@ class Runner(Selecting, Reflex):
         if scene.window:
             self._awake.add(scene.window.hwnd)
         self._note_new(scene)
+        self.changes.observe(scene, time.perf_counter())
+        self.seen_sequence = self.changes.sequence
+        self._leave_fields(scene)
         self.seen = scene
         if scene.window and (scene.window.exe or "").lower() in BROWSERS:
             self._web = scene.window.hwnd, time.perf_counter()
@@ -395,6 +604,33 @@ class Runner(Selecting, Reflex):
         return scene
 
     # --- finding things -------------------------------------------------------------------
+    @staticmethod
+    def _in_scope(scene: Scene, c: Control, near: str) -> bool:
+        """Explicit 'by' is a constraint even on the sole control left after a redraw."""
+        if not near:
+            return True
+        want = norm(near)
+        if not want:
+            return False
+        whole = re.compile(rf"(?<!\w){re.escape(want)}(?!\w)")
+        if whole.search(norm(c.name)):
+            return True
+        # labels() describes repeated buttons only. A single button or text
+        # reading also needs positive evidence in its own row or just above it.
+        x, y = c.center
+        neighbors = [t for t in scene.controls if t is not c and t.name and len(t.name) < 200
+                     and t.role in ("text", "link", "header", "cell", "listitem", "image", "group")]
+        for t in neighbors:
+            if not whole.search(norm(t.name)):
+                continue
+            l, top, r, b = t.rect
+            if top <= y <= b and (r <= c.rect[0] or l >= c.rect[2]):
+                return True
+            if l <= x <= r and 0 <= c.rect[1] - b <= max(32, b - top):
+                if not any(u.rect[0] <= x <= u.rect[2] and b <= u.center[1] < c.rect[1] for u in neighbors):
+                    return True
+        return False
+
     def _match_name(self, scene: Scene, target: Target) -> list[Control]:
         want = norm(target.name or "")
         if not want:
@@ -414,17 +650,15 @@ class Runner(Selecting, Reflex):
                 buttons = [c for c in found if c.role != "header"]
                 if not target.role and len(buttons) == 1:      # a dialog often has its button's words as its heading
                     found = buttons
-                if target.near and len(found) > 1:
-                    beside, words = labels(scene.controls), norm(target.near)
-                    whole = re.compile(rf"(?<!\w){re.escape(words)}(?!\w)")
-                    found = [c for c in found if norm(beside.get(c.id, "")) == words] or [c for c in found if whole.search(norm(beside.get(c.id, "")))]
-                return found
+                found = [c for c in found if self._in_scope(scene, c, target.near)]
+                if found:
+                    return found
         # "Next round 15s" says 14s by now. Only when there was, and is, just one such button.
         bare = _timeless(want)
         if bare != want and self.seen:
             alike = lambda controls: self._collapse([c for c in controls if c.role in ACTIONABLE and _timeless(c.name) == bare])
             now = alike(pool)
-            if len(now) == 1 and len(alike(self.seen.controls)) == 1:
+            if len(now) == 1 and len(alike(self.seen.controls)) == 1 and self._in_scope(scene, now[0], target.near):
                 return now
         return []
 
@@ -465,7 +699,7 @@ class Runner(Selecting, Reflex):
         same = [c for c in scene.controls if (c.role, c.name, c.auto_id) == (old.role, old.name, old.auto_id)]
         if len(same) == 1 and (old.name or old.auto_id):
             return same[0]
-        if not same and re.search(r"[^\W\d]{2}", _countless(old.name)):      # "Buy at 28.86" is "Buy at 29.06" by now: in the same place, and the only one
+        if not same and re.search(r"[^\W\d]{2}", _countless(old.name)):      # "Order for 64.47" is "Order for 64.61" by now: in the same place, and the only one
             moved = [c for c in scene.controls if c.role == old.role and _countless(c.name) == _countless(old.name)]
             if len(moved) == 1 and moved[0].rect[:2] == old.rect[:2]:
                 return moved[0]
@@ -496,6 +730,8 @@ class Runner(Selecting, Reflex):
                 return self._shape_named(target.name) or self._no_shape(target.name)
             if target.id is not None:
                 control = self._relocate(scene, target.id)
+                if control and not self._in_scope(scene, control, target.near):
+                    raise Miss(f'#{target.id} is not beside "{target.near}" any more')
                 old = self.seen.by_id(target.id) if self.seen else None
                 problem = f"#{target.id}" + (f' ({old.role} "{old.name[:50]}")' if old and old.name else "") + " is no longer on screen"
                 if not control and first:        # it was there when the list was made, so it can only come back at once
@@ -550,6 +786,12 @@ class Runner(Selecting, Reflex):
 
     def _place(self, target: Target) -> tuple[int, int, Control | None, Scene]:
         """Exact screen point for a target."""
+        if self._plan:
+            control, scene = self._plan.place()
+            return *self._clickable(control, scene), control, scene
+        if target.near:
+            control, scene = self._reach(target)
+            return *self._clickable(control, scene), control, scene
         if target.name and target.role in (None, "seen") and THING.fullmatch(target.name):      # a blue circle, that this PC can find by itself
             scene = self.eyes.scene()
             found = None if target.role is None and self._match_name(scene, target) else self._shape_if_one(target.name)
@@ -775,6 +1017,7 @@ class Runner(Selecting, Reflex):
     def _react(self, before: Scene, picture: Picture, act, timeout: float | None = None) -> Result:
         fresh = self.eyes.scene()        # what changes without us proves nothing: a counter, a banner
         restless = {(c.role, c.key or c.rect) for c in fresh.controls if c.role in ("text", "group", "custom", "image")} & self._unlike(before, fresh)
+        self._check_time()
         act()
         start = time.perf_counter()
         old, still = before.signature(), self._still(before, restless)
@@ -828,6 +1071,7 @@ class Runner(Selecting, Reflex):
                 "so what you prepared is no longer ready. If the request still needs it, write that step again and the when line right behind it, both in one reply") if lost else ""
 
     _made: set = set()
+    doubts = None            # what a slower second look holds against a step that is still waiting, see Second.doubts
 
     @staticmethod
     def _difference(a: Scene, b: Scene) -> str:
@@ -897,6 +1141,7 @@ class Runner(Selecting, Reflex):
         if front:
             desktop.activate(front)
         self.hands.resume()
+        self._check_time()
 
     def _guard(self, what: str, label: str) -> None:
         # The label under a coordinate, or the newly focused button, can be
@@ -966,7 +1211,8 @@ class Runner(Selecting, Reflex):
 
     def _click(self, action: Action, button: str = "left", count: int = 1, again: bool = True) -> Result:
         self._ready()
-        self._loaded()
+        if not self._plan:
+            self._loaded()
         a = action.target
         x, y, control, scene = self._place(a)
         label = control.name if control else ""
@@ -983,11 +1229,26 @@ class Runner(Selecting, Reflex):
         self._flash(control, x, y)
         (self.hands.move if self.hurry else self.hands.glide)(x, y)
         self.hands.sleep(0.03)  # let the hover highlight settle so it does not count as proof
-        if again and control and not self.hurry and self._busy(self.eyes.scene()):
+        if again and control and not self._plan and not self.hurry and self._busy(self.eyes.scene()):
             return self._click(action, button, count, False)       # the page began to load just now, and what was to be clicked is still the old one
-        picture = self._picture(scene, (x, y))
-        had = self._copies()
-        result = self._react(scene, picture, lambda: self.hands.click(x, y, button, count))
+        picture = None if self._plan else self._picture(scene, (x, y))
+        had = None if self._plan else self._copies()
+        def send_click():
+            if button == "left" and control and control.role in PRESSED and (COMMIT.search(label) or re.match(r"(?:save|finish|apply)\b", label, re.I)):
+                if count != 1:
+                    raise Miss("use a single click for a final action")
+                self._commit(scene, control, near=a.near)
+            if self._plan:
+                self._plan.check_input(control)
+            self.hands.click(x, y, button, count)
+        if self._plan:
+            # The plan watches all receipts together. Waiting here for an
+            # unrelated screen change could miss the next event.
+            send_click()
+            return Result("weak", "awaiting the requested confirmation")
+        result = self._react(scene, picture, send_click)
+        if self._submitted and result.status == "ok" and control and COMMIT.search(label):
+            self._only_asked(scene, control)
         if re.search(r"\b(?:copy|cut|copied)\b", label, re.I) and (got := self._what_was_copied(had)):
             result = Result("ok", f"copied {shown(got)}", proves=True)
         if button == "left" and count == 1 and result.status in ("ok", "weak") and (now := self._unticked(control, scene)):
@@ -1207,6 +1468,8 @@ class Runner(Selecting, Reflex):
 
     def do_click(self, a: Action) -> Result:
         if self._in_training():
+            if getattr(self, "_plan", None):
+                raise Miss("leave the local plan before using game controls")
             if re.search(r"\b(?:exit|quit|leave|back|menu|settings|options|restart|retry|again|next|home|close)\b", a.target.name or "", re.I):
                 return Result("fail", "a training is open and holds the pointer, so no button can be clicked. press Escape first: that brings its menu and the pointer back", look=True)
             return self.do_aim(Action("aim", words=("auto",), raw="aim"))
@@ -1232,6 +1495,8 @@ class Runner(Selecting, Reflex):
         found = [p[2:] if p else self.find(t) for p, t in zip(places, (a.target, *a.more))]
         things, scene = [c or Control(0, "place", f"{p[0]},{p[1]}", (p[0] - 18, p[1] - 18, p[0] + 18, p[1] + 18)) for (c, _), p in zip(found, places)], found[-1][1]
         for c in things:
+            if c.role in PRESSED and COMMIT.search(c.name):
+                raise Miss("a final action needs its own step and verification")
             self._guard("click", c.name)
         if not any(places):                      # finding one of them may have scrolled the page, and then the others are not where they were
             now = [self._same_control(scene, c) for c in things]
@@ -1374,8 +1639,12 @@ class Runner(Selecting, Reflex):
             if control and scene.window:
                 top = desktop.root_at(x, y)
                 if top not in (scene.window.hwnd, control.hwnd) and top in desktop.popups(scene.window):
+                    if self._plan:
+                        raise Miss("the field is covered by a popup")
                     self.hands.press("esc")
                     self.hands.sleep(0.05)
+            if self._plan:
+                self._plan.check_input(control)
             self.hands.click(x, y)
             self.hands.sleep(0.05)
             if not (control and control.key and control.role in ("edit", "combobox", "spinner")):
@@ -1409,6 +1678,8 @@ class Runner(Selecting, Reflex):
                 if field and field.value:
                     if not field.focused:
                         return Result("fail", f'could not put the cursor in "{control.name}"')
+                    if self._plan:
+                        self._plan.check_input(field, focused=True)
                     self.hands.press(keys.SELECT_ALL)  # a one-line field gets replaced, like retyping it by hand
         before = self.eyes.scene()
         if before.focused and (reason := self.instructions.blocked_label(before.focused.name)):
@@ -1430,13 +1701,43 @@ class Runner(Selecting, Reflex):
         # A web page says its own address where a text field says its text.
         page = lambda c: c.role == "document" and bool(re.match(r"[a-z][a-z-]*:", c.value or "", re.I))
         unseen = not (before.focused and before.focused.role in TEXT_FIELDS and not page(before.focused))
+        strict = not unseen and before.focused.role != "document"
+        if a.target and control and control.role in TEXT_FIELDS:
+            if (not before.focused or control.key and before.focused.key != control.key
+                    or not self._in_scope(before, before.focused, a.target.near)):
+                return Result("fail", "the selected field changed before typing")
+
+        def accepted(value: str) -> bool:
+            if not strict:
+                return bool(want and want in _flat(value))
+            if masked(value) or self._shows(replace(before.focused, value=value), want):
+                return True
+            # Untargeted typing can insert into existing text at the cursor.
+            # Check that removing precisely the new text restores the old field.
+            prior = before.focused.value
+            if a.target or not prior or not body or len(value) != len(prior) + len(body):
+                return False
+            i = next((j for j, (p, q) in enumerate(zip(prior, value)) if p != q), len(prior))
+            return value == prior[:i] + body + prior[i:]
+
+        def same_field(scene: Scene, field: Control | None) -> bool:
+            original = before.focused
+            return bool(scene.readable and field and field.role == original.role
+                        and (not before.window or scene.window and scene.window.hwnd == before.window.hwnd)
+                        and (field.key == original.key if original.key else (field.name, field.rect) == (original.name, original.rect))
+                        and (not a.target or self._in_scope(scene, field, a.target.near)))
         if not unseen and before.window:
             self.steps.field = Field(before.window, before.focused, before.focused.value)
         # A date or a time is several small fields, and the cursor goes from one to the next while typing.
         parts = [int(n) for n in re.findall(r"\d+", body)] if before.focused and before.focused.role == "spinner" and re.fullmatch(r"[\d\s/.:,-]+", body) else []
+        field_check = None
+        if body and strict and a.target and not parts and not masked(before.focused.value):
+            field_check = self._remember_field(before, before.focused, a.target.near, want)
         for attempt in range(2):
             if not body:
                 break
+            if self._plan:
+                self._plan.check_input(control, focused=True)
             if self.hands.insert(body):
                 pass
             elif not unseen:
@@ -1456,31 +1757,58 @@ class Runner(Selecting, Reflex):
                               and want and want in _flat(c.value)), None)
                 if parts and (held := self._parts(before.focused, after)) and [n for _, n in held[:len(parts)]] == parts:
                     return Result("ok", "typed; it now reads " + ", ".join(f'{name} {n}' for name, n in held))
+                if strict and not parts and f and not same_field(after, f):
+                    return Result("fail", "the field changed while typing. Check the original field before continuing")
                 got = f.value if f and not page(f) else ""
                 if self.steps.field and f and f.key == before.focused.key:
                     self.steps.field.after = f.value
-                if want and want in _flat(got) and not (parts and f.key != before.focused.key):
+                if got and accepted(got) and not (parts and f.key != before.focused.key):
                     break
             if parts and f and f.key != before.focused.key:      # the cursor went on to the next part by itself, so its value says nothing
                 held = self._parts(before.focused, self.eyes.scene())
                 return Result("fail", "typed, but it now reads " + ", ".join(f"{name} {'empty' if n is None else n}" for name, n in held)
                               + ". Click its first part, then type all of it in the order of the parts")
-            if not got or want in _flat(got) or app in self.slow_apps or self._part(_flat(got), want):
+            if not got or accepted(got) or app in self.slow_apps or self._part(_flat(got), want):
                 break
+            if self._plan or strict and (not a.target or not want.startswith(_flat(got))):
+                break  # never erase an unexpected value or duplicate a submission
             self.slow_apps.add(app)  # this app loses fast keystrokes
             if f.role != "edit":
                 break                # a whole document: do not wipe it to try again
             self.hands.press(keys.SELECT_ALL)
-        if body and got and want not in _flat(got) and self._part(_flat(got), want):
+        if body and strict and not got:
+            return Result("fail", "the field did not show the typed value. Check it before continuing")
+        if body and got and not accepted(got) and not strict and self._part(_flat(got), want):
             return Result("weak", f'typed; the field shows only the last part of it now: "{_flat(got)[-60:]}". Do not type it again')
-        if body and got and want not in _flat(got):
-            return Result("fail", f'typed, but the field reads "{_flat(got)[-80:]}"')
+        if body and got and not accepted(got):
+            return Result("fail", f'typed, but the field reads "{_flat(got)[-80:]}". If that is the same in another format, type it exactly as the field shows it')
         if body != a.text:           # the text is proven, now the Enter at the end
-            before = self.eyes.scene()
-            self._guard_enter(before)
-            picture = self._picture(before)
-            return self._react(before, picture, lambda: self.hands.type(a.text[len(body):]), 1.5)
+            if body and strict:
+                current = self.eyes.scene()
+                if not same_field(current, current.focused) or not accepted(current.focused.value):
+                    return Result("fail", "the field changed before Enter, so nothing was submitted")
+            else:
+                current = self.eyes.scene()
+            self._guard_enter(current)
+            picture = self._picture(current)
+            def enter():
+                now = self.eyes.scene()
+                if body and strict and (not same_field(now, now.focused) or not accepted(now.focused.value)):
+                    raise Miss("the field changed before Enter")
+                self._check_fields(now)
+                self.hands.type(a.text[len(body):])
+                if field_check:
+                    self.checks.pop(field_check, None)
+                    self._fields.pop(field_check[1], None)
+            return self._react(current, picture, enter, 1.5)
+        if masked(got) and _flat(got) != want:
+            if field_check:                  # empty before, so only now is it known to hide its text
+                self.checks.pop(field_check, None)
+                self._fields.pop(field_check[1], None)
+            return Result("weak", "typed; this field hides its text, so it could not be read back")
         if got:
+            if field_check:
+                self.checks.pop(field_check, None)
             return Result("ok", f'{f.role} "{f.name[:40]}" contains the text')
         if picture.changed():
             return Result("weak", "typed, but this app does not let me read the field back")
@@ -1527,9 +1855,20 @@ class Runner(Selecting, Reflex):
         picture = self._picture(before)
 
         def go():
+            if combo.split("+")[-1] in ("enter", "return", "space") and f:
+                if f.role in ("button", "link", "menuitem") and COMMIT.search(f.name):
+                    if a.amount != 1:
+                        raise Miss("use one press for a final action")
+                    self._commit(before, f, keyboard=True)
+                elif combo != "space" and self._fields:
+                    self._check_fields(self.eyes.scene())
             for _ in range(a.amount):
                 self.hands.press(a.text)
                 self.hands.sleep(0.01)
+        if self._plan:                       # a program looks for the result itself
+            self._plan.approve()
+            go()
+            return Result("weak", "key sent")
         copies, had = combo.replace(" ", "") in ("ctrl+c", "ctrl+x", "cmd+c", "cmd+x", "ctrl+insert", "ctrl+shift+c"), self._copies()
         if copies:
             go()
@@ -1587,12 +1926,18 @@ class Runner(Selecting, Reflex):
             x, y = spot                  # nothing scrolls in the middle, but there is more of something at the side
             result = self._react(scene, picture, lambda: self.hands.scroll(x, y, dx, dy))
         if result.status == "weak":
+            self._stuck = 0
             return Result("ok", "scrolled")
         if result.status == "fail":
+            self._stuck += 1
+            hint = (". Do not scroll here again: what you look for may only come up after another choice on this page, such as a box that has to be ticked first" if self._stuck > 1 else "")
             if self._at_end(pane, a.text):
-                return Result("fail", f"nothing moved: it cannot go further {a.text}")
-            return Result("fail", f"nothing moved; probably at the end, or not scrollable {a.text}")
+                return Result("fail", f"nothing moved: it cannot go further {a.text}{hint}")
+            return Result("fail", f"nothing moved; probably at the end, or not scrollable {a.text}{hint}")
+        self._stuck = 0
         return result
+
+    _stuck = 0               # scrolls in a row that moved nothing
 
     @staticmethod
     def _pane(scene: Scene, way: str, at: tuple[int, int] | None = None) -> Pane | None:
@@ -1769,12 +2114,14 @@ class Runner(Selecting, Reflex):
 
     def _nap(self, seconds: float, a: Action) -> str:
         """Until it is time to look again. Returns what came up meanwhile; what the user opens themselves is no news."""
-        end = time.perf_counter() + seconds
+        end = time.perf_counter() + self.budget(seconds)
         while (left := end - time.perf_counter()) > 0:
             self.hands.sleep(min(left, 0.4))
+            self._check_time()
             up = "" if self.hands.meddled else self.watch.check(a, not self.hurry)
             if up:
                 return up
+        self._check_time()
         return ""
 
     def _come_back(self, mine: tuple[int, str, set[int]]) -> str:
@@ -1880,20 +2227,25 @@ class Runner(Selecting, Reflex):
         return Result("ok", f"found {len(found)}", after="list", tell="Files found, the latest first. Open one with open \"its full path\":\n" + "\n".join(lines))
 
     def do_wait(self, a: Action) -> Result:
+        if a.words == ("message",):
+            return wait_message(self, a)
         if a.words == ("download",):
             return self._wait_download(a)
         if a.words == ("finish",):
             return self._wait_finish(a)
         mine = self._mine()
         if not a.text and a.amount >= 5000:  # so long that the screen may be another one: look again before anything else is done
-            self.on_timer(a.amount / 1000, "")
-            up = self._nap(a.amount / 1000, a)
+            duration = self.budget(a.amount / 1000)
+            self.on_timer(duration, "")
+            up = self._nap(duration, a)
             if up:
                 return Result("fail", f"the wait was cut short. {up}", look=True)
+            self._check_time()
             note = f"waited {a.amount // 1000} s." + self._come_back(mine)
             return Result("ok", note, after="picture" if hides(self.eyes.scene()) else "list", tell=note + " This is the screen now")
         if not a.text:
-            self.hands.sleep(a.amount / 1000)
+            self.hands.sleep(self.budget(a.amount / 1000))
+            self._check_time()
             return Result("ok", f"waited {a.amount} ms")
         longest = min(a.amount or 8, 2 if self.hurry else 120)
         # On a screen that stands still, a word that is not there will hardly come. Better to look than to wait.
@@ -1915,6 +2267,8 @@ class Runner(Selecting, Reflex):
 
         def there(s: Scene) -> bool:
             nonlocal other
+            if s.window and not self.hands.meddled:
+                self.changes.observe(s, time.perf_counter())
             if more:
                 if s.readable and self._times(s, a.text) > more:
                     return True
@@ -1956,17 +2310,25 @@ class Runner(Selecting, Reflex):
         return self._still(seen, keys) == self._still(now, keys), places
 
     @staticmethod
+    def _news_key(role: str, name: str) -> tuple:
+        """A count that moves is the same thing at two moments. Another number of an entry, or another date, is another thing."""
+        return role, " ".join([_countless(name), *_IDENTITY.findall(_timeless(name))])
+
+    @staticmethod
     def _names(scene: Scene) -> Counter:
-        return Counter((c.role, _countless(c.name)) for c in scene.controls)
+        return Counter(Runner._news_key(c.role, c.name) for c in scene.controls)
 
     @staticmethod
     def _what_is_new(scene: Scene, old) -> str:
         """What is there now and was not before. A price or a count that moves is no news, but new words may be what the request is really about."""
         # What is said comes before the buttons around it
-        now, old = Runner._names(scene), Counter(old)        # a second "Disarmed" is news, although the word was there once
-        new = [c for c in sorted(scene.controls, key=lambda c: (c.role in ACTIONABLE, -min(len(c.name), 60)))
-               if c.name and now[c.role, _countless(c.name)] > old[c.role, _countless(c.name)] and not re.fullmatch(r"[\W\d]*", _timeless(c.name).replace("<time>", ""))]
-        return ", ".join(f'{c.role} "{c.name[:70]}"' for c in new[:4])
+        old, new = Counter(old), []
+        for c in sorted(scene.controls, key=lambda c: c.role in ACTIONABLE):
+            key = Runner._news_key(c.role, c.name)
+            old[key] -= 1
+            if old[key] < 0 and c.name and not re.fullmatch(r"[\W\d]*", _timeless(c.name).replace("<time>", "")):
+                new.append(c)
+        return ", ".join(f'{c.role} "{c.name[:70]}"' for c in new[:16]) + (f" (+{len(new)-16} more)" if len(new) > 16 else "")
 
     @staticmethod
     def _times(scene: Scene, text: str) -> int:
@@ -1998,12 +2360,14 @@ class Runner(Selecting, Reflex):
         return before[0] == what and self._waited_for[1] - before[1] < 60
 
     def _passes_by(self, text: str) -> str:
-        """A price waited for as words can jump past them: 28.89 is 28.93 a moment later. The controls that have such a number, to watch those."""
+        """A price waited for as words can jump past them: 64.49 is 64.53 a moment later. The controls that have such a number, to watch those."""
         if not self.seen or not re.fullmatch(r"\s*[$\u20ac\u00a3]?\s?\d[\d,]*\.\d+\s*|\s*[$\u20ac\u00a3]\s?\d[\d,]*\s*", text):
             return ""
         aim = number_in(text)
+        if aim is None:
+            return ""
         close = [(abs(n - aim), c) for c in self.seen.controls if c.name and len(c.name) < 60 and _timeless(c.name) != "<time>"
-                 and (n := number_in(c.value or c.name)) is not None and abs(n - aim) <= 0.1 * abs(aim)]
+                 and (n := number_in(c.value or c.name)) is not None and abs(n - aim) <= abs(aim) / 10]
         if not close:
             return ""
         beside = labels(self.seen.controls)
@@ -2015,13 +2379,45 @@ class Runner(Selecting, Reflex):
     watchful = False # adaptive vision: a wait for some words also ends when others come up
     WHEN = 120.0     # seconds to wait for a moment that the request is about
 
+    @staticmethod
+    def _value_matches(action: Action, c: Control) -> bool:
+        return matches_state(action.text, "" if c.role in TEXT_FIELDS else c.name, c.value, c.state)
+
+    @staticmethod
+    def _condition(a: Action, c: Control | None, was: tuple | None) -> bool:
+        if c is None:
+            return False
+        how = a.words[0]
+        if how == "changes":
+            return was is not None and (f"{c.name} {c.value}".strip(), c.state) != was
+        if how == "contains":
+            return norm(a.text) in norm(f"{c.name} {c.value}")
+        if how == "=":
+            return Runner._value_matches(a, c)
+        number, limit = number_in(c.value or c.name), number_in(a.text)
+        return number is not None and limit is not None and {
+            "<": number < limit, ">": number > limit, "<=": number <= limit, ">=": number >= limit}[how]
+
+    @staticmethod
+    def weighty(name: str) -> bool:
+        """Can a click on this perhaps not be taken back?"""
+        name = name.strip()
+        return bool(not _LEADS_TO.match(name) and (RISKY.search(name) or COMMIT.search(name) or _ENDS.match(name)))
+
+    def do_quick(self, a: Action) -> Result:
+        """A short program of the model, see quick.py."""
+        return Quick(self, a, time.perf_counter).run()
+
     def do_when(self, a: Action) -> Result:
         """Wait for one moment and act in it. Asking the model takes seconds, and by then it may be over."""
+        if a.cases:
+            return LocalPlan(self, a, time.perf_counter).run()
         how, start = a.words[0], time.perf_counter()
+        limit = min(a.amount or self.WHEN, self.WHEN)
         scene = self.eyes.scene()
         first, was = self._still(scene), None
         old = self._names(self.seen if self.seen and self.seen.controls else scene)     # what came while the model was thinking is new to it too
-        old |= Counter((role, _countless(name)) for role, name in self._made)      # what its own step just brought is no news
+        old |= Counter(self._news_key(role, name) for role, name in self._made)
         numbered = self.seen.by_id(a.target.id) if self.seen and a.target.id is not None else None
         if a.target.id is not None and not self._relocate(scene, a.target.id) and not self._same_place(scene, numbered):
             return Result("fail", f"#{a.target.id} is no longer on screen")
@@ -2033,7 +2429,8 @@ class Runner(Selecting, Reflex):
             return Result("fail", why)
         if how in ("there", "gone") and not numbered and self.seen:
             # Words that were on the screen before are no event: a plan or a list often names what is still to come.
-            there = [c for c in self._without_own(self.seen).controls if norm(a.target.name) in norm(c.name) or norm(a.target.name) in norm(c.value)]
+            there = [c for c in self._without_own(self.seen).controls if self._in_scope(self.seen, c, a.target.near)
+                     and any(positive_phrase(norm(a.target.name), norm(s)) for s in (c.name, c.value))]
             if there and how == "there" and not a.target.near and self._insists(norm(a.target.name)):
                 already = min(len(there), self._times(self._without_own(scene), a.target.name))      # so it means one more of them
             elif there and how == "there" and all(start - self._came.get((c.role, c.name), -1e9) < self.JUST for c in there):
@@ -2047,17 +2444,22 @@ class Runner(Selecting, Reflex):
             if not there and how == "gone":
                 return Result("fail", f'"{a.target.name[:60]}" is not on the screen, so it cannot go away. Use words that are there now')
 
+        watched = [f"#{t.id}" if t.id is not None else t.name for t in (a.target, a.then.target) if t and (t.id is not None or t.name)]
+
         def same(scene: Scene) -> Control | None:
             """That very control, whatever it says by now."""
             return next((c for c in scene.controls if numbered.key and c.key == numbered.key), None) or self._same_control(scene, numbered) or self._same_place(scene, numbered)
         while True:
+            self.changes.observe(scene, time.perf_counter())
+            if self.deadline is not None and time.perf_counter() >= self.deadline:
+                return Result("fail", "the requested time limit passed before the action")
             c = same(scene) if numbered else None
-            if a.target.id is None and (how in ("changes", "<", ">", "<=", ">=", "=") or a.target.near):
+            if c and not self._in_scope(scene, c, a.target.near):
+                c = None
+            if a.target.id is None and (how in ("changes", "<", ">", "<=", ">=", "=", "contains") or a.target.near):
                 found = self._match_name(scene, a.target)
                 c = found[0] if len(found) == 1 else None
             text = f"{c.name} {c.value}".strip() if c else ""
-            number = number_in(c.value or c.name) if c else None
-            limit = number_in(a.text)
             now = (text, c.state) if c else None
             if was is None:
                 was = now
@@ -2065,9 +2467,20 @@ class Runner(Selecting, Reflex):
                 times = self._times(self._without_own(scene), a.target.name)
                 if scene.readable:
                     already = min(already, times)        # they went away, so the next ones count
-            happened = times > already if already >= 0 else (bool(c) if a.target.near or a.target.id else self._has_text(self._without_own(scene), a.target.name)) if how in ("there", "gone") else (
-                now is not None and now != was if how == "changes" else norm(a.text) in norm(text) if how == "=" else
-                number is not None and limit is not None and {"<": number < limit, ">": number > limit, "<=": number <= limit, ">=": number >= limit}[how])
+            if already >= 0:
+                happened = times > already
+            elif how in ("there", "gone"):
+                if numbered:
+                    happened = bool(c)
+                else:
+                    want = norm(a.target.name)
+                    happened = any(self._in_scope(scene, item, a.target.near)
+                                   and any(positive_phrase(want, norm(s)) for s in (item.name, item.value))
+                                   for item in self._without_own(scene).controls)
+                    if not a.target.near and scene.window:
+                        happened = happened or positive_phrase(want, norm(scene.window.title))
+            else:
+                happened = self._condition(a, c, was)
             if undone := self._undone(scene):
                 self._looked = time.perf_counter()
                 return Result("fail", undone + (". What you wait for has just happened, so be quick" if happened != (how == "gone") else ""))
@@ -2077,8 +2490,12 @@ class Runner(Selecting, Reflex):
                 result.note = f"it happened after {waited:.1f} s, and then at once: {a.then.raw}: {result.note}"
                 return result
             waited = time.perf_counter() - start
-            if waited > self.WHEN:
-                return Result("fail", f"it has not happened within {self.WHEN:.0f} s, so nothing was done. Look at the screen again: is this what will be shown?")
+            if waited > limit:
+                return Result("fail", f"it has not happened within {limit:.0f} s, so nothing was done. Look at the screen again: is this what will be shown?")
+            if self.doubts and (doubt := self.doubts(start, watched)):
+                self._looked = time.perf_counter()
+                return Result("weak", f"it has not happened yet, and nothing was done. A slower second look has a doubt about this line: {doubt[:300]}. "
+                                      "If it is right, write the corrected when line now. If not, write the same line again")
             if waited > 1.5 and self._still(scene) != first and (new := self._what_is_new(scene, old)):
                 self._looked = time.perf_counter()
                 return Result("weak", f"it has not happened yet, and nothing was done. Meanwhile there is something new: {new}. "
@@ -2091,7 +2508,7 @@ class Runner(Selecting, Reflex):
         `mine`: the window to look at, also while the user is in another one."""
         back = lambda: self._come_back(mine) if mine else ""
         looked = time.perf_counter()
-        end = time.perf_counter() + timeout
+        end = time.perf_counter() + self.budget(timeout)
         window = desktop.foreground() if still else 0
         rect = desktop.frame_rect(window) if window else None
         last, moved = self.eyes.screen.thumb(rect) if rect else None, time.perf_counter()
@@ -2122,21 +2539,30 @@ class Runner(Selecting, Reflex):
         if kind == "gone" and self._was_closed(a.text):
             return True
         if kind == "gone":
-            return not self._has_text(scene, a.text)
-        if kind == "value":
+            return scene.readable and not scene.truncated and not self._has_text(scene, a.text)
+        if kind in ("value", "contains"):
             if a.target.id is not None:
                 try:
                     c = self._relocate(scene, a.target.id) or self._same_place(scene, self.seen.by_id(a.target.id))
                 except Miss:
                     c = None
-                found = [c] if c else []
+                found = [c] if c and self._in_scope(scene, c, a.target.near) else []
             else:
                 found = self._match_name(scene, a.target)
-            return any(norm(a.text) in norm(c.value) or norm(a.text) in norm(c.name) or
-                       norm(a.text) in c.state.split() for c in found)
+            if kind == "contains":
+                return len(found) == 1 and norm(a.text) in norm(found[0].value or found[0].name)
+            return len(found) == 1 and self._value_matches(a, found[0])
+        if self.check_key(a, scene) in getattr(self, "_exact_checks", ()):
+            return self.receipt(a, scene)
         if kind == "beside":
             return self._beside(scene, a.text, a.target.name)
         return self._has_text(scene, a.text)
+
+    def receipt(self, check: Action, scene: Scene) -> bool:
+        scope = check.target.name if check.target else ""
+        return any(c.role in ("text", "header", "cell", "listitem", "group")
+                   and _flat(c.name).casefold() == _flat(check.text).casefold() and self._in_scope(scene, c, scope)
+                   for c in scene.controls)
 
     @staticmethod
     def _beside(scene: Scene, text: str, label: str) -> bool:
@@ -2191,7 +2617,8 @@ class Runner(Selecting, Reflex):
         return Result("fail", f"not true: {a.raw}. " + ("It is still there in the picture" if kind == "gone" else "It is not in the picture"), look=True)
 
     def do_expect(self, a: Action) -> Result:
-        told = self._in_picture(a)
+        strict = self.seen and self.check_key(a, self.seen) in self._exact_checks
+        told = None if strict else self._in_picture(a)
         if told:
             return told
         # On macOS a single accessibility read can exceed the 1.2 s stillness

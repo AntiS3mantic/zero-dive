@@ -215,38 +215,50 @@ class LiveVision:
 
     def wait_for_change(self, hands, seconds, clocks=(), same=lambda: True, tells=False):
         """Watch locally until the observed window changes or a short poll expires. `clocks`: places where only the time passes. `same`: whether the list of controls still says the same; one word in small print hardly shows in the picture.
-        `tells`: the window has its words in that list. Then a video or an animation that goes on all the time is no event, but look again after 3 seconds."""
+        `tells`: the window has its words in that list. Then a video or an animation that goes on all the time is no event, but look again after 3 seconds, or a fifth of a longer watch."""
         frame = self.observer
         if not frame:
             hands.sleep(min(seconds, INTERVAL))
             return
         end = time.perf_counter() + seconds
+        checked = 0.0
+        soon = end
         lively = []                          # a list of its own: `clocks` may grow while `same` looks
         while time.perf_counter() < end:
             hands.check()
             if getattr(hands, "meddled", False) or not frame.in_view():
                 return
-            rgb, rect = frame.screen.crop(frame.rect, fresh=True)
-            if rect != frame.rect:
-                return
+            rect = frame.rect
+            now = frame.for_wait(checked) if hasattr(frame, "for_wait") else None
+            if now is None:
+                rgb, actual = frame.screen.crop(rect, fresh=True)
+                if actual != rect:
+                    return
+                now = sample(rgb)
+            checked = time.perf_counter()
             if not same():
                 hands.sleep(0.1)                 # a page that is just being drawn anew lacks some of its words for an instant
                 if not same():
                     return
-            now = sample(rgb)
             places = [*clocks, *lively]
             if different(without(frame.original, rect, places), without(now, rect, places)):
                 if not tells:
                     return
-                hands.sleep(0.15)
-                rgb, rect = frame.screen.crop(frame.rect, fresh=True)
-                if rect != frame.rect or not (area := moving(now, sample(rgb), rect)):
+                # A video moves in another part of its picture each time, and a slow one stands still between two looks.
+                # What changed and then stays as it is, is an event.
+                for _ in range(3):
+                    hands.sleep(0.15)
+                    rgb, rect = frame.screen.crop(frame.rect, fresh=True)
+                    if rect != frame.rect or not same():
+                        return
+                    if area := moving(without(now, rect, places), without(sample(rgb), rect, places), rect):
+                        break
+                else:
                     return
+                if not lively:
+                    soon = min(end, time.perf_counter() + max(3, seconds / 5))
                 lively.append(area)
-                places.append(area)
-                if different(without(frame.original, rect, places), without(sample(rgb), rect, places)):
-                    return
-                tells, end = False, min(end, time.perf_counter() + 3)
+                end = soon
             hands.sleep(min(INTERVAL, max(0, end - time.perf_counter())))
 
 
@@ -257,6 +269,7 @@ class PendingFrame:
         self.screen, self.window, self.rect = screen, window, view.rect
         self.original = sample(view.image)
         self.latest = None
+        self.latest_capture = None
         self.stream = getattr(screen, "foreground_stream", None)
         self.since = time.perf_counter()
         self.stop = threading.Event()
@@ -275,11 +288,17 @@ class PendingFrame:
                 due = time.perf_counter() + INTERVAL
                 while not self.stop.wait(max(0, due - time.perf_counter())):
                     if self.in_view():
+                        started = time.perf_counter()
                         rgb = np.asarray(capture.grab(self.rect))[:, :, 2::-1]
-                        self.latest = sample(self.screen._blank(rgb, self.rect))
+                        small = sample(self.screen._blank(rgb, self.rect))
                         del rgb
+                        if self.in_view():
+                            self.latest = small
+                            self.latest_capture = LocalFrame(self.window.hwnd, self.rect, started, small, started)
+                        else:
+                            self.latest = self.latest_capture = None
                     else:
-                        self.latest = None
+                        self.latest = self.latest_capture = None
                     # Fixed deadlines avoid accumulating capture time as drift.
                     due += INTERVAL
                     now = time.perf_counter()
@@ -299,6 +318,15 @@ class PendingFrame:
     def in_view(self):
         hwnd = self.window.hwnd
         return desktop.foreground() == hwnd and desktop.frame_rect(hwnd) == self.window.rect
+
+    def for_wait(self, after=0.0):
+        """Use a recent, unseen thumbnail only to wake a wait. Inputs still need a fresh crop."""
+        frame = self.stream.frame if self.stream else self.latest_capture
+        if (frame and frame[:2] == (self.window.hwnd, self.rect)
+                and frame.captured > max(self.since, after)
+                and 0 <= time.perf_counter() - frame.captured <= 0.1 and self.in_view()):
+            return frame.pixels
+        return None
 
     def wait_window(self, sleep, still=0.6, most=5.0):
         """An app that starts shows a splash, a login and then its own window. Let that finish before the next look."""

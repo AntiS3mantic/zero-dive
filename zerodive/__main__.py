@@ -7,9 +7,11 @@ import statistics
 import sys
 import threading
 import time
+from pathlib import Path
 
 from . import models
 from .agent import Agent
+from .workflows import Workflows
 from .eyes import ACTIONABLE, Eyes
 from .hands import Hands
 from .overlay import Overlay
@@ -104,6 +106,7 @@ def main() -> int:
     eyes, overlay = Eyes(), Overlay()
     overlay.ready()
     agent = Agent(model, eyes, Hands(), overlay=overlay)
+    agent.workflows = Workflows(Path.home() / ".zerodive-workflows.sqlite3")
     try:
         while True:
             job = task or input("\nWhat should I do? (empty to quit) ").strip()
