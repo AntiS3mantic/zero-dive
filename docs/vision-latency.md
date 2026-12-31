@@ -30,11 +30,3 @@ Run `python -m bench.vision_latency` from the repository root in the project env
 - The adaptive comparison times an unchanged image with the change check after encoding and before encoding.
 
 These numbers exclude desktop capture, provider latency, model inference, screen validation and physical clicks. They measure the cost of two implementation choices. They cannot predict whole-task speed.
-
-## What transfers from FlashCUA
-
-FlashCUA's [DeepSeek session](https://github.com/Pranjal2041/FlashCUA/blob/main/deepseek/live_session.py) and [action policy](https://github.com/Pranjal2041/FlashCUA/blob/main/deepseek/mac_policy.py) inspired the observation timing, single-command decisions and retry guidance. ZeroDive uses its own command parser and the configured provider, including OpenRouter. It does not require FlashCUA's inference service.
-
-[CMU's engineering walkthrough](https://cmu-l3.github.io/blog/2026/flashcua/) describes overlapping work between turns, compact action streams, image deltas, and a specialized inference server. Its roughly 100 ms capture-to-click result used Qwen4 on a B300 in Click Grid. [FlashCUA's client and server](https://github.com/Pranjal2041/FlashCUA#how-it-works) share state so the client can send changed regions. ZeroDive uses tile comparisons locally and keeps its existing model APIs. It already dispatches short commands line by line. Waiting for a complete command lets it check text and permissions before typing.
-
-ZeroDive implements these ideas independently. No FlashCUA source files or model weights are bundled. FlashCUA uses [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0#redistribution). Anyone distributing its code should check the license and [NOTICE](https://github.com/Pranjal2041/FlashCUA/blob/main/NOTICE), including the separate terms for third-party components.
