@@ -396,6 +396,7 @@ def test_the_words_for_it():
     assert parse("rhythm rings z x").words == ("rings", "z", "x")
     assert parse("rhythm lanes d f j k").words == ("lanes", "d", "f", "j", "k")
     assert parse("rhythm rings").words == ("rings",)
+    assert parse("rhythm z x").words == ("rings", "z", "x") and parse("rhythm d f j k").words == ("lanes", "d", "f", "j", "k")
     for bad in ("rhythm", "rhythm drums a b", "rhythm lanes", "rhythm lanes d", "rhythm lanes d d", "rhythm rings zz"):
         with pytest.raises(BadLine):
             parse(bad)

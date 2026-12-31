@@ -150,3 +150,19 @@ def test_a_running_task_ends_while_the_provider_is_silent(make, model):  # noqa:
         assert (out.status, out.answer) == ("stopped", "you pressed stop")
     finally:
         go.set()
+
+
+def test_extra_thinking_has_its_time(monkeypatch):
+    asked = []
+
+    def handle(r):
+        asked.append(json.loads(r.content))
+        if len(asked) == 1:
+            time.sleep(1.5)
+        return httpx.Response(200, content=reply("click ", "#1\n"))
+    monkeypatch.setitem(models.CONFIG, "OPENROUTER_API_KEY", "x")
+    model = Model("openrouter", "none")
+    model.http = httpx.Client(transport=httpx.MockTransport(handle))
+    began = time.perf_counter()
+    assert "".join(model.stream("s", "t", think=False, deep=0.3)) == "click #1\n"
+    assert len(asked) == 2 and time.perf_counter() - began < 1.2 and asked[0].get("reasoning") != asked[1].get("reasoning")

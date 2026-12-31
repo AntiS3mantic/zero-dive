@@ -158,8 +158,8 @@ def test_a_short_way_takes_less_time(monkeypatch):
         start = clock[0]
         h.glide(*a)
         return clock[0] - start
-    assert 0.06 < took(200, 100) < 0.09 and steps[-1] == (200, 100)
-    assert 0.17 < took(3000, 1000) < 0.2
+    assert 0.03 < took(200, 100) < 0.06 and steps[-1] == (200, 100)
+    assert 0.08 < took(3000, 1000) < 0.11
     assert 0.28 < took(200, 100, 0.3) < 0.32
 
 

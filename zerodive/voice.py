@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import difflib
+import gzip
 import hashlib
 import io
 import json
@@ -79,6 +80,16 @@ def voice_wish(text: str) -> tuple[bool | None, str]:
     if re.fullmatch(rf"(?:{_FILLER}(?: |$))*", bare):
         return wish, ""
     return wish, re.sub(r"^and\s+", "", left).strip()
+
+
+_ITSELF = r"(?:your ?self|(?:the |this |that )?zero ?dr?ive(?: (?:app|application|bar|window|program|assistant))?(?: itself)?)"
+_LEAVES = re.compile(rf"(?:{_FILLER} )*(?:(?:close|quit|exit|terminate|shut ?down|turn off|switch off) {_ITSELF}|(?:shut|turn|switch) {_ITSELF} (?:down|off)|"
+                     rf"good ?bye zero ?dr?ive)(?: {_FILLER}| completely| down| off| too| also)*")
+
+
+def quit_wish(text: str) -> bool:
+    """"Close ZeroDive", "shut yourself down": the program itself, and nothing else in the same breath."""
+    return bool(_LEAVES.fullmatch(plain(text)))
 
 
 _YOURS = r"(?:the |your |this |that )?(?:chat|chat ?box|chat window|subtitles?|captions?)(?: (?:window|box|below you|below your bot|under you|below(?: the bot)?|below zero ?dive))?"
@@ -522,36 +533,45 @@ class Careful:
         return None
 
 
-class OnPC:
-    """Moonshine Tiny, a small English speech model, on the processor of this PC: no key, no cost, and no sound leaves the PC.
+def tidy(words: list[str]) -> str:
+    """TinyASR ends a sentence that it takes for unfinished with "...", also a short "go back". ZeroDive judges that itself, by the words."""
+    return re.sub(r"\s+", " ", " ".join(words)).strip().removesuffix("...").rstrip()
 
-    It is used like `Careful`. Its files (32 MB) are downloaded once, when it is first needed.
+
+class OnPC:
+    """TinyASR, Telegram's small speech model, on the processor of this PC: no key, no cost, and no sound leaves the PC.
+
+    It is used like `Careful`, for the exact words of a finished sentence. `LiveOnPC` gets the words out of it while they are spoken. Its files (36 MB) are downloaded once, when it is first needed. Its makers publish the
+    program that runs it as WebAssembly, so one file works on Windows and on a Mac, and it cannot touch anything outside its own memory.
     """
 
-    URL = "https://huggingface.co/onnx-community/moonshine-tiny-ONNX/resolve/a6da1241cd305dcd64eab1edbd615f2bb9aabb95/"
-    FILES = {"onnx/encoder_model_quantized.onnx": "c6fc4b7bc5af75c0591fd157a1f3829b533d18e9769a888fd95a62e470dd4f4a",
-             "onnx/decoder_model_merged_quantized.onnx": "eed87831c3a6103534aae7d47a5d485025c659a1323901513961c39fe8a1a367",
-             "tokenizer.json": "7b913404bdd039af4756783218af4440bc07fb7d6d8258d677e34f95b3ec416f"}
+    MODELS = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/"
+    FILES = {"https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/web/tinyasr-relaxed.wasm":
+             "02f5b68c069a71596817992adfdfeb1657e979b39fdb9463c48ecbef7acf1e1d",
+             MODELS + "en-ru-uk.tzf.gz": "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",     # the best of its English models
+             MODELS + "silero_vad.onnx.gz": "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13"}
     FOLDER = ROOT / "speech_model"
-    START, END = 1, 2                    # the tokens around a sentence
+    BEAM, ERROR = 4, 512                 # how many readings it weighs; room for an error message
 
     def __init__(self):
         self.model, self.provider, self.problem = PC_EARS.partition(":")[2], "pc", ""
         self._net = None
         self._one = threading.Lock()
 
+    def _paths(self) -> list[Path]:
+        return [self.FOLDER / url.rpartition("/")[2] for url in self.FILES]
+
     def here(self) -> bool:
-        return all((self.FOLDER / Path(name).name).exists() for name in self.FILES)
+        return all(path.exists() for path in self._paths())
 
     def _download(self) -> None:
         import httpx
         self.FOLDER.mkdir(exist_ok=True)
-        for name, digest in self.FILES.items():
-            path = self.FOLDER / Path(name).name
+        for (url, digest), path in zip(self.FILES.items(), self._paths()):
             if path.exists():
                 continue
             part, seen = path.with_suffix(".part"), hashlib.sha256()
-            with httpx.stream("GET", self.URL + name, follow_redirects=True, timeout=30) as r, part.open("wb") as f:
+            with httpx.stream("GET", url, follow_redirects=True, timeout=30) as r, part.open("wb") as f:
                 r.raise_for_status()
                 for piece in r.iter_bytes():
                     seen.update(piece)
@@ -566,18 +586,37 @@ class OnPC:
             return
         if not self.here():
             self._download()
-        import onnxruntime as ort
-        options = ort.SessionOptions()
-        options.intra_op_num_threads, options.log_severity_level = 2, 4
-        encoder, decoder = (ort.InferenceSession(str(self.FOLDER / Path(name).name), sess_options=options, providers=["CPUExecutionProvider"])
-                            for name in list(self.FILES)[:2])
-        known = json.loads((self.FOLDER / "tokenizer.json").read_text("utf-8"))
-        special = {x["id"] for x in known["added_tokens"]}
-        letters = {}
-        for piece, n in known["model"]["vocab"].items():
-            byte = re.fullmatch(r"<0x([0-9A-F]{2})>", piece)
-            letters[n] = bytes([int(byte[1], 16)]) if byte else b"" if n in special else piece.replace("\u2581", " ").encode()
-        self._net = encoder, decoder, letters
+        import wasmtime
+        program, model, gate = self._paths()
+        engine = wasmtime.Engine()
+        store, linker = wasmtime.Store(engine), wasmtime.Linker(engine)
+        linker.define_func("env", "now", wasmtime.FuncType([], [wasmtime.ValType.f64()]), time.perf_counter)
+        parts = linker.instantiate(store, wasmtime.Module(engine, program.read_bytes())).exports(store)
+        self._store, self._memory = store, parts["memory"]
+        self._do = lambda name, *values: parts["tinyasr_" + name](store, *values)
+        files = [gzip.decompress(path.read_bytes()) for path in (model, gate)]
+        spots = [self._put(data) for data in files]
+        self._error, self._english = self._put(bytes(self.ERROR)), self._put(b"en\0")
+        net = self._do("load", spots[0], len(files[0]), spots[1], len(files[1]), self._error, self.ERROR)
+        for spot, data in zip(spots, files):
+            self._do("dealloc", spot, len(data))
+        if not net:
+            raise ValueError(self._text(self._error))
+        self._net = net
+
+    def _put(self, data: bytes) -> int:
+        """Copy it into the memory of the program. Says where it is."""
+        spot = self._do("alloc", len(data))
+        self._memory.write(self._store, data, spot)
+        return spot
+
+    def _text(self, spot: int) -> str:
+        """The text at this place, up to its zero byte."""
+        found, size = bytearray(), self._memory.data_len(self._store)
+        while spot < size and 0 not in found:
+            found += self._memory.read(self._store, spot, min(spot + 4096, size))
+            spot += 4096
+        return bytes(found).partition(b"\0")[0].decode("utf-8", "replace")
 
     def warm(self) -> None:
         with self._one:
@@ -591,40 +630,168 @@ class OnPC:
         return "" if self(np.zeros(RATE, "float32")) is not None else self.problem
 
     def __call__(self, sound: np.ndarray, names: list[str] = (), wanted=lambda: True) -> str | None:
-        """The words, "" when there are none, or None when it does not work. It cannot be told which names to expect."""
+        """The words, "" when there are none, or None when it does not work. Names to expect do not help it, so it is not told any."""
         with self._one:
             if not wanted():
                 return None
             try:
                 self._load()
-                sound = sound.astype("float32")
-                sound = sound * (0.9 / max(float(np.abs(sound).max(initial=0)), 0.01))     # quiet speech is heard badly
                 text = self._read(sound)
-                if not text:             # now and then it hears nothing in clear speech; a moment of silence in front helps
-                    text = self._read(np.concatenate([np.zeros(RATE // 10, "float32"), sound]))
                 self.problem = ""
                 return text
             except Exception as e:  # noqa: BLE001 - no internet for the download, or a broken file
+                self._net = None         # after a crash its memory cannot be trusted: start afresh next time
                 self.problem = f"{type(e).__name__}: {str(e)[:160]}"
                 return None
 
     def _read(self, sound: np.ndarray) -> str:
-        encoder, decoder, letters = self._net
-        heard = encoder.run(None, {"input_values": sound[None]})[0]
-        outs = [x.name for x in decoder.get_outputs()]
-        past = {x.name: np.zeros((1, x.shape[1], 0, x.shape[3]), "float32") for x in decoder.get_inputs() if x.name.startswith("past")}
-        token, found = self.START, []
-        for n in range(int(len(sound) / RATE * 6.5) + 8):        # nobody speaks faster; without an end it could repeat itself
-            out = dict(zip(outs, decoder.run(None, {"input_ids": np.array([[token]], "int64"), "encoder_hidden_states": heard,
-                                                    "use_cache_branch": np.array([n > 0]), **past})))
-            token = int(out["logits"][0, -1].argmax())
-            if token == self.END:
-                break
-            found.append(token)
-            for name in past:
-                if n == 0 or ".decoder." in name:                # what it heard stays the same after the first step
-                    past[name] = out[name.replace("past_key_values", "present")]
-        return re.sub(r"\s+", " ", b"".join(letters.get(x, b"") for x in found).decode("utf-8", "ignore")).strip()
+        job = self._do("file_new", self._net, self._english, self.BEAM, self._error, self.ERROR)
+        if not job:
+            raise ValueError(self._text(self._error))
+        data = sound.astype("<f4").tobytes()
+        spot = self._put(data)
+        self._do("file_push", job, spot, len(sound))
+        self._do("dealloc", spot, len(data))
+        self._do("file_finish", job)
+        words = []
+        while found := self._do("file_next", job):
+            words += [x["text"] for x in json.loads(self._text(found))]
+        self._do("file_free", job)
+        return tidy(words)
+
+    # --- while somebody speaks: `LiveOnPC` calls these, and holds `_one` ---
+    def session(self) -> int:
+        session = self._do("session_new", self._net, self._english, self._do("clock"), 1, 0, self._error, self.ERROR)
+        if not session:
+            raise ValueError(self._text(self._error))
+        return session
+
+    def push(self, session: int, sound: np.ndarray) -> list[dict]:
+        data = sound.astype("<f4").tobytes()
+        spot = self._put(data)
+        found = self._do("session_push", session, spot, len(sound))
+        events = json.loads(self._text(found)) if found else []
+        self._do("dealloc", spot, len(data))
+        return events
+
+    def finish(self, session: int) -> list[dict]:
+        found = self._do("session_finish", session)
+        return json.loads(self._text(found)) if found else []
+
+
+class LiveOnPC:
+    """The words while they are spoken, from the model on this PC. It is used like `Live`.
+
+    The model listens along and writes a little more about every third of a second. It never hears anything twice, so a long
+    sentence costs no more than a short one. After a pause in a sentence it makes more mistakes than `OnPC` does with the whole
+    sound, so the final words come from there.
+    """
+
+    STEP = 5120                          # sound in one go: what the model takes at a time. The exact words never wait longer than for this
+
+    def __init__(self, pc: OnPC):
+        self.pc, self.model = pc, pc.model
+        self.names = lambda: []          # not told to it: they do not help it
+        self.changed = lambda line, text, final: None
+        self._work: queue.Queue = queue.Queue()
+        self._answered = threading.Condition()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @property
+    def problem(self) -> str:
+        return self.pc.problem
+
+    def want(self, on: bool) -> None:
+        """There is no connection to keep."""
+
+    def retire(self) -> None:
+        self._work.put(None)
+
+    def check(self) -> str:
+        return self.pc.check()
+
+    def ready(self, seconds: float = 0) -> bool:
+        return bool(self.pc._net)
+
+    # --- one sentence ---------------------------------------------------------------------
+    def begin(self) -> Line:
+        return Line()
+
+    def feed(self, line: Line, blocks: list) -> None:
+        if blocks:
+            self._work.put((line, np.concatenate(blocks)))
+
+    def pause(self, line: Line) -> None:
+        with self._answered:
+            line.owed += line.owed >= 0
+        self._work.put((line, "pause"))
+
+    def result(self, line: Line, seconds: float = 2.5) -> str | None:
+        with self._answered:
+            self._answered.wait_for(lambda: line.owed <= 0, seconds)
+            text = None if line.owed else line.text
+        self.forget(line)
+        return text
+
+    def forget(self, line: Line, clean: bool = False) -> None:
+        line.done = True
+        self._work.put((line, "forget"))
+
+    # --- the model, on a thread of its own --------------------------------------------------
+    def _run(self) -> None:
+        while job := self._work.get():
+            line, what = job
+            try:
+                if isinstance(what, str):
+                    self._end(line)
+                    if what == "pause":
+                        with self._answered:
+                            line.owed -= line.owed > 0
+                            self._answered.notify_all()
+                        if line.text and not line.done:
+                            self.changed(line, line.text, True)
+                    continue
+                for i in range(0, len(what), self.STEP):
+                    if not line.done and self._hear(line, what[i:i + self.STEP]) and line.text:
+                        self.changed(line, line.text, False)       # also when nothing changed: that says the words are certain
+            except Exception as e:  # noqa: BLE001 - after a crash its memory cannot be trusted: start afresh with the next sentence
+                self.pc.problem, line.ws = f"{type(e).__name__}: {str(e)[:160]}", None
+                self.pc._net = None
+                with self._answered:
+                    line.owed, line.done = -1, True
+                    self._answered.notify_all()
+
+    def _hear(self, line: Line, sound: np.ndarray) -> bool:
+        with self.pc._one:
+            self.pc._load()
+            if line.ws is None:
+                line.ws, line.waiting = (self.pc._do, self.pc.session()), []
+            do, session = line.ws
+            if do is not self.pc._do:
+                raise RuntimeError("the speech model was started afresh")
+            return self._note(line, self.pc.push(session, sound))
+
+    def _end(self, line: Line) -> None:
+        """The words of the last moment, and the end of this session. Speaking on begins another."""
+        with self.pc._one:
+            opened, line.ws = line.ws, None
+            if opened and self.pc._net and opened[0] is self.pc._do:
+                if not line.done:
+                    self._note(line, self.pc.finish(opened[1]))
+                self.pc._do("session_free", opened[1])
+        with self._answered:
+            line.parts, line.tail, line.waiting = [line.text], "", []
+
+    def _note(self, line: Line, events: list) -> bool:
+        """`line.waiting` has the words of this session that are certain, `line.tail` all of its words so far."""
+        told = False
+        for e in events:
+            if e["type"] == "commit":
+                line.waiting += [w["text"] for w in e["words"]]
+                line.tail = tidy(line.waiting)
+            elif e["type"] == "partial":
+                line.tail, told = tidy(line.waiting + [w["text"] for w in e.get("open", []) + e.get("tail", [])]), True
+        return told
 
 
 def service(spec: str) -> Live | Careful | OnPC | None:
@@ -648,6 +815,8 @@ def services(spec: str = "") -> dict:
         found.update(careful=final or found["careful"], backup=backup)
     if not chosen and not any(CONFIG.get(name) for name in ("ZERODIVE_STT", "ZERODIVE_STT_FINAL", "ZERODIVE_STT_BACKUP")):
         found["careful"] = OnPC()
+    if isinstance(found["careful"], OnPC) and not found["live"]:
+        found["live"] = LiveOnPC(found["careful"])
     return found
 
 
@@ -732,11 +901,10 @@ class Ear:
     PAUSE = 1.40                 # the same, when the words so far cannot be the whole sentence ("open the ...")
     EARLY = 0.30                 # start writing it down this early, so the text is ready when the silence is up
     LEAD, LONGEST, SHORTEST = 0.50, 25.0, 0.20
-    PEEK, BREATH = 0.35, 0.25    # `quick` listens in this often, and at a pause this short
     SCOUT, SCOUTS = 0.9, 3       # `scout` is asked after this many seconds of speech, again after as many more, and this often at most
     JOIN = 2.0                   # speaking on this soon after a sentence makes it longer, unless ZeroDive already acts on it
 
-    def __init__(self, heard, partial=lambda text: None, live: Live | None = None, public=None, careful: Careful | None = None,
+    def __init__(self, heard, partial=lambda text: None, live: Live | LiveOnPC | None = None, public=None, careful: Careful | OnPC | None = None,
                  backup: Careful | None = None):
         """heard(words so far, over, sentence) comes first. sentence.take() waits for the exact words: those of `careful`
         when there is one, otherwise the live ones, or those of `backup` when the live service did not answer."""
@@ -746,14 +914,13 @@ class Ear:
         if not live and not self.careful:
             raise ValueError("no transcription model is set up. Right-click the bar to choose one")
         self.started = lambda: None      # somebody begins to speak
-        self.quick: OnPC | None = None   # the model on this PC, only when it is the chosen one: writes down the words so far, again and again
-        self.peeked = lambda text, paused: False  # gets those words. True: that was all it needs of this sentence
+        self.peeked = lambda text, paused: False  # gets the words so far. True: that was all it needs of this sentence
         self.scout: Careful | None = None  # the chosen service on a connection of its own: writes down the words so far, a few times
         self.scouting = lambda: False    # can anything be begun early now?
         self._scouts, self._first = ThreadPoolExecutor(self.SCOUTS), threading.Lock()
         self.progress = lambda text, paused, sentence: False   # does every step as soon as it is said. True: this sentence is in its hands
+        self.dictate = lambda text, paused, sentence: False    # types what is said along. True: these words are text and no request
         self.preview = None            # optional early planning callback, same Sentence as the final transcript
-        self._peeker, self._peeking = ThreadPoolExecutor(1), None
         self.trouble = lambda problem: None       # nobody could write down what was said
         self.wrote = lambda **entry: None         # who wrote down what, for the log
         self._last: Sentence | None = None    # the sentence before this one
@@ -853,9 +1020,12 @@ class Ear:
             return                       # its first part is being done already
         if not live and not self.live:
             self._so_far(text)
+        said = text if whole or not before else joined([before.text or before.draft, text])
+        if self.dictate(said, paused, before or sentence):
+            return
         if before:                       # after a pause: the steps go on, but no second plan
             if not before.planning:
-                self.progress(text if whole else joined([before.text or before.draft, text]), paused, before)
+                self.progress(said, paused, before)
             return
         if sentence.planning:
             return
@@ -912,20 +1082,6 @@ class Ear:
                 self._tell_peek(ticket, text, False)
         self._scouts.submit(ask)
 
-    def _peek(self, quiet: float) -> None:
-        """The user is still speaking. Have the words so far written down on this PC, which takes a few hundredths of a second."""
-        length, paused = len(self._sound), quiet >= self.BREATH
-        if not quiet:
-            self._peek_paused = False
-        if (not self.quick or self.live or self._over or self.saying
-                or self._peeking and not self._peeking.done()):
-            return
-        interval = self.PEEK if length * BLOCK / RATE < 6 else 0.6
-        if paused and not self._peek_paused or not quiet and (length - self._peek_at) * BLOCK / RATE >= interval:
-            self._peek_at, self._peek_paused = length, paused
-            sound, ticket = np.concatenate(self._sound), self._ticket
-            self._peeking = self._peeker.submit(lambda: self._tell_peek(ticket, self.quick(sound, (), lambda: ticket == self._ticket), paused))
-
     # --- sentences ------------------------------------------------------------------------
     def _reset(self) -> None:
         if getattr(self, "_preview", None) is not None:
@@ -933,7 +1089,7 @@ class Ear:
         self._preview = Sentence(np.empty(0, dtype="float32"), "")
         self._previous, self._offered = "", False
         self._scouted = self._scout_out = 0
-        self._peek_at, self._peek_paused, self._peek_over = 0, False, False
+        self._peek_over = False
         self.gate.reset()
         self._lead: deque = deque(maxlen=int(self.LEAD * RATE / BLOCK))
         self._sound: list[np.ndarray] = []
@@ -1012,7 +1168,6 @@ class Ear:
                     self._drop_line()    # a click or a cough
                     self._reset()
                 continue
-            self._peek(quiet)
             if not quiet:
                 self._ask_scout()
             if quiet >= self.EARLY and self._early_at < 0:
@@ -1063,6 +1218,8 @@ class Ear:
         text, by, problem = text if isinstance(text, tuple) else (text, self.careful.model, self.careful.problem)
         if version != sentence.version:
             return                       # the user said more meanwhile
+        if text == "" and plain(draft) in STOP_WORDS:
+            text = draft                 # a short "stop" that only the live words have must not get lost
         problem = problem if text is None else ""
         final = draft if text is None else without_echo(text, over)
         self.wrote(by=by if text is not None else "live draft", text=final, draft=draft,
@@ -1168,6 +1325,7 @@ class Mouth:
         self.natural = natural.Kokoro()
         self._lines: queue.Queue = queue.Queue()
         self._hush = threading.Event()
+        self.saying = False              # it is speaking right now
         threading.Thread(target=self._run, daemon=True).start()
 
     def say(self, text: str, whole: bool = False) -> None:
@@ -1258,6 +1416,7 @@ class Mouth:
             self._hush.clear()
             if not self.enabled:
                 continue
+            self.saying = True
             try:
                 says = lambda whole=text: self.ear and self.ear.zerodive_says(whole)
                 rest = text
@@ -1268,5 +1427,6 @@ class Mouth:
                     built_in(rest)
             except Exception as e:  # noqa: BLE001
                 print("could not speak:", type(e).__name__)
+            self.saying = False
             if self.ear:
                 self.ear.zerodive_says("")

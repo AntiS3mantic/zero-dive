@@ -5,8 +5,10 @@ import pytest
 
 from test_follow import app  # noqa: F401
 from test_goal import control, make  # noqa: F401
+from test_live import visual  # noqa: F401
 from zerodive import webosu
 from zerodive.result import Result
+from zerodive.script import parse
 
 
 def game(make):
@@ -86,3 +88,47 @@ def test_start_time_question_keeps_song_running(app):
     assert app.jobs.empty() and not app.agent.hands.reason
     app.submit("Stop playing.", spoken=True)
     assert app.agent.hands.reason
+
+
+# --- osu! itself: a program without controls, so the picture decides ----------------------------
+def program(visual, *replies):
+    agent = visual(*replies)
+    scene = agent.runner.look()
+    scene.window = replace(scene.window, title="osu! - Artist - Song [Hard]", exe="osu!.exe")
+    agent.runner.watch.check = lambda *args: ""
+    return agent, scene
+
+
+def test_the_program_is_known_and_the_model_is_told(visual, monkeypatch):
+    agent, scene = program(visual, "rhythm z x\n", 'done "Played it."\n')
+    assert webosu.installed(scene) and not webosu.active(scene)
+    did = []
+    monkeypatch.setattr(agent.runner, "run", lambda a: did.append((a.verb, a.words)) or Result("weak", "attempted 90 notes", look=True))
+    agent.run("Play this game.")
+    assert did == [("rhythm", ("rings", "z", "x"))]
+    assert "this PC plays its songs by itself" in agent.model.asked[0][0]
+
+
+@pytest.mark.parametrize("words", ["Can't you play osu?", "Retry, please."])
+def test_the_player_follows_the_click_that_starts_the_song(visual, monkeypatch, words):
+    agent, _ = program(visual, "click 80,45\nrhythm rings z x\n", 'done "Played it."\n')
+    did = []
+    monkeypatch.setattr(agent.runner, "run", lambda a: did.append((a.verb, len(agent.model.asked))) or Result("ok" if a.verb == "click" else "weak", "done"))
+    agent.run(words)
+    assert did == [("click", 1), ("rhythm", 1)]         # both from one reply: the song does not wait
+
+
+@pytest.mark.parametrize("exe, title", [("osu!.exe", "osu! - Artist - Song [Hard]"), ("brave.exe", "wosu! - Brave")])
+def test_play_never_begins_to_learn_osu(make, monkeypatch, exe, title):
+    from zerodive import reflex
+    monkeypatch.setattr(reflex, "MAC", False)
+    monkeypatch.setattr(reflex.desktop, "running_games", lambda: [], raising=False)
+    agent = make(controls=[])
+    scene = agent.runner.look()
+    scene.window = replace(scene.window, title=title, exe=exe)
+    did = []
+    monkeypatch.setattr(agent.runner, "_ready", lambda: None)
+    monkeypatch.setattr(agent.eyes, "scene", lambda: scene, raising=False)
+    monkeypatch.setattr(agent.runner, "do_rhythm", lambda a: did.append(a.words) or Result("weak", "attempted 90 notes"))
+    assert agent.runner.do_play(parse("play")).note == "attempted 90 notes"
+    assert did == [("rings", "z", "x")]

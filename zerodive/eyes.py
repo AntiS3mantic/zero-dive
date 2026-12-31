@@ -211,11 +211,19 @@ def _reader(conn) -> None:
                 continue
         return None
 
+    from .passage import Finder
+    finder = Finder(uia, U)
     while True:
         try:
             token, hwnds, limit, _ = conn.recv()
         except (EOFError, OSError):
             return
+        if isinstance(limit, tuple) and limit[0] == "text":      # where some words stand, or what is selected
+            try:
+                conn.send((token, finder(hwnds, limit[1]), False, True))
+            except Exception:
+                conn.send((token, None, False, False))
+            continue
         if isinstance(limit, tuple):             # not a list of controls, but where one of them can be clicked
             conn.send((token, inside(*limit), False, True))
             continue
@@ -496,6 +504,16 @@ class Eyes:
         ends = [c.center, (r - 6, t + 8), (l + 6, b - 8)]       # the end of its first line, the beginning of its last
         grid = [(l + (r - l) * x // 8, t + (b - t) * y // 6) for y in (1, 3, 5) for x in (1, 3, 5, 7)]
         got = self.reader.read([], 1.5, (c.key, ends + grid))
+        return got[0] if got else None
+
+    def passage(self, hwnds: list[int], timeout: float = 5.0, **ask) -> dict | None:
+        """Where these words stand, letter by letter, see passage.Finder. None: this program does not tell."""
+        got = None if MAC else self.reader.read(hwnds, timeout, ("text", ask))
+        return got[0] if got else None
+
+    def selected(self) -> str | None:
+        """What is selected in the text that `passage` found last."""
+        got = None if MAC else self.reader.read([], 1.5, ("text", {"what": "selected"}))
         return got[0] if got else None
 
     def whole(self, hwnd: int, most: int = 6000, patience: float = 4.0) -> list[Control]:

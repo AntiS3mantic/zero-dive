@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import io
 import json
 import os
@@ -56,7 +57,7 @@ PROVIDERS = {
 
 SPEECH_ONLY = {"mistral": Provider("https://api.mistral.ai/v1", "MISTRAL_API_KEY"), "pc": Provider("", "")}
 SPEECH = ["openrouter", "mistral", "openai", "groq", "pc"]     # those that can write down speech
-PC_EARS = "pc:moonshine-tiny"       # writes down speech on this PC, without a key: used when no other is set up
+PC_EARS = "pc:TinyASR"               # writes down speech on this PC, without a key: used when no other is set up
 
 
 FREE_BACKUPS = ["google/gemma-4-31b-it:free", "google/gemma-4-26b-a4b-it:free"]
@@ -123,6 +124,8 @@ def load_choice(path: Path = WINDOW) -> None:
     if isinstance(ears, dict) and ears.get("model"):
         EARS.clear()
         EARS.update(ears)
+        if str(EARS["model"]).startswith("pc:"):         # chosen when this PC still had another model
+            EARS.update(model=PC_EARS, title=speech_title(PC_EARS))
     if isinstance(brain, dict) and brain.get("model"):
         CHOICE.clear()
         CHOICE.update(brain)
@@ -402,6 +405,14 @@ class Model:
         self.http = httpx.Client(http2=True, headers=self.http.headers, timeout=httpx.Timeout(180, connect=10))
         return self.http
 
+    def twin(self) -> Model:
+        """The same model once more, for thinking beside a task: a connection, a clock and a stop of its own."""
+        other = copy.copy(self)
+        other.timing, other.thinking = Timing(), False
+        other.tick, other.sleep = (lambda: None), time.sleep
+        other.apart()
+        return other
+
     def _switches(self, p: Provider, effort: str) -> dict:
         """How this provider wants to hear the thinking effort. Without one: thinking off, where that is possible."""
         if not effort:
@@ -440,10 +451,11 @@ class Model:
         SETTINGS.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
     def stream(self, system: str, text: str, image: str = "", max_tokens: int = 1200, tries: int = 4,
-               earlier: list[tuple[str, str]] = (), think: bool = True, deep: bool = False) -> Iterator[str]:
+               earlier: list[tuple[str, str]] = (), think: bool = True, deep: bool | float = False) -> Iterator[str]:
         """Yield the reply as it is written. Closing the generator stops the request. `earlier`: older pictures, each with a few words.
         Without `think` it answers at once, where the model can do that, whatever effort was chosen. `deep`: this once it thinks, also when
-        thinking is off."""
+        thinking is off. A number is how many seconds that may take: without a word by then, it is asked again and answers at once."""
+        longest = None if deep is True or not deep else time.perf_counter() + deep
         quick, room, extra = bool(self.quick) and not think and not deep, 0, {}
         if deep and self.effort in ("", "none") and "low" in (["low"] if self.levels is None else self.levels):
             extra, room = {k: v for k, v in self._switches(PROVIDERS[self.provider], "low").items() if k in ("reasoning", "reasoning_effort", "thinking")}, 2 * ROOM["low"]
@@ -468,7 +480,10 @@ class Model:
                     piece, problem = got.get(timeout=0.02)
                 except queue.Empty:
                     self.tick()
+                    if longest and time.perf_counter() > longest:
+                        break
                     continue
+                longest = None
                 if problem:
                     raise problem
                 if piece is None:
@@ -477,6 +492,7 @@ class Model:
         finally:
             over.set()
             self.thinking = False
+        yield from self.stream(system, text, image, max_tokens, tries, earlier, think=False)
 
     def _read(self, over, text, image, earlier, system, max_tokens, tries, quick, room, extra) -> Iterator[str]:
         """The request itself. Once `over` is set nobody wants the reply any more: it is dropped, and not asked for again."""

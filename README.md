@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/Windows-0078D4" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-new-000000?logo=apple&logoColor=white" alt="macOS, new">
   <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white" alt="Python 3.13">
-  <img src="https://img.shields.io/badge/unit_tests-1040%2F1040-2ea44f" alt="1040 of 1040 unit tests pass">
+  <img src="https://img.shields.io/badge/unit_tests-1697%2F1697-2ea44f" alt="1697 of 1697 unit tests pass">
   <img src="https://img.shields.io/badge/OpenDive_tasks-56%2F56-2ea44f" alt="56 of 56 OpenDive tasks in the latest run">
 </p>
 
@@ -67,7 +67,7 @@ python -m venv .venv
 copy .env.example .env
 ```
 
-1. Put one key in `.env`. DeepSeek or OpenRouter is the cheapest start. Voice works without a key: a small free model then writes down your speech on your PC (32 MB, downloaded once). A transcription service, chosen by right-clicking the bar, hears names and accents better.
+1. Put one key in `.env`. DeepSeek or OpenRouter is the cheapest start. Voice works without a key: a small free model then writes down your speech on your PC (36 MB, downloaded once). A transcription service, chosen by right-clicking the bar, hears names and accents better.
 2. Check everything: `.venv\Scripts\python -m zerodive doctor`
 3. Only for a model set in `.env`: `.venv\Scripts\python -m zerodive calibrate`. Models chosen in the window are checked by themselves.
 4. Double-click `ZeroDive.exe`. Keep it in this folder; for the desktop or taskbar, make a shortcut to it or pin it. It shows up as ZeroDive in Task Manager. `launcher\build.cmd` builds it again from [its source](launcher/ZeroDive.cs).
@@ -194,11 +194,11 @@ A run cost about $0.02. We used pages of this kind to find and fix mistakes, as 
 
 ### Other test results
 
-We measured the desktop tasks below on one Windows PC on 24 December 2026 and reran the unit tests on 26 December. The [Mac test runs](https://github.com/ZeroTheGOAT/zero-dive/actions/workflows/mac.yml) cover installation, real apps, keyboard shortcuts and the ZeroDive bar on Apple silicon and Intel.
+We measured the desktop tasks below on one Windows PC on 24 December 2026 and reran the unit tests on 31 December. The [Mac test runs](https://github.com/ZeroTheGOAT/zero-dive/actions/workflows/mac.yml) cover installation, real apps, keyboard shortcuts and the ZeroDive bar on Apple silicon and Intel.
 
 | Test | Result |
 |---|---|
-| Unit tests on Windows | 1040/1040, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py) |
+| Unit tests on Windows | 1697/1697, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py) |
 | Earlier runs on [OpenDive](https://github.com/elreco/opendive)'s desktop tasks | 55/56, then 56/56 with a median of 4.8 s |
 | [Opensky](https://github.com/saadkamal/opensky/blob/main/docs/desktop-benchmarks.md)'s 23 everyday tasks, real model | 17/22, then after fixes 20/23 and 19/23 |
 | Clicking 100 web buttons by name | 100/100 |
@@ -214,7 +214,7 @@ The OpenDive and Opensky tasks were also used to find and fix mistakes in ZeroDi
 
 ZeroDive checks for changes on your computer. By default, it asks the operating system what's on screen first.
 
-When ZeroDive needs a screenshot, it prepares a smaller copy for chat history in the background while the model works. For tasks with frequent visual changes, set `ZERODIVE_ADAPTIVE_FPS=1` in `.env` and restart ZeroDive. In this experimental mode the model chooses one desktop command per observation. It sees a fresh frame after input, even when the app looks unchanged. Extra model calls can increase latency and cost. [How adaptive vision works](docs/vision-latency.md).
+When ZeroDive needs a screenshot, it prepares a smaller copy for chat history in the background while the model works. For tasks with frequent visual changes, set `ZERODIVE_ADAPTIVE_FPS=1` in `.env` and restart ZeroDive. In this experimental mode the model chooses one desktop command per observation, except for known steps such as the keys of a calculator or the fields of a form, which run in one go while their controls stay where they are. It sees a fresh frame after input, even when the app looks unchanged. Extra model calls can increase latency and cost. [How adaptive vision works](docs/vision-latency.md).
 
 Set `ZERODIVE_IDLE_FPS=1` in `.env` to sample the foreground window locally while ZeroDive is open, including between requests. It targets 3 FPS and keeps the latest thumbnail in memory and checks for changes. It sends no idle frames to the model. Visual questions use a fresh screenshot. Closing ZeroDive stops sampling. This option requires a vision model and respects `ZERODIVE_VISION=never`.
 
@@ -238,7 +238,7 @@ Set `ZERODIVE_IDLE_FPS=1` in `.env` to sample the foreground window locally whil
 - ZeroDive supports Windows and macOS. The Windows benchmarks used a single display. Multi-monitor setups are unverified.
 - It reacts quickly only to what it has a built-in skill for, such as catching coloured shapes. For everything else that moves, each look and decision takes 1 to 2 seconds. Aim trainers (Aim Lab, KovaaK's) have a local player for shooting and tracking coloured targets, on Windows only. It played eight trainings in Aim Lab itself, failed Lightningtrack (no hits) and is untested in KovaaK's; it shoots every target it sees, so trainings about sounds, memory or sparing some targets are not covered. It refuses every other first-person game. Rhythm games with closing rings (osu!) or falling notes (osu!mania, piano tiles) use a local player. Direct play requests on recognized web osu! standard tabs can start it before the first model reply. Ring detection was tested in [a practice game](bench/rhythm_game.py) and on recorded gameplay. Slow capture and short lead-ins can still cause misses. osu!catch and osu!taiko are unsupported. Play offline and signed out, because osu! bans bots.
 - Voice is English only, and has not been tested with real people, accents or a noisy room.
-- On Windows, it cannot control programs running as administrator. On macOS, it needs [Accessibility and Screen Recording permissions](docs/mac.md#2-allow-it-to-help-you).
+- On Windows, it can open, close and minimize programs that run as administrator, but not click or type inside them. On macOS, it needs [Accessibility and Screen Recording permissions](docs/mac.md#2-allow-it-to-help-you).
 
 [More limits](docs/safety.md#limits)
 

@@ -370,10 +370,20 @@ def test_a_page_opens_in_the_browser_of_a_moment_ago(browsers):
     assert ("started", "C:/brave.exe") not in state.did
 
 
-def test_without_a_browser_in_use_the_usual_one_opens(browsers):
+@pytest.mark.skipif(runner_module.MAC, reason="a Mac starts it by its name")
+def test_without_a_browser_in_use_the_usual_one_is_opened_with_the_mouse(browsers):
     r, state = browsers
-    state.front = 2
-    assert r._open_url("https://example.com/5").status == "ok" and state.did == [("started", "C:/brave.exe")]
+    state.front, opened = 2, []
+    brave = SimpleNamespace(hwnd=1, title="New Tab - Brave", exe="brave.exe", rect=(0, 0, 1000, 800), cls="Chrome")
+    r.apps = SimpleNamespace(exact=lambda name, wait=0: name)
+
+    def do_open(a):
+        opened.append(a.text)
+        state.windows, state.front = [brave], 1
+        return runner_module.Result("ok", "in front")
+    r.do_open = do_open
+    assert r._open_url("https://example.com/5").status == "ok" and opened == ["Brave"]
+    assert "https://example.com/5" in state.did and ("started", "C:/brave.exe") not in state.did
 
 
 def test_a_browser_window_without_tabs_is_left_alone(browsers):

@@ -523,8 +523,104 @@ def test_without_a_key_this_pc_writes_down_speech(monkeypatch):
     assert isinstance(voice.services()["careful"], voice.Careful) and models.ears() == "openrouter:a/b"
     models.EARS["model"] = models.PC_EARS                                          # chosen in the window, although there is a key
     found = voice.services()
-    assert isinstance(found["careful"], voice.OnPC) and not found["live"] and not found["backup"]
-    assert models.speech_title(models.ears()) == "Moonshine Tiny"
+    assert isinstance(found["careful"], voice.OnPC) and found["live"].pc is found["careful"] and not found["backup"]
+    assert models.speech_title(models.ears()) == "TinyASR"
+
+
+def test_a_saved_choice_of_this_pc_gets_the_new_model(monkeypatch, tmp_path):
+    monkeypatch.setattr(models, "EARS", {})
+    monkeypatch.setattr(models, "CHOICE", {})
+    saved = tmp_path / "window.json"
+    saved.write_text('{"ears": {"model": "pc:moonshine-tiny", "title": "Moonshine Tiny"}}')
+    models.load_choice(saved)
+    assert models.EARS == {"model": models.PC_EARS, "title": "TinyASR"} and models.can_hear(models.ears())
+
+
+def test_this_pc_starts_afresh_after_a_crash(monkeypatch):
+    from zerodive import voice
+    ear, loads = voice.OnPC(), []
+
+    def load():
+        if not ear._net:
+            loads.append(1)
+            ear._net = 1
+    answers = iter([RuntimeError("trap"), "Go back."])
+
+    def read(sound):
+        if isinstance(x := next(answers), Exception):
+            raise x
+        return x
+    monkeypatch.setattr(ear, "_load", load)
+    monkeypatch.setattr(ear, "_read", read)
+    assert ear(np.zeros(1600, "float32")) is None and "trap" in ear.problem
+    assert ear(np.zeros(1600, "float32")) == "Go back." and not ear.problem and len(loads) == 2
+
+
+class StreamPC:
+    """Stands in for the model: every push hears the next prepared events."""
+    model, problem, _net = "pc", "", 1
+
+    def __init__(self, *pushes, end=()):
+        self.pushes, self.end, self._one, self.freed, self.sessions = list(pushes), list(end), threading.Lock(), 0, 0
+        self._do = self.do
+
+    def do(self, name, *_):
+        self.freed += name == "session_free"
+
+    def _load(self):
+        self._net = 1
+
+    def session(self):
+        self.sessions += 1
+        return self.sessions
+
+    def push(self, session, sound):
+        x = self.pushes.pop(0) if self.pushes else []
+        if isinstance(x, Exception):
+            raise x
+        return x
+
+    def finish(self, session):
+        return self.end.pop(0) if self.end else []
+
+
+def said(kind, *words):
+    return {"type": kind, "words" if kind == "commit" else "open": [{"text": w} for w in words]}
+
+
+def test_words_from_this_pc_grow_while_they_are_spoken():
+    from zerodive.voice import LiveOnPC
+    pc = StreamPC([said("partial", "Open")], [], [said("commit", "Open"), said("partial", "brave"), {"type": "eou", "p": 0.1}],
+                  end=[[said("commit", "Brave", "and...")], [said("commit", "scroll", "down.")]])
+    live, seen = LiveOnPC(pc), []
+    live.changed = lambda line, text, final: seen.append((text, final))
+    line = live.begin()
+    for _ in range(3):
+        live.feed(line, [LOUD(0.32)])
+    live.pause(line)
+    live.feed(line, [LOUD(0.1)])              # speaking on after the pause
+    live.pause(line)
+    assert live.result(line) == "Open Brave and scroll down."
+    assert seen == [("Open", False), ("Open brave", False), ("Open Brave and", True), ("Open Brave and scroll down.", True)]
+    live.pause(live.begin())
+    time.sleep(0.05)
+    assert pc.sessions == pc.freed == 2
+    live.retire()
+
+
+def test_a_crash_while_listening_loses_no_sentence():
+    from zerodive.voice import LiveOnPC
+    pc = StreamPC(RuntimeError("trap"), [said("partial", "Stop")])
+    live = LiveOnPC(pc)
+    line = live.begin()
+    live.feed(line, [LOUD(0.3)])
+    live.pause(line)
+    assert live.result(line, 1) is None and "trap" in pc.problem and not pc._net        # the exact words come from the whole sound
+    line = live.begin()
+    live.feed(line, [LOUD(0.3)])
+    live.pause(line)
+    assert live.result(line, 1) == "Stop"
+    live.retire()
 
 
 def test_a_damaged_speech_model_is_not_used(monkeypatch, tmp_path):

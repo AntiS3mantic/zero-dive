@@ -549,6 +549,8 @@ class Reflex:
         self._last_click = None
         scene = self.eyes.scene()
         if not trainer(scene.window):
+            if benchmark := self._benchmark(scene):
+                return benchmark
             return Result("fail", "aim is only for an aim trainer such as Aim Lab, and none is in front")
         if time.perf_counter() - self.aimed < 4 and not desktop.pointer_hidden():
             return Result("weak", "the training was already played just now, and it is over", look=True)
@@ -798,6 +800,11 @@ class Reflex:
         scene = self.eyes.scene()
         if not scene.window:
             return Result("fail", "no window is in front")
+        if benchmark := self._benchmark(scene):
+            return benchmark
+        if webosu.installed(scene) or webosu.active(scene):      # it has a player of its own, so nothing needs to be learned
+            self.seen = scene
+            return self.do_rhythm(Action("rhythm", words=("rings", "z", "x"), raw="rhythm rings z x"))
         area = self._page(scene)
         with self.hands.playing((area[0] + area[2]) // 2, (area[1] + area[3]) // 2) as quick:
             try:
@@ -1009,6 +1016,15 @@ class Reflex:
         return played, self.over
 
     # --- watching and reading -----------------------------------------------------------------
+    def _benchmark(self, scene: Scene) -> Result | None:
+        """A test that has a player of its own needs no learning. None: another game is in front."""
+        from .benchmark import page
+        kind = "" if MAC else page(scene)
+        if not kind:
+            return None
+        self.seen = scene
+        return self.do_benchmark(Action("benchmark", text=kind, raw=f"play benchmark {kind}"))
+
     def do_benchmark(self, action: Action) -> Result:
         from .benchmark import TestRun
         return TestRun(self, action.text).play()

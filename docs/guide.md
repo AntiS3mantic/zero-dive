@@ -2,9 +2,9 @@
 
 To install it, see the [README](../README.md#quick-start).
 
-A small bar opens at the top of the screen with the microphone on. Drag it anywhere; a stop button and the X appear when the mouse is on it. Stop ends the task, the talking and any question, and the bar stays open; the X closes ZeroDive. Say what you want, for example:
+A small bar opens at the top of the screen with the microphone on. Drag it anywhere; a stop button and the X appear when the mouse is on it. Stop ends the task, the talking and any question, and turns the microphone off: ZeroDive hears nothing until you click the microphone. The bar stays open; the X closes ZeroDive. Say what you want, for example:
 
-- "Open calculator." "What is 47 times 12?"
+- "Open calculator." "What is 47 times 12?" On Windows it opens an app as you would: it clicks Search on the taskbar, types the name and clicks the app.
 - "Which button gives me the square root?" It circles the button by hand, with an arrow and a label, and does not press it. The drawing goes away when you click the button, press Esc, ask for something else, or after 2 minutes.
 - "Draw a circle around the dog", "make it blue and thicker", "underline that title", "draw an arrow from this to that", "write hello on the screen", "clear the drawings". It can point at things that are only part of a picture.
 - "Okay, press it for me." It remembers the whole chat, every request and step and the text it has read or seen on the screen (about 450,000 tokens; when that is full it compacts the oldest text to a summary by itself, and still looks up single lines of it on your PC), until you say "new chat" (or right-click the bar) or close it.
@@ -15,6 +15,7 @@ A small bar opens at the top of the screen with the microphone on. Drag it anywh
 - "Scroll to Refunds", "go to the bottom", "back to the top". It scrolls there in one go and stops when the words are in view, also in a list at the side of the window. For words that are only in a picture it scrolls step by step and looks.
 - "Minimize this", "close Notepad", "close this tab". It clicks the window's own button with the mouse, and asks Windows directly only when that does not work.
 - "Stop."
+- "Close yourself", "quit ZeroDive". It closes itself at once, also in the middle of a task. At the end of a request ("close Notepad and then yourself") it finishes the rest first.
 
 The speaker button turns its spoken answers off or on, and ZeroDive remembers that. You can also say "mute yourself" or "unmute yourself": it does so without a word, and a running task goes on. The speaker, mic, stop and close buttons also work while a task is running. So does right-clicking the bar for the settings: the task waits until you close them, and Esc then closes the settings without stopping it. The typing bar grows with a longer text. You can also click it and type while a task runs: the task pauses until you press Enter, press Esc or go to another window. Subtitles appear only when you ask something, or when a command fails or needs your OK. To turn them off, right-click the bar and untick "Subtitles when I ask something"; "Show the chat" in the same menu has everything that was said. `Ctrl+Alt+G` turns the microphone on and off. It also turns itself off after 3 quiet minutes; to change that, right-click the bar and choose "Turn the mic off when quiet": 3, 5, 10 or 30 minutes, or Never. You can type instead. One task without the window: `.venv\Scripts\python -m zerodive "open calculator"`. Choose a model with `-m openrouter:openai/gpt-6-luna`.
 
@@ -27,7 +28,7 @@ The speaker button turns its spoken answers off or on, and ZeroDive remembers th
 - The microphone is off until you press `Ctrl+Alt+G`, because it would also hear your screen reader. Headphones help while it is on.
 - ZeroDive speaks its answers itself. With its voice turned off, your screen reader gets them, but it may read them only while the typing bar or the settings are in front.
 
-For nothing to leave your PC, choose Ollama or LM Studio as the provider and leave the transcription on This PC.
+For nothing to leave your PC, choose Ollama or LM Studio as the provider and leave the transcription on This PC. If ZeroDive says that the model has no room for the request, set the context length to 8192 or more in Ollama or LM Studio.
 
 **When it asks for permission:** say yes or no, or what you want instead. "Don't reset, continue" refuses the reset, and the task goes on with your words. Only a clear yes is taken as a yes.
 
@@ -39,11 +40,13 @@ Right-click the bar and choose a provider, model and thinking effort. If the pro
 
 **Changing speech recognition**
 
-Right-click the bar and choose a transcription provider and model. The choices include OpenRouter, Mistral, OpenAI, Groq and This PC. This PC is free, works in English and sometimes mishears names. ZeroDive tests a new provider with a second of near silence before switching. Only the selected service receives audio. Most providers return text when you finish speaking. Inworld’s live model shows words while you speak.
+Right-click the bar and choose a transcription provider and model. The choices include OpenRouter, Mistral, OpenAI, Groq and This PC. This PC is free, works in English and sometimes mishears names. ZeroDive tests a new provider with a second of near silence before switching. Only the selected service receives audio. Most providers return text when you finish speaking. Inworld’s live model and This PC show words while you speak.
 
 **Speaking in real time**
 
-ZeroDive starts each step when you go on to the next one or pause, so you can keep talking: "close Brave, and open ChatGPT, and scroll down". With subtitles on, you can see draft words as you speak. For providers that return a transcript after a pause, a small English model on this PC (32 MB, downloaded once) supplies the live drafts. Your chosen transcription provider still supplies the final words.
+**Typing while you speak:** click where the text should go and say "keep typing as I speak" (or "type what I say", "start dictation"), then go on talking. Your words appear at the cursor while you say them, and small mistakes are put right when a sentence is over. Everything you say is text until you say "stop typing", press Esc or click stop. With a transcription provider that is not live, each sentence appears when it is finished. A request such as "type a thank-you note to Anna" still goes to the model, once you have finished saying it.
+
+ZeroDive starts each step when you go on to the next one or pause, so you can keep talking: "close Brave, and open ChatGPT, and scroll down". With subtitles on, you can see draft words as you speak. This needs a live model: Inworld’s, or This PC, a small English model (36 MB, downloaded once) that writes along about every third of a second and reads the whole sentence once more when you finish.
 
 For any request, ZeroDive can start preparing a response once it recognizes a stable phrase. While idle, it can carry out one clear opening step locally. Try “Open Brave and search for Wikipedia”, “Scroll down and read the next paragraph” or “Move the mouse to the top right and tell me what’s there”. The rest of the request can follow without a pause. Speech recognition can make mistakes. Press Esc to stop.
 
@@ -60,6 +63,10 @@ Model-generated commands wait for the final transcript. If you change your wordi
 
 **When something takes its time** (an upload, an installation, a countdown before a button works), it works out how long that will take, shows it in the bar, looks again then and goes on. You can use other windows meanwhile. When it is over, ZeroDive waits until you let go, returns to its own window and looks at it afresh. It gives up and looks when nothing has moved for some minutes, and after half an hour.
 
+**To copy a part of a text:** say "copy the session ID", "copy the second sentence" or "copy everything from Dear Ana to the signature". ZeroDive drags the mouse from the first letter to the last one, checks that exactly this is selected, copies it and checks what was copied. This also works across lines and for text longer than the window. A program that does not tell Windows where its letters are gets a triple click or a drag over the whole line instead. On a Mac it always works that second way.
+
+**To act in the right moment:** say "click Join as soon as it opens" or "when the price drops below 40, open the order page". ZeroDive prepares what it can, watches the screen without asking the AI each time, and clicks the moment the words or the number appear. For something only visible in a picture or video, the AI has to look, which takes a second or two.
+
 **To take something back:** say "undo that". It takes back every step of your last request: text it typed, boxes it ticked, windows it opened, closed, minimized or maximized. Say it again for the request before. Only things that are still as ZeroDive left them are changed. For other steps, such as a click on a button, the model uses the program's own undo. What was sent, paid or deleted for good cannot come back, and it tells you so. A closed program opens again, but what was not saved in it is gone.
 
 **When something comes up by itself** (an error, a question, an offer), ZeroDive notices it before its next step, stops there, reads it and deals with it, or asks you. It watches on this computer; only when something came up is the model asked again, with what the new window says. Notifications in the corner of the screen do not interrupt it, and it does not watch while no task is running.
@@ -71,6 +78,8 @@ Press Esc or say "stop" to cancel. While ZeroDive works, you can say "wrong", "b
 For guidance, ask "Where is Save?" To move the pointer without clicking, say "Just hover over Save". For exact typing, try `Type exactly "Hello  there!"`. ZeroDive checks these common English patterns before sending input. Recognition and screen labels can be imperfect. Use Esc if it misunderstands.
 
 **On the side, without stopping:** "keep playing, and write on the screen how you do it", "keep going and show me a list of easy dinners" or a question that needs no look at the screen. The task goes on while ZeroDive writes or answers, after 1 to 2 seconds. This works in every task, not only in games. Anything that needs the mouse, the keyboard or a look at the screen still interrupts, because there is only one mouse. So does a complaint.
+
+**When it gets nowhere:** ZeroDive notices when the same step keeps leading back to the same screen. It then tries another way, and if that does not help either it stops and says so. Steps you asked for many times ("click it 20 times") are not affected.
 
 **When you take the mouse:** ZeroDive lets go at once and waits; the bar says "Paused, the mouse is yours". It goes on when the mouse has been still for 2 seconds, or 4 seconds after a click or a key of yours. If you clicked or typed, it looks at the screen again before it does anything. A tiny bump does not count. It cannot notice you during the few milliseconds of its own click, during a drag (under a second), or your keys while it is typing itself. (OpenAI [says](https://help.openai.com/articles/20001745) Skydive pauses too and may take the pointer again when you stop; it gives no time.)
 

@@ -722,3 +722,16 @@ def desktop_shortcuts() -> dict[str, str]:
 
 def desktop_folder() -> str:
     return os.path.expanduser("~/Desktop")
+
+
+def copies() -> int:
+    """A number that grows each time something is copied."""
+    return AppKit.NSPasteboard.generalPasteboard().changeCount()
+
+
+def copied() -> str:
+    """The text that was copied last. Empty for a picture or a file, and for what a password manager has marked as secret."""
+    board = AppKit.NSPasteboard.generalPasteboard()
+    if "org.nspasteboard.ConcealedType" in (board.types() or ()):
+        return ""
+    return str(board.stringForType_(AppKit.NSPasteboardTypeString) or "")

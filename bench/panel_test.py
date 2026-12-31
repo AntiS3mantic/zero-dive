@@ -220,7 +220,7 @@ def main() -> int:
             check("this PC can do it without a key", {"This PC", "No key needed"} <= set(words()), words())
             click("p-pc")          # downloads the model when it is not here yet
             check("and is used once it is ready", wait(lambda: app.hearing() == models.PC_EARS and not panel.trying, 60)
-                  and app.ear.careful.provider == "pc" and {"This PC", "Moonshine Tiny"} <= set(words()), words())
+                  and app.ear.careful.provider == "pc" and {"This PC", "TinyASR"} <= set(words()), words())
             picture("12-this-pc")
             time.sleep(0.3)
             check("Heart is the voice", "Heart" in words(), words())

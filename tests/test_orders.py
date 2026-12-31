@@ -114,7 +114,7 @@ def test_a_browser_that_is_open_comes_forward_with_its_tabs(monkeypatch, task, s
     for name, what in (("activate", lambda *a: True), ("title", lambda h: BRAVE.title), ("windows", lambda *a, **k: [BRAVE]), ("foreground", lambda: 1),
                        ("is_settings_page", lambda s: False), ("is_path", lambda s: False), ("open_app", start)):
         monkeypatch.setattr(runner.desktop, name, what)
-    r = SimpleNamespace(task=task, apps=SimpleNamespace(find=lambda n: ("Brave", "id")), window_of=lambda n: BRAVE)
+    r = SimpleNamespace(task=task, apps=SimpleNamespace(find=lambda n: ("Brave", "id")), window_of=lambda n: BRAVE, _pick_in_search=start)
     if started:
         with pytest.raises(OSError):
             Runner.do_open(r, parse('open "Brave"'))

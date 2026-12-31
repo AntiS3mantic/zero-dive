@@ -93,3 +93,11 @@ def test_a_short_form_is_saved_at_once(make):  # noqa: F811
     a = make('type "Button 1" "a"\nclick "Save"\nexpect "x"\ndone "Saved."\n')
     a.runner.form = lambda: pytest.fail("not needed for one field")
     assert a.run("name it a and save").calls == 1
+
+
+@pytest.mark.parametrize("link, words", [([], "scroll until all of it can be seen"), ([(210, 105, 290, 125)], 'instead: link "Order 7"')])
+def test_a_click_on_a_cell_that_does_nothing_tells_what_to_click(play, quiet, monkeypatch, link, words):  # noqa: F811
+    cell = control(1, "cell", "Order 7 row", (200, 100, 300, 130))
+    r = play(blank, [cell, *(control(2, "link", "Order 7", rect) for rect in link)])
+    monkeypatch.setattr(r, "_react", lambda *a, **k: (a[2](), Result("weak", "nothing much"))[1])
+    assert words in r.do_click(parse('click "Order 7 row"')).note

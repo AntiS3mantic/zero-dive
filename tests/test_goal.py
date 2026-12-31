@@ -77,7 +77,7 @@ class FakeModel:
     def __init__(self, *replies):
         self.replies, self.asked, self.timing, self.thought = list(replies), [], Timing(), []
 
-    def stream(self, system, text, image="", max_tokens=1200, tries=4, earlier=(), think=True):
+    def stream(self, system, text, image="", max_tokens=1200, tries=4, earlier=(), think=True, deep=False):
         self.thought.append(think)
         self.asked.append((text, bool(image), list(earlier)))
         yield self.replies.pop(0)

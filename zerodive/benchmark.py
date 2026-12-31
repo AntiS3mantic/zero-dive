@@ -28,12 +28,23 @@ def page(scene):
 def requested(task, kind):
     words = " ".join(re.sub(r"[^a-z0-9']+", " ", task.lower()).split())
     title = next(k for k, v in PAGES.items() if v == kind).lower().split(" - ")[0].removesuffix(" test")
+    named = rf"(?:human benchmark )?{title}(?: test| game| thing)?"
     return bool(re.fullmatch(
-        r"(?:(?:yo|hey|ok|okay|yeah) )?(?:now )?(?:i (?:wanna|want to) test it out (?:so )?)?"
-        r"(?:please )?(?:(?:can|could|would) you |i want you to )?(?:please )?"
-        r"(?:(?:restart|try again) and )?(?:play|do|take|restart) (?:this |the )?"
-        rf"(?:game|test|(?:human benchmark )?{title}(?: test| game| thing)?|this|it)"
-        r"(?: please)?(?: restarted| restart it)?(?: as fast as possible| fast)?(?: please)?", words))
+        rf"(?:(?:yo|hey|ok|okay|yeah|yes|uh|um|oh|so|well|now|please) )*(?:i (?:wanna|want to) test it out (?:so )?)?(?:{named} )?"
+        r"(?:(?:uh|um|please|(?:can|could|would) you|i want you to) )*"
+        rf"(?:(?:restart|try again) and )?(?:(?:play|do|take|restart) (?:this |the )?(?:game|test|{named}|this|it)|play)"
+        r"(?: (?:please|now|again|properly|well|fast|quickly|for me|restarted|restart it|as fast as possible))*", words))
+
+
+def hint(scene):
+    """For the model, which judges words that `requested` does not know: what is on the screen, and that this PC can play it."""
+    kind = page(scene)
+    if not kind:
+        return ""
+    name = next(k for k, v in PAGES.items() if v == kind).split(" - ")[0]
+    return (f"The game on the screen is the {name} of Human Benchmark, and this PC can play all of it by itself. When the user wants a game played and names no other one, "
+            "they mean this one: write play, alone, without a click on its start button and without a question. Their words may be misheard: "
+            '"places", "laser game" or "plays his game" was most likely "play this game". When they want something else, do that instead.')
 
 
 class TestRun:
@@ -97,8 +108,9 @@ class TestRun:
     def play(self):
         self.runner._ready()
         self.runner.watch.typing_in = self.window.hwnd
-        fresh = any(c.role == "button" and c.name in ("Start", "Start Test") for c in self.runner.seen.controls)
-        if not fresh and re.search(r"\b(?:restart(?:ed)?|try again)\b", self.runner.task, re.I):
+        buttons = {c.name.lower() for c in self.runner.seen.controls if c.role == "button"}
+        fresh, over = bool(buttons & {"start", "start test"}), bool(buttons & {"save score", "try again"})
+        if not fresh and (over or re.search(r"\b(?:restart(?:ed)?|try again)\b", self.runner.task, re.I)):
             self.check()
             self.hands.press("ctrl+r")
             self.sleep(.65)
@@ -116,11 +128,16 @@ class TestRun:
             self.runner.seen = scene
             self.region = self.runner._page(scene)
             self.check()
-        if self.kind in ("sequence", "memory", "number", "verbal", "chimp"):
+            fresh = True
+        if self.kind in ("sequence", "memory", "number", "verbal") and not fresh:
+            raise Miss("This test is already running, and I can only play it from its start. Say \"restart and play it\" to begin again.")
+        if self.kind in ("sequence", "memory", "number", "verbal") or self.kind == "chimp" and fresh:
             self.button("Start Test" if self.kind == "chimp" else "Start")
         if self.kind == "memory":
             self.wait(lambda cs: any(c.name == "Lives" for c in cs), "the board")
             return visual_memory.play(self.runner, LIMITS["memory"])
+        if self.kind == "chimp" and not fresh:
+            return Result("ok", self.chimp(self.board()), proves=True)
         return Result("ok", getattr(self, self.kind)(), proves=True)
 
     def sequence(self):
@@ -181,18 +198,34 @@ class TestRun:
         self.wait(word, f"score {score}")
         return f"Verbal Memory score {score}."
 
-    def chimp(self):
-        for count in range(4, 4 + LIMITS["chimp"]):
+    @staticmethod
+    def squares(cs):
+        """The numbered squares, when all from 1 on are there."""
+        points = {int(c.name): c.center for c in cs if c.name.isdecimal() and c.rect[3]-c.rect[1] > 25}
+        return points if len(points) >= 4 and sorted(points) == list(range(1, len(points)+1)) else None
+
+    def board(self):
+        """How many squares there are in a test that has already begun."""
+        self.wait(lambda cs: self.squares(cs) or any(c.name == "Continue" for c in cs), "numbered squares")
+        if any(c.role == "button" and c.name == "Continue" for c in self.read()):
+            self.button("Continue")
+        self.wait(self.squares, "numbered squares")
+        self.sleep(.1)                   # all of them have come by then
+        return len(self.wait(self.squares, "numbered squares"))
+
+    def chimp(self, first=4):
+        last = max(first, 3 + LIMITS["chimp"])
+        for count in range(first, last + 1):
             def positions(cs):
-                points = {int(c.name): c.center for c in cs if c.name.isdecimal() and c.rect[3]-c.rect[1] > 25}
-                return points if sorted(points) == list(range(1, count+1)) else None
+                points = self.squares(cs)
+                return points if points and len(points) == count else None
             points = self.wait(positions, "numbered squares")
             for i in range(1, count+1):
                 self.click(points[i])
                 self.sleep(.065)
             self.wait(lambda cs: any(c.name == str(count+1) for c in cs) and any(c.name == "Continue" for c in cs),
                       f"progress after {count} squares")
-            if count < 3 + LIMITS["chimp"]:
+            if count < last:
                 self.button("Continue")
         return f"Cleared {count} squares."
 
@@ -227,16 +260,24 @@ class TestRun:
 
     def aim(self):
         import cv2
-        for n in range(31):
+
+        def remaining(cs):
+            return next((int(v.name) for c, v in zip(cs, cs[1:]) if c.name == "Remaining" and v.name.isdecimal()), None)
+        left = remaining(self.read())            # None: the first target only starts it. A number: it has already begun
+        missed = 0
+        while left != 0:
+            n = 0 if left is None else 31 - left
             end = time.monotonic() + 2
             while time.monotonic() < end:
-                mask = cv2.inRange(self.frame(), (220,220,220), (255,255,255))
-                contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
-                circles = []
-                for contour in contours:
-                    x,y,w,h = cv2.boundingRect(contour)
-                    if w >= 40 and abs(w-h) <= 3 and .73 < cv2.contourArea(contour)/(w*h) < .81:
-                        circles.append((x+w//2,y+h//2))
+                img = self.frame()
+                for least in ((220,220,220), (95,165,215)):      # its white ring; that is thin and can have gaps, so also its light filling
+                    circles = []
+                    for contour in cv2.findContours(cv2.inRange(img, least, (255,255,255)), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+                        x,y,w,h = cv2.boundingRect(contour)
+                        if w >= 40 and abs(w-h) <= 3 and .73 < cv2.contourArea(contour)/(w*h) < .81:
+                            circles.append((x+w//2,y+h//2))
+                    if circles:
+                        break
                 if len(circles) == 1:
                     self.click(self.absolute(circles[0]))
                     self.sleep(.12)
@@ -244,9 +285,18 @@ class TestRun:
                 self.sleep(.012)
             else:
                 raise Miss(f"Couldn't verify target {n+1}.")
-            if n < 30:
-                self.wait(lambda cs: any(c.name == "Remaining" and v.name == str(30-n)
-                                         for c,v in zip(cs, cs[1:])), f"target {n+1} registered", 1)
+            if left == 1:
+                break
+            want = 30 if left is None else left - 1
+            try:
+                self.wait(lambda cs: remaining(cs) == want, f"target {n+1} registered", 1)
+            except Miss:
+                now = remaining(self.read())
+                if missed >= 2 or now != left:
+                    raise
+                missed += 1                      # the click did not count and the target is still there
+                continue
+            left, missed = want, 0
         return self.score()
 
     def reactiontime(self):

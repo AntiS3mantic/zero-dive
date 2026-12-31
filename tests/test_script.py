@@ -115,6 +115,7 @@ def test_list_numbers_are_not_item_numbers():
     wrong, right = N(role="button", name="Target 011"), N(role="button", name="Target 017")
     scene = N(controls=[wrong, right])
     check = lambda task, control: Runner._mixed_up(N(task=task), scene, 17, control)
+    assert check("from 9 to 17", wrong) is None and check("under $17", wrong) is None and check("at 17:30", wrong) is None
     assert check("click target 17", wrong) is right
     assert check("click target 17", right) is None and check("click the first one", wrong) is None
 

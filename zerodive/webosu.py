@@ -19,6 +19,16 @@ def active(scene):
     return not documents or any(title_matches(c.name) for c in documents)
 
 
+def installed(scene):
+    """The osu! program itself is in front. It reports no controls, so only the picture tells a menu from a running song."""
+    return bool(scene.window) and (scene.window.exe or "").lower() == "osu!.exe"
+
+
+HINT = ("The game on the screen is osu!, and this PC plays its songs by itself. When the user wants it played, write rhythm rings z x (with other keys if they named some), never play. "
+        "If the picture shows a pause, a failed song or a menu, click what starts the song (Retry, Continue, or the song) and write rhythm rings z x right behind it, in the same reply. "
+        "Only when notes fall in columns, as in osu!mania, it is rhythm lanes with the key of every column.")
+
+
 def menu_visible(scene):
     """A visible menu needs a choice before any notes can appear."""
     return any(c.role in ("button", "menuitem") and c.enabled and

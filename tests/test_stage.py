@@ -156,14 +156,22 @@ def listed(*more, title="QuickGameBench - Brave"):
     return Scene(window, [Control(n + 1, *c) for n, c in enumerate([("document", "QuickGameBench", (0, 80, 1400, 1000)), *more])])
 
 
-def test_the_game_is_known_by_its_own_page_and_not_by_the_list():
+@pytest.fixture
+def learned(monkeypatch, tmp_path):
+    """Skills for two games."""
+    for name in ("balloon-guard", "star-corridor"):
+        (tmp_path / f"{name}.game.json").write_text("{}")
+    monkeypatch.setattr(st, "FOLDER", tmp_path)
+
+
+def test_the_game_is_known_by_its_own_page_and_not_by_the_list(learned):
     assert st.game_of(listed(FRAME)) == "Balloon Guard" and st.frame_of(listed(FRAME)).rect == FRAME[2]
     assert st.game_of(listed(("document", "Some New Game", FRAME[2]))) == "Some New Game"                   # learned under its own name
     assert st.game_of(listed(title="Balloon Guard - Brave")) == "Balloon Guard"
     assert st.game_of(listed(("header", "Balloon Guard", (1100, 150, 1300, 180)))) == "Balloon Guard"
 
 
-def test_a_list_of_games_is_no_game():
+def test_a_list_of_games_is_no_game(learned):
     names = [("text", n, (10, 200 + 40 * i, 200, 230 + 40 * i)) for i, n in enumerate(("Balloon Guard", "Star Corridor"))]
     assert st.game_of(listed(*names)) == "QuickGameBench"
     assert st.game_of(listed(("link", "Balloon Guard", (10, 200, 200, 230)))) == "QuickGameBench"

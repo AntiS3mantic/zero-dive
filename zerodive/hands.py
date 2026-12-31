@@ -293,7 +293,7 @@ class Hands:
         self._yield()
         x0, y0 = desktop.cursor()
         if seconds is None:
-            seconds = min(0.18, 0.06 + math.hypot(x - x0, y - y0) / 6000)
+            seconds = min(0.09, 0.03 + math.hypot(x - x0, y - y0) / 12000)
         start = time.perf_counter()
         if max(abs(x - x0), abs(y - y0)) > 40:
             while (part := (time.perf_counter() - start) / seconds) < 1:
@@ -337,6 +337,32 @@ class Hands:
                 keys.post(there, keys.button(button, False, x, y, i + 1))      # also when the user stops us now
             self._forget_buttons()       # these presses were ours
 
+    def shift_click(self, x: int, y: int) -> None:
+        """The selection now goes on to this place."""
+        shift = parse_combo("shift")[0]
+        with self._working_at((x, y)):
+            self.move(x, y)
+            self.sleep(0.012)
+            there = self._at(x, y)
+            self._own_key = time.perf_counter()
+            try:
+                self._send(there, keys.key(shift))
+                self._send(there, keys.button("left", True, x, y))
+                time.sleep(0.015)
+            finally:
+                keys.post(there, keys.button("left", False, x, y))
+                keys.post(there, keys.key(shift, up=True))
+                self._forget_buttons()
+
+    def click_twice_at_once(self, x: int, y: int) -> None:
+        """Both clicks in one piece, so that nothing the first one does can hold back the second."""
+        with self._working_at((x, y)):
+            self.move(x, y)
+            self.sleep(0.012)
+            once = keys.button("left", True, x, y, 1), keys.button("left", False, x, y, 1)
+            self._send(self._at(x, y), *once, *once)
+            self._forget_buttons()
+
     def keep_down(self, x: int, y: int, seconds: float) -> None:
         """Keep the button down for so long. Esc and "stop" let go of it at once."""
         with self._working_at((x, y)):
@@ -348,6 +374,19 @@ class Hands:
             finally:
                 keys.post(self._at(x, y), keys.button("left", False, x, y))
                 self._forget_buttons()
+
+    @contextlib.contextmanager
+    def holding(self, name: str):
+        """Keep this key down meanwhile."""
+        key = parse_combo(name)[0]
+        self.check()
+        self._own_key = time.perf_counter()
+        keys.post(keys.key(key))
+        try:
+            yield
+        finally:
+            keys.post(keys.key(key, up=True))
+            self._own_key = time.perf_counter()
 
     def drag(self, x1: int, y1: int, x2: int, y2: int, *through: tuple[int, int]) -> None:
         """From the first place to the second, by way of the places in `through`."""
@@ -424,6 +463,16 @@ class Hands:
         self.last_input_at = time.perf_counter()
         self.sent += 1
         return True
+
+    def erase(self, count: int) -> None:
+        """Take back so many characters before the cursor. At most a few at a time, in one piece."""
+        self._yield()
+        self._still_typing()
+        self.sent += 1
+        key = parse_combo("backspace")[0]
+        self._send(*[keys.key(key, up=up) for _ in range(count) for up in (False, True)])
+        self.last_input_at = time.perf_counter()
+        self.sleep(0.004)
 
     def type_keys(self, text: str) -> None:
         """Press the real keys one by one, for games, typing tests and pages that watch the keyboard itself."""

@@ -37,6 +37,28 @@ def different(before, now):
     return bool((np.add.reduceat(rows, np.arange(0, mask.shape[1], 8), axis=1) >= 9).any())
 
 
+def without(small, rect, places):
+    """The thumbnail with these places of the screen blanked."""
+    if not places:
+        return small
+    small = small.copy()
+    across, down = small.shape[1] / (rect[2] - rect[0]), small.shape[0] / (rect[3] - rect[1])
+    for l, t, r, b in places:
+        small[max(int((t - rect[1]) * down) - 1, 0):max(int((b - rect[1]) * down) + 2, 0), max(int((l - rect[0]) * across) - 1, 0):max(int((r - rect[0]) * across) + 2, 0)] = 0
+    return small
+
+
+def moving(before, now, rect):
+    """The place on the screen that changes between two looks right after each other, or None."""
+    if before.shape != now.shape:
+        return None
+    ys, xs = np.nonzero(np.abs(before - now).max(axis=2) > 24)
+    if len(xs) < 9:
+        return None
+    across, down = (rect[2] - rect[0]) / now.shape[1], (rect[3] - rect[1]) / now.shape[0]
+    return rect[0] + xs.min() * across, rect[1] + ys.min() * down, rect[0] + (xs.max() + 1) * across, rect[1] + (ys.max() + 1) * down
+
+
 class LocalFrame(NamedTuple):
     hwnd: int
     rect: tuple
@@ -191,20 +213,40 @@ class LiveVision:
         self.previous, self.window = small, window
         return True
 
-    def wait_for_change(self, hands, seconds):
-        """Watch locally until the observed window changes or a short poll expires."""
+    def wait_for_change(self, hands, seconds, clocks=(), same=lambda: True, tells=False):
+        """Watch locally until the observed window changes or a short poll expires. `clocks`: places where only the time passes. `same`: whether the list of controls still says the same; one word in small print hardly shows in the picture.
+        `tells`: the window has its words in that list. Then a video or an animation that goes on all the time is no event, but look again after 3 seconds."""
         frame = self.observer
         if not frame:
             hands.sleep(min(seconds, INTERVAL))
             return
         end = time.perf_counter() + seconds
-        while (left := end - time.perf_counter()) > 0:
+        lively = []                          # a list of its own: `clocks` may grow while `same` looks
+        while time.perf_counter() < end:
             hands.check()
             if getattr(hands, "meddled", False) or not frame.in_view():
                 return
             rgb, rect = frame.screen.crop(frame.rect, fresh=True)
-            if rect != frame.rect or different(frame.original, sample(rgb)):
+            if rect != frame.rect:
                 return
+            if not same():
+                hands.sleep(0.1)                 # a page that is just being drawn anew lacks some of its words for an instant
+                if not same():
+                    return
+            now = sample(rgb)
+            places = [*clocks, *lively]
+            if different(without(frame.original, rect, places), without(now, rect, places)):
+                if not tells:
+                    return
+                hands.sleep(0.15)
+                rgb, rect = frame.screen.crop(frame.rect, fresh=True)
+                if rect != frame.rect or not (area := moving(now, sample(rgb), rect)):
+                    return
+                lively.append(area)
+                places.append(area)
+                if different(without(frame.original, rect, places), without(sample(rgb), rect, places)):
+                    return
+                tells, end = False, min(end, time.perf_counter() + 3)
             hands.sleep(min(INTERVAL, max(0, end - time.perf_counter())))
 
 
