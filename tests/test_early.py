@@ -12,7 +12,7 @@ from zerodive import agent as agent_module
 from zerodive.agent import Opened, early_motion, opens_first
 from zerodive.app import FORGET, App, Early
 from zerodive.runner import Apps, Result
-from zerodive.voice import Sentence
+from zerodive.voice import Line, Sentence
 
 
 @pytest.mark.parametrize("said, paused, app", [
@@ -37,32 +37,55 @@ def whole(text):
     return type("Whole", (), {"model": "whole", "problem": "", "warm": lambda self: None, "__call__": lambda self, sound, names=(), wanted=None: text})()
 
 
+class Drafts:
+    """A live listener that hears these words from the beginning."""
+    model, problem = "drafts", ""
+    ready = lambda self, seconds=0: True
+    begin = lambda self: Line()
+    want = retire = forget = lambda self, *a: None
+
+    def __init__(self, text):
+        self.text = text
+
+    def feed(self, line, blocks):
+        self.changed(line, self.text, False)
+
+    def pause(self, line):
+        self.changed(line, self.text, True)
+
+    def result(self, line, seconds=0):
+        return self.text
+
+
 def test_the_words_so_far_come_while_the_user_speaks(monkeypatch):
-    ear, got, _, _ = ear_with(whole("Open Brave and search for mango."), monkeypatch)
+    ear, got, _, _ = ear_with(whole("Open Brave and search for mango."), monkeypatch, live=Drafts("Open Brave and"))
     seen = []
-    ear.quick = lambda sound, names, wanted: "Open Brave and"
     ear.peeked = lambda text, paused: seen.append((text, paused, len(got))) or True
-    ear.feed(np.concatenate([LOUD(1.5), QUIET(1.0)]))
+    ear.feed(np.concatenate([LOUD(1.5), QUIET(1.6)]))         # "and": it waits a little longer for more
     assert seen == [("Open Brave and", False, 0)]            # before the sentence was over, and only once
     assert got[0].take(1) == "Open Brave and search for mango."
 
 
+def test_a_short_stop_is_not_lost(monkeypatch):
+    for draft, exact in (("Stop it.", "Stop it."), ("Hm.", "")):
+        ear, got, _, _ = ear_with(whole(""), monkeypatch, live=Drafts(draft))
+        ear.feed(np.concatenate([LOUD(0.5), QUIET(1.0)]))
+        assert got[0].take(1) == exact
+
+
 def test_a_short_pause_is_told(monkeypatch):
-    ear, got, _, _ = ear_with(whole("Open Brave."), monkeypatch)
+    ear, got, _, _ = ear_with(whole("Open Brave."), monkeypatch, live=Drafts("Open Brave"))
     seen = []
-    ear.quick = lambda sound, names, wanted: "Open Brave"
     ear.peeked = lambda text, paused: seen.append((paused, len(got))) and False
     ear.feed(np.concatenate([LOUD(0.5), QUIET(0.4)]))
     assert (True, 0) in seen
 
 
 def test_its_own_voice_opens_nothing(monkeypatch):
-    ear, got, _, _ = ear_with(whole("Open Brave and"), monkeypatch)
-    ear.quick = lambda sound, names, wanted: "Open Brave and"
+    ear, got, _, _ = ear_with(whole("Open Brave and"), monkeypatch, live=Drafts("Open Brave and"))
     ear.peeked = lambda text, paused: pytest.fail("it obeyed itself")
     ear.zerodive_says("Open Brave and look")
     ear.feed(np.concatenate([LOUD(0.8), QUIET(1.0)]))
-    assert ear._peeking is None
 
 
 # --- the agent -------------------------------------------------------------------------------
@@ -131,6 +154,34 @@ def test_stop_ends_the_task_and_not_zerodive(bar):
     bar.jobs.put(("next", "", None, True))
     bar.stop()
     assert bar.agent.hands.reason == "you pressed stop" and bar.jobs.empty() and not bar.closing
+
+
+def test_the_stop_button_says_what_it_did(bar):
+    bar.stop()
+    assert bar.notice == "Nothing to stop"
+    bar.busy = True
+    bar.stop()
+    assert bar.notice == "Stopped. Mic is off"
+
+
+def test_stop_turns_the_microphone_off_until_its_button_is_clicked(bar):
+    bar._announce, bar.hint, bar.want_voice, bar.want_listen = lambda t: None, "", True, True
+    bar.ear = SimpleNamespace(on=True, forget=lambda: None, open=lambda: setattr(bar.ear, "on", True), close=lambda: setattr(bar.ear, "on", False))
+    bar.stop()
+    assert not bar.ear.on and bar.notice.startswith("Stopped") and not bar.closing
+    bar.jobs.get_nowait()                                     # the agent clears the screen
+    bar.stop()
+    assert not bar.ear.on and bar.notice == "Nothing to stop"
+    bar.toggle_mic()
+    assert bar.ear.on
+
+
+def test_stop_while_the_voice_is_loading_keeps_the_microphone_off(bar):
+    bar.want_voice = bar.want_listen = True
+    bar.stop()
+    assert not bar.want_listen
+    bar.toggle_mic()
+    assert bar.want_listen
 
 
 def test_stop_also_ends_a_question(bar):
@@ -208,10 +259,9 @@ def test_one_live_plan_even_when_the_final_request_changes(bar, monkeypatch):
 
 
 def test_final_transcript_uses_the_same_live_sentence(monkeypatch):
-    ear, got, _, _ = ear_with(whole("Compare the totals for May and June."), monkeypatch)
+    ear, got, _, _ = ear_with(whole("Compare the totals for May and June."), monkeypatch, live=Drafts("Compare the totals for May"))
     previews = []
     ear.preview = lambda text, sentence: previews.append(sentence)
-    ear.quick = lambda *a: "Compare the totals for May"
     ear.feed(np.concatenate([LOUD(1.1), QUIET(0.95)]))
     assert len(previews) == 1 and got == previews
     assert previews[0].take(2) == "Compare the totals for May and June."
@@ -256,3 +306,86 @@ def test_open_before_a_second_sentence(bar):
     assert bar._peeked("Open Brave. Search for Wikipedia", False)
     bar.ui.get_nowait()()
     assert bar.jobs.get_nowait().title == "Brave"
+
+
+@pytest.mark.parametrize("said, app", [
+    ("Hey, listen, so I want you to open Brave and", "Brave"), ("Listen, I want you to open Brave and", "Brave"), ("hey listen i want you to open brave and", "brave"),
+    ("Yo, that was crazy. Can you open Brave and", "Brave"), ("Yo, open Brave and", "Brave"),
+    ("Search for mango and then can you please tell me how to open Brave and", ""), ("Listen to this and open Brave and", "")])
+def test_a_few_words_before_the_request(said, app):
+    assert opens_first(said, False) == app
+
+
+def test_it_does_not_wait_for_the_word_after_the_name(bar):
+    bar.agent.runner.apps._apps = {"Brave": "x", "Google Chrome": "y", "Chrome Remote Desktop": "z", "Settings": "s"}
+    assert bar._peeked("Open Brave", False) and not bar._peeked("Open Bra", False)
+    assert not bar._peeked("Open Chrome", False) and bar._peeked("Open Chrome and", False)      # may become Chrome Remote Desktop
+    assert not bar._peeked("Open settings", False) and not bar._peeked("Don't open Brave", False)  # "settings of Brave"
+
+
+class Scout:
+    problem, warm = "", staticmethod(lambda: None)
+
+    def __init__(self, text, wait=0.0, problem=""):
+        self.text, self.wait, self.asked, self.fails = text, wait, 0, problem
+
+    def _ask(self, sound, names):
+        self.asked += 1
+        time.sleep(self.wait)
+        self.problem = self.fails
+        return None if self.fails else self.text
+
+
+def scouted(monkeypatch, bar, scout, idle=True, final="Open Brave and search for Wikipedia."):
+    ear, got, _, _ = ear_with(whole(final), monkeypatch)
+    ear.peeked, ear.scout, ear.scouting = bar._peeked, scout, lambda: idle
+    ear.feed(np.concatenate([LOUD(2.5), QUIET(1.0)]))
+    return ear, got
+
+
+def test_the_chosen_service_opens_an_app_while_the_user_speaks(bar, monkeypatch):
+    scout = Scout("Open Brave", 0.3)
+    ear, got = scouted(monkeypatch, bar, scout)
+    bar.ui.get_nowait()()
+    assert bar.jobs.get_nowait().title == "Brave" and bar.ui.empty() and scout.asked == 1       # once
+    assert got[0].early and got[0].take(1) == "Open Brave and search for Wikipedia."
+    ear.retire()
+
+
+def test_a_slow_answer_does_not_hold_up_the_exact_words(bar, monkeypatch):
+    ear, got = scouted(monkeypatch, bar, Scout("Open Brave", 6))
+    began = time.perf_counter()
+    assert got[0].take(1) and time.perf_counter() - began < 0.5
+    ear.retire()
+
+
+def test_nobody_is_asked_when_nothing_can_begin_or_credit_is_gone(bar, monkeypatch):
+    busy, broke = Scout("Open Brave"), Scout("", problem="402 no credit")
+    ear, _ = scouted(monkeypatch, bar, busy, idle=False)
+    ear.retire()
+    assert not busy.asked
+    ear, _ = scouted(monkeypatch, bar, broke)
+    assert broke.asked == 1 and ear.scout is None
+    ear.retire()
+
+
+def test_the_model_on_this_pc_hears_nothing_unless_it_is_chosen(bar, monkeypatch):
+    from zerodive import models, voice
+    monkeypatch.setitem(models.CONFIG, "OPENROUTER_API_KEY", "k")
+    bar.heard = bar._warm = bar._log_speech = bar._not_heard = lambda *a, **k: None
+    monkeypatch.setattr(voice.OnPC, "__call__", lambda *a, **k: pytest.fail("the model on this PC was used"))
+    monkeypatch.setattr(voice.OnPC, "_load", lambda self: pytest.fail("the model on this PC was loaded"))
+    online = bar._new_ear(voice.services("openrouter:a/b"))
+    assert online.live is None and online.scout.model == "a/b" and online.scout is not online.careful
+    own = bar._new_ear(voice.services(models.PC_EARS))
+    assert own.live.pc is own.careful and own.scout is None
+    online.retire()
+    own.retire()
+
+
+def test_a_correction_during_a_task_is_heard_in_the_middle_of_the_sentence(bar, monkeypatch):
+    bar.busy, bar.doing, bar.asides = True, "x", 0
+    ear, _ = scouted(monkeypatch, bar, Scout("Don't click that"), final="Don't click that one, use the other.")
+    bar.ui.get_nowait()()
+    assert bar.agent.hands.reason and bar.interrupted == "x"
+    ear.retire()

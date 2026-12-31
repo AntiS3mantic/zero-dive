@@ -12,12 +12,16 @@ from collections import deque
 
 import numpy as np
 
-from .eyes import ACTIONABLE, Control, Scene, changed_fraction
+from .aim import Aimer, Scenery, arrival, look_of, lit, figures, lit_balls, named_look, pick, playfield, recolour, see, set_colour, tiny, trainer
+from .eyes import ACTIONABLE, Control, Scene, changed_fraction, words_of
 from .result import Miss, Result, Unseen
+from .navigation import steer
 from .rhythm import Lanes, Rings
 from .script import THING, Action, Target, colour_of
 from .shapes import CODES, Shape, colours, ink, moved_to, shapes
-from .system import desktop
+from .system import MAC, desktop
+from .undo import BROWSERS
+from . import webosu
 
 ROUND = ("circle", "disc", "disk", "ball", "dot")
 SQUARE = ("box", "square", "rectangle")
@@ -288,7 +292,7 @@ class Reflex:
     def do_set(self, a: Action) -> Result:
         """Bring a slider, a list of choices, a checkbox or a field to this value."""
         self._ready()
-        control, scene = self.find(a.target)
+        control, scene = self._reach(a.target)
         value = a.text.strip()
         if control.role in ("checkbox", "radio", "button", "menuitem", "tab", "listitem") and value.lower() in ON + OFF:
             on, want = bool({"on", "selected"} & set(control.state.split())), value.lower() in ON
@@ -428,6 +432,8 @@ class Reflex:
         scene = self.eyes.scene()
         if not scene.window:
             return Result("fail", "no window is in front")
+        if trainer(scene.window) and desktop.pointer_hidden():
+            return self.do_aim(Action("aim", text=a.text, amount=a.amount, words=("auto",), raw=a.raw))
         hwnd, marks, home = scene.window.hwnd, self._marks_of(scene), desktop.frame_rect(scene.window.hwnd)
         area = self._page(scene)
         skip = [c.rect for c in scene.controls if c.role in ACTIONABLE and c.role != "document" and _area(c.rect) < 0.5 * _area(area)]
@@ -520,62 +526,348 @@ class Reflex:
                 return True
         return False
 
+    # --- aim trainers -------------------------------------------------------------------------
+    aimed = -1e9                             # when the last training was over
+    aim_stays = True                         # look only at the place in front, unless the user or the training says that targets come up all around
+    lenses: dict[tuple, tuple] = {}          # program and size of its window: how the mouse turned the view there last time, how late the picture showed it, and whether that was certain
+
+    @staticmethod
+    def _over(hwnd: int, area) -> list[tuple[int, int, int, int]]:
+        """Where other windows lie on top of this one, in its own picture. A round icon in a chat window is no target."""
+        out = []
+        for w in desktop.windows():                  # front to back
+            if w.hwnd == hwnd:
+                break
+            l, t, r, b = desktop.frame_rect(w.hwnd)
+            l, t, r, b = max(l, area[0]), max(t, area[1]), min(r, area[2]), min(b, area[3])
+            if l < r and t < b and (r - l) * (b - t) < 0.6 * _area(area):       # a clear sheet over everything hides nothing
+                out.append((l - area[0], t - area[1], r - area[0], b - area[1]))
+        return out
+
+    def do_aim(self, a: Action) -> Result:
+        """Play a training of an aim trainer: turn the view to every target of this colour and shoot it, or stay on it."""
+        self._ready()
+        self._last_click = None
+        scene = self.eyes.scene()
+        if not trainer(scene.window):
+            if benchmark := self._benchmark(scene):
+                return benchmark
+            return Result("fail", "aim is only for an aim trainer such as Aim Lab, and none is in front")
+        if time.perf_counter() - self.aimed < 4 and not desktop.pointer_hidden():
+            return Result("weak", "the training was already played just now, and it is over", look=True)
+        hwnd, area = scene.window.hwnd, desktop.frame_rect(scene.window.hwnd)
+        named = a.text                       # the colour to begin with. If nothing has it, it was a wrong guess
+        key = scene.window.exe.lower(), area[2] - area[0], area[3] - area[1]
+        screen, last, ended = self.eyes.screen, -1, "it was all"
+        start = quiet = time.perf_counter()
+        hidden = 0.0                         # when the pointer was last gone, as it is while a training runs
+        setting = set_colour(scene.window)   # read again for every round, even when reusing a lens
+        want = setting
+        if want and named and named != want.colour:
+            want = None                      # the user has just said another one
+        want = want or (named_look(named) if named else None)
+        look, searched, asked = want and (None if want.rgb else want), 0.0, 0.0
+        found: list = []
+        judged = 0.0                         # when it last looked for health bars
+        stood, goes = [], False              # where the things of this look were at first, and whether they go along with the mouse
+        still, before, glanced = None, None, 0.0     # the last picture that was looked at closely, and its view
+        first = bool(want)                   # nothing but that look counts yet
+        banned: list = []                    # looks of what never reacted to a shot
+        tally: dict = {}                     # look -> shots and hits
+        weak, compared, beside = False, 0.0, 0
+        covered, over = 0.0, []              # windows that lie on the game
+        chosen, tried = None, start          # the look that is being measured, and since when
+        clicked = start                      # to begin
+        known: list = []                     # every look that a target has had
+        formed = 0.0                         # when it last looked for figures
+        came = None                          # the look of what came up while the view stood still
+        calm = None                          # until when it only watches what comes up, because the colour alone does not tell the targets
+        with self.hands.playing((area[0] + area[2]) // 2, (area[1] + area[3]) // 2) as quick:
+            lens, late, sure = self.lenses.get(key, (None, Aimer.LATE, False))
+            eye = Aimer((key[1], key[2]), quick, a.words[0], lens, stay=self.aim_stays and "around" not in a.words)
+            eye.late, eye.sure = late, sure
+            try:
+                while not a.amount or eye.kills < a.amount:
+                    self.hands.check()
+                    now = time.perf_counter()
+                    if desktop.foreground() != hwnd:
+                        ended = "another window came to the front"
+                        break
+                    if desktop.pointer_hidden():
+                        hidden = now
+                    elif now - (hidden or start + 12) > 0.4:
+                        ended = "the training is over or paused: the pointer is back" if hidden else "no training is running: the pointer is there, so this is a menu"
+                        break
+                    else:
+                        eye.let_go()
+                        self.hands.sleep(0.01)
+                        continue
+                    if now - start > 600:
+                        ended = "ten minutes were over"
+                        break
+                    if now - quiet > (30 if eye.crowd else 12):
+                        ended = f"no {look[0] if look else 'coloured'} target was seen for 12 seconds"
+                        break
+                    img, _ = screen.crop(area)
+                    if screen.count == last:
+                        self.hands.sleep(0.001)
+                        continue
+                    last = screen.count
+                    if now - covered > 0.5:
+                        covered, over = now, self._over(hwnd, area)
+                    aimed_at = want if first else look
+                    img = playfield(img, key[0].startswith("aimlab"), over, gun=not aimed_at or aimed_at.plain, begins=not eye.kills and now - start < 9)
+                    if first and now - max(quiet, start) > (2.5 if named else 3.5):
+                        named, first, look, eye.tracks, eye.halves = "", False, None, [], []        # this training has its own colour
+                    if want and not first and look and not look.exact and not eye.kills and now - asked > 0.15 and want not in banned and not look.like(want):
+                        asked = now              # the scenery was taken for the targets, and now they are there
+                        if eye.real(see(img, want)):
+                            look, eye.tracks, eye.halves = want, [], []
+                    # "Click to begin". What is painted on that screen may look like a target, but nothing moves when the mouse does.
+                    if not eye.shots and now - clicked > (1.2 if now - quiet > 1.2 else 2.5):
+                        quick.press(True)            # "click to begin", and the targets come only then
+                        self.hands.sleep(0.03)
+                        quick.press(False)
+                        clicked = now + 1
+                    if not eye.kills and now - glanced > 0.15:
+                        glanced = now
+                        # Two pictures from the same view: what differs is no wall.
+                        before = still[1] if still and still[0] == eye.view and eye.moves[-1][0] < now - 0.25 else None
+                        still = eye.view, img.copy()
+                    if (not look or not look.exact and not eye.kills and now - quiet > (0.4 if first else 1.5)) and now - searched > 0.15:
+                        searched, look = now, (pick(img, want=want, any_=2, before=before) if first else
+                                                    pick(img, named, skip=banned, any_=2 if now - quiet > 1 else 1, before=before)) or look
+                    if not eye.kills and glanced == now and not (look and look.exact) and not (found and look.form == 0 and any(b.half >= 9 for b in found)):
+                        small = tiny(img, want or setting)
+                        if small and not any(small.like(o) for o in banned):
+                            look, first, eye.tracks, eye.halves = small, False, [], []
+                    if not eye.kills and not eye.follows and glanced == now and not (look and look.exact):
+                        ball = lit(img, want or setting)         # shaded so much that only its upper half has the colour
+                        if ball and not any(ball.like(o) for o in banned):
+                            look, first, eye.tracks, eye.halves = ball, False, [], []
+                    if not (look and look.form == 3) and eye.kills < 12 and now - formed > 0.15:
+                        formed = now             # figures that walk up. Some of the scenery may have been shot by then
+                        walk = figures(img, want or setting)
+                        if walk:
+                            look, first = walk, False
+                            known[:] = []
+                            eye.walkers()
+                    if look and look.exact:
+                        calm = 0.0               # nothing else looks like that
+                    eye.SPECK = 0.0 if look and (look.back or look.form == 3) else Aimer.SPECK
+                    if eye.lens and calm is None:
+                        calm = now + 1.5 if not want or want.plain or not first else 0.0
+                    eye.hold = bool(calm and now < calm and not eye.kills)
+                    if before is not None and not (look and look.exact) and still[0] == eye.view and glanced == now and eye.lens and eye.kills < 3 and not tally.get(look, (0, 0))[1]:
+                        came = arrival(img, before, want if first and want.rgb else None, banned) or came
+                        if came and came != look:
+                            if look and not look.like(came):
+                                banned.append(look)  # that was there all the time
+                                known[:] = [o for o in known if not o.like(look)]
+                            look, eye.tracks, eye.halves, calm, eye.hold = came, [], [], 0.0, False
+                        elif came:
+                            calm, eye.hold = 0.0, False
+                    if look is not chosen:
+                        chosen, tried, stood, goes = look, now, [], False
+                    if look and look.form != 3 and not eye.lens and now - tried > (8 if goes else 5 if first else 2.5):
+                        # The mouse has turned to and fro, and this did not go along: a sign, a part of the menu, the sky.
+                        banned += [look, want] if first else [look]
+                        first, named = False, ""
+                        eye.fixed = []
+                        look = pick(img, "", skip=banned, any_=1)
+                        if not look:
+                            banned.clear()           # or the view was still locked, and one of them was right after all
+                    if look and look.rgb and not look.near and eye.kills >= 3 and any(t.dead for t in eye.tracks):
+                        exact = look._replace(near=15)           # a sign has the hue of the targets, but hardly the very colour
+                        look = exact if see(img, exact) else look
+                    found = lit_balls(img, look.rgb, close=now - eye.saw < 0.12, size=found[0].wide if len(found) == 1 else 0.0) if look and look.lit and eye.follows else see(img, look) if look else []
+                    found = eye.likely(eye.real(found), screen.captured)
+                    if len(found) > 40:          # a pattern on the wall. The targets are hardly the smallest
+                        found = sorted(found, key=lambda b: -b.half)[:40]
+                    if found and not eye.lens and not goes:
+                        stood = stood or found
+                        goes = all(abs(b.x - o.x) + abs(b.y - o.y) > 15 for b in found for o in stood)
+                    idle = not found or eye.tracks and all(t.dead for t in eye.tracks)
+                    if look and idle and eye.lens and look.form != 3 and not (look.lit and now - quiet < 6) and (not first or eye.follows or eye.kills):
+                        def there(new):              # what a gap between two targets shows is scenery, unless it is where and as big as they were
+                            return eye.alike(eye.likely(eye.real(see(img, new)), screen.captured))
+                        for new in known:            # it may have changed its colour, or the next one has another
+                            if new != look and (other := there(new)):
+                                look, found = new, other
+                                break
+                        else:
+                            # After a few hits a gap means that the next one is not there yet, not that the sky is a target now.
+                            settled = look.exact and now - quiet < 6 or (tally.get(look, (0, 0))[1] >= 1 or look == came) and now - quiet < (3 if want and look.like(want) else 1)
+                            new = recolour(img, look.colour, banned) if eye.tracks and not settled else None
+                            sure = eye.kills >= 3 and (look.rgb or first and want.rgb)         # this colour was right: look for it more closely first
+                            if not new and not settled and now - max(quiet, searched) > 0.15:
+                                searched = now
+                                new = pick(img, want=want if first else look_of(sure), any_=2) if sure and now - quiet < 3 else (
+                                    pick(img, look.colour, (look.dark,), banned) if eye.kills >= 3 else pick(img, "", skip=[*banned, look], any_=1))
+                            if new:
+                                other = there(new)
+                                if other:
+                                    look, found = new, other
+                    if found and eye.lens and not any(look.like(o) for o in known):
+                        known.append(look)
+                    if look and found and eye.lens and now - judged > 0.03:
+                        judged = now
+                        eye.takes_many(img, found)       # one shot each, or many
+                    shots, hits = eye.shots, eye.kills
+                    # A ball that stands still until the round begins says it better than a wall whose pattern looks the same one tile further.
+                    eye.scene = Scenery(img) if not eye.lens and not (look and look.lit and found) else None
+                    if eye.frame(screen.captured, found):
+                        quiet = time.perf_counter()
+                    if look and eye.shots > shots or eye.kills != hits:
+                        t = tally.setdefault(look, [0, 0])
+                        t[0], t[1] = t[0] + eye.shots - shots, t[1] + eye.kills - hits
+                        weak = t[0] >= 8 and t[1] < 0.3 * t[0] and not eye.follows and now - eye.began > 3.5
+                    if look and not look.exact and eye.kills != hits and eye.scenery():
+                        banned.append(look)
+                        known[:] = [o for o in known if not o.like(look)]
+                        look, weak, beside, calm = None, False, 0, now + 1.5
+                        eye.forget()
+                    if weak and not eye.crowd and not (want and look.like(want) and tally.get(look, (0, 0))[1] >= 2) and now - compared > 0.1:
+                        compared = now
+                        other = next((o for o in known if not o.like(look) and tally.get(o, (0, 0))[1] > 0.3 * tally.get(o, (0, 0))[0] and see(img, o)), None) or pick(img, named, (165,), [*banned, look], any_=1)
+                        never = tally[look][1] < 2 if look in tally else False       # not one of them has gone
+                        beside = beside + 1 if other and (found or never) else 0
+                        if beside >= (2 if never else 6):          # signs and lamps hardly react, and something else is there all the time: that is it
+                            banned.append(look)
+                            known[:] = [o for o in known if not o.like(look)]
+                            look, eye.tracks, eye.halves, eye.misses, weak, beside = other, [], [], 0, False, 0
+            finally:
+                eye.let_go()
+                self.aimed = time.perf_counter()
+        if eye.lens and (eye.follows or eye.proven):
+            self.lenses[key] = eye.proven or eye.lens, eye.late, eye.sure
+        self.on_rhythm(aim=eye.mode, setting_rgb=setting and setting.rgb, colour=look, ended=ended,
+                       shots=eye.shots, gone=eye.kills, follows=eye.follows, health_bars=eye.many, late_ms=round(eye.late * 1000),
+                       turn=eye.lens and round(eye.lens.turn, 6), far=eye.lens and round(eye.lens.far))
+        did = eye.shots or eye.follows and eye.lens
+        words = (f"shot {eye.shots} times, {eye.kills} targets went" + (", and followed one" if eye.follows else "") if did else "nothing was aimed at") + f"; {ended}"
+        return Result("weak" if did else "fail", words + (". That was the whole game, played to its end. If it was the training the user meant, write done now with the score on the screen. Start another only if the user asked for several"
+                                                                      if did and "over or paused" in ended else ". The score on the screen tells how it went"), look=True)
+
     # --- rhythm games -------------------------------------------------------------------------
     EARLY = 0.006        # seconds between a press and the moment the game counts it, with the age of the frame that it was planned on
-    INTRO, BREAK = 12.0, 14.0        # so long it waits for the first note, and for the next one. A paused game or a menu must not keep it any longer
-    REST = 6.0           # the same for rings. After a break in the song it plays on at once, because it knows the song by then
-    learned: dict[str, tuple[float, float]] = {}         # window title, which names the song: how large its circles are and how fast its rings close
+    EARLY_WEB = 0.035    # the same in a browser, which draws later and hears of a key later. With 0.006, the timing bar of wosu! showed every hit 28 ms late
+    early = EARLY
+    INTRO, BREAK = 20.0, 14.0        # so long it waits for the first note, and for the next one. A paused game or a menu must not keep it any longer
+    learned: dict[tuple[str, int, int], tuple[float, float]] = {}  # title and playfield dimensions
 
     def do_rhythm(self, a: Action) -> Result:
         """Play a song from what is on the screen. The model only starts it."""
         self._ready()
         self._last_click = None
+        web_game = self.seen and webosu.active(self.seen)
         scene = self.eyes.scene()
         if not scene.window:
             return Result("fail", "no window is in front")
+        if web_game and (scene.window.hwnd != self.seen.window.hwnd or not webosu.active(scene)):
+            return Result("fail", "the active game tab changed before play", look=True)
         hwnd, area = scene.window.hwnd, self._page(scene)
+        self.early = self.EARLY_WEB if scene.window.exe.lower() in BROWSERS else self.EARLY
         kind, names = a.words[0], a.words[1:]
         middle = (area[0] + area[2]) // 2, (area[1] + area[3]) // 2
         with self.hands.playing(*middle, *names) as quick:
             played, ended = (self._rings if kind == "rings" else self._lanes)(quick, area, hwnd, len(names))
-        words = f"played {played} notes; then {ended}. If the song failed and it is to be completed, click Retry and write the same rhythm line right behind it, in one reply. If the song still runs, write the rhythm line again"
+        words = f"attempted {played} notes; then {ended}. Check the screen for accuracy and completion. If the song failed and it is to be completed, click Retry and write the same rhythm line right behind it, in one reply. If the song still runs, write the rhythm line again"
         if not played and "too late" in ended:
-            words = f"{ended}. It knows this song now and will play it from the first note. If the song failed, click Retry and write the same rhythm line right behind it, in one reply. If it still runs, write the rhythm line again"
+            words = f"{ended}. If the song failed, click Retry and write the same rhythm line right behind it, in one reply. If it still runs, write the rhythm line again"
         elif not played:
             words = f"no notes were seen: {ended}. Is the song running, and is it a game with " + (
                 "rings that close in on circles?" if kind == "rings" else f"notes that fall in {len(names)} columns?") + (
                 " If the picture shows a pause or a menu, click what starts or resumes the song. If the song runs and only has a long beginning, write the same rhythm line again")
         return Result("weak" if played else "fail", words, look=True)
 
+    @staticmethod
+    def knows_game(scene: Scene) -> bool:
+        """Has it practised the game in this window?"""
+        from .gamer import Book
+        from .stage import game_of
+        return bool(scene.window) and bool(Book(game_of(scene)).source)
+
+    def do_play(self, a: Action) -> Result:
+        """Play the game in front: with what was learned before, or else watch it, work it out, and get better round by round."""
+        from .gamer import Book, Gamer
+        from .stage import NoGame, Stage
+        self._ready()
+        self._last_click = None
+        if MAC:
+            return Result("fail", "playing any game by itself works on Windows only for now")
+        if games := desktop.running_games():
+            return Result("fail", f"{', '.join(games)} is open, which has anti-cheat, so nothing is played. The user has to close it first")
+        scene = self.eyes.scene()
+        if not scene.window:
+            return Result("fail", "no window is in front")
+        if benchmark := self._benchmark(scene):
+            return benchmark
+        if webosu.installed(scene) or webosu.active(scene):      # it has a player of its own, so nothing needs to be learned
+            self.seen = scene
+            return self.do_rhythm(Action("rhythm", words=("rings", "z", "x"), raw="rhythm rings z x"))
+        area = self._page(scene)
+        with self.hands.playing((area[0] + area[2]) // 2, (area[1] + area[3]) // 2) as quick:
+            try:
+                stage = Stage(self.eyes, self.hands, quick, self._page)
+                book = Book(stage.game)
+                stage.known_size, stage.exact = book.size, book.sharp
+                learn = a.amount or not book.source      # a game it knows is only played: getting better asks the AI model, which costs the user money
+                gamer = Gamer(book, stage, self.thinker() if learn else None, self.on_play)
+                gamer.hint = self.task
+                return self._told(gamer.learn(min(a.amount or 3, 8), enough=1), stage, bool(learn))
+            except NoGame as e:
+                return Result("fail", str(e), look=True)
+
+    @staticmethod
+    def _told(rounds: list, stage, learned: bool = True) -> Result:
+        """What came of it, in words for the user."""
+        if not rounds:
+            return Result("fail", stage.why or "no round could be played", look=True)
+        if not learned and rounds[0].seconds < 1:
+            return Result("fail", f"{stage.game} did not begin" + (f": {stage.why}" if stage.why else "") + ". Look what the picture shows, start the game as it says, and write play right behind that, in one reply", look=True)
+        if not learned and not rounds[0].problem:
+            return Result("weak", f"I played one round of {stage.game} with what I had learned before, in {rounds[0].seconds:.0f} seconds. The picture shows how it ended: tell the user, then done. "
+                          "Write play 3 only when the user asks to practise or get better: that costs them API credit", look=True)
+        best = max(rounds, key=lambda r: (r.won, r.progress))
+        times = "the first round" if len(rounds) == 1 else f"round {rounds.index(best) + 1} of {len(rounds)}"
+        if best.won:
+            return Result("ok", f"I won {stage.game} in {times}.", look=True)
+        return Result("weak", f"{stage.game} is not won yet. The best was {times}, about {best.progress:.0f} percent: {best.why}" + (f" It stopped because {stage.why}." if stage.why else "")
+                      + " What was learned is kept, so write play again to go on practising, or tell the user how far it got", look=True)
+
     def _frames(self, area, hwnd: int, quick, idle):
         """New frames with their time, as they come. `idle()` runs in between: it presses what is due."""
         screen, last, checked, start = self.eyes.screen, -1, 0.0, time.perf_counter()
+        last_frame = start
+        web_game = self.seen and webosu.active(self.seen)
         while True:
             self.hands.check()
-            idle()
             now = time.perf_counter()
             if now - checked > 0.05:
                 checked = now
                 if desktop.foreground() != hwnd:
                     self.over = "another window came to the front"
                     return
+                if web_game and not webosu.title_matches(desktop.title(hwnd)):
+                    self.over = "the game tab changed"
+                    return
                 if now - start > 900:
                     self.over = "15 minutes were over"
                     return
+            idle()
             img, actual = screen.crop(area)
             count = getattr(screen, "count", None)
             if count is not None and count == last:
+                # DXGI returns no new frame on a static menu. The normal song
+                # timeouts run only when this generator yields an image.
+                if now - last_frame >= max(self.INTRO, self.BREAK):
+                    self.over = "the screen stopped updating"
+                    return
                 self.hands.sleep(0.001)
                 continue
-            last = count
-            yield time.perf_counter(), img, actual
-
-    def _wait_for_user(self, quick) -> None:
-        """They took the mouse. Go on when they have let go of it."""
-        quick.let_go()
-        while self.hands.taken:
-            self.hands.sleep(0.03)
-            self.hands._notice()
+            last, last_frame = count, time.perf_counter()
+            yield last_frame, img, actual
 
     def _rings(self, quick, area, hwnd: int, keys: int) -> tuple[int, str]:
         eyes = Rings(apart=True)
@@ -585,32 +877,40 @@ class Reflex:
             eyes.close()
 
     def _play_rings(self, eyes: Rings, quick, area, hwnd: int) -> tuple[int, str]:
-        state = {"left": area[0], "top": area[1], "n": 0, "key": 0, "note": None, "ball": None, "moved": 0.0, "angle": 0.0, "turn": 0.0}
+        state = {"bounds": area, "n": 0, "key": 0, "note": None, "ball": None, "moved": 0.0, "angle": 0.0, "turn": 0.0}
         start = quiet = time.perf_counter()
         self.over = ""
         asked, known, frames, knew = 0.0, set(), 0, 0.0
 
-        def go(x: float, y: float) -> None:
-            if not quick.move(int(x + state["left"] + 0.5), int(y + state["top"] + 0.5)):
-                self._wait_for_user(quick)
+        def go(x: float, y: float) -> bool:
+            # Slider extrapolation may overshoot the last visible pixel.
+            left, top, right, bottom = state["bounds"]
+            return quick.move(max(left, min(right - 1, left + round(x))),
+                              max(top, min(bottom - 1, top + round(y))))
 
         def idle() -> None:
             while True:
+                if not quick.available():
+                    state["at"] = None
+                    eyes.path = []
+                    return  # keep reading frames while the user controls the pointer
                 now = time.perf_counter()
                 todo = eyes.coming()
                 n = todo[0] if todo else None
-                wait = n.due - self.EARLY - now if n else 9.0
+                wait = n.due - self.early - now if n else 9.0
                 if n and wait < -0.09:       # too late for this one
                     n.done = True
                     continue
                 if quick.held and (wait < 0.03 and quick.count == 1 or now - state["moved"] > 0.25):
                     quick.let_go()           # the mouse button must be up for a moment before the next press
-                if n and wait < (0.05 if quick.held else 0.35):
+                if n and wait < (0.025 if quick.held else 0.35):
                     if state["note"] is not n:
                         state["note"] = n
                         eyes.path = []
                     if wait > 0.002 or state.get("at") != (n, round(n.x), round(n.y)):
-                        go(n.x, n.y)
+                        if not go(n.x, n.y):
+                            state["at"] = None
+                            return
                         state["at"] = (n, round(n.x), round(n.y))
                 elif eyes.spin and now < eyes.spin[2] and wait > 0.25:
                     x, y, _ = eyes.spin
@@ -635,15 +935,18 @@ class Reflex:
                 n.done = True
                 state["n"] += 1
                 state["moved"] = time.perf_counter()
+                if state["n"] == 1:
+                    self.on_rhythm(rhythm="first press", elapsed_ms=round((state["moved"] - start) * 1000),
+                                   estimated_offset_ms=round((state["moved"] - n.due) * 1000))
                 state["at"] = None
-                eyes.hold(now, n.x, n.y)
+                eyes.hold(max(now, n.due), n.x, n.y)      # the ball is seen to leave when the ring has closed
                 state["ball"] = n.x, n.y
 
         for t, img, actual in self._frames(area, hwnd, quick, idle):
-            state["left"], state["top"] = actual[:2]
+            state["bounds"] = actual
             frames += 1
             if t - asked > 0.5:              # the title names the song only once it has loaded
-                asked, title = t, desktop.title(hwnd)
+                asked, title = t, (desktop.title(hwnd), *img.shape[:2])
                 if eyes.speed and (eyes.own or len(eyes.sizes) >= 5):        # also when the song has failed by now: the next try is better
                     self.learned[title] = eyes.radius, eyes.speed
                 elif not eyes.speed and title in self.learned and title not in known:
@@ -659,9 +962,10 @@ class Reflex:
                         state["ball"], state["moved"] = at, t
                     if max(abs(at[0] - eyes.path[0][1] * eyes.step), abs(at[1] - eyes.path[0][2] * eyes.step)) > 0.25 * r:
                         vx, vy = eyes._pace()        # the frame is a little old already
-                        go(at[0] + vx * eyes.step * 0.03, at[1] + vy * eyes.step * 0.03)
+                        ahead = min(time.perf_counter() - t, 0.05) + self.early
+                        go(at[0] + vx * eyes.step * ahead, at[1] + vy * eyes.step * ahead)
             knew = (knew or t) if eyes.own and eyes.speed else 0.0
-            rest = min(self.BREAK, self.REST)
+            rest = self.BREAK
             if state["n"] and t - quiet > rest:
                 return state["n"], f"nothing more came for {rest:g} seconds"
             if not state["n"] and knew and t - max(knew, quiet) > 3:
@@ -678,17 +982,20 @@ class Reflex:
         def idle() -> None:
             nonlocal played
             while True:
+                if not quick.available():
+                    until.clear()
+                    return
                 now = time.perf_counter()
                 todo = eyes.coming()
                 for lane, (n, end) in list(until.items()):
                     after = next((m.due for m in todo if m.lane == lane), 1e9)
-                    if now >= min(n.end - self.EARLY if n.end else end, after - self.EARLY - 0.03):      # the game must see it go up
+                    if now >= min(n.end - self.early if n.end else end, after - self.early - 0.03):      # the game must see it go up
                         quick.up(lane)
                         del until[lane]
                 if not todo:
                     return
                 n = todo[0]
-                wait = n.due - self.EARLY - now
+                wait = n.due - self.early - now
                 if wait < -0.09:
                     n.done = True
                     continue
@@ -710,6 +1017,19 @@ class Reflex:
         return played, self.over
 
     # --- watching and reading -----------------------------------------------------------------
+    def _benchmark(self, scene: Scene) -> Result | None:
+        """A test that has a player of its own needs no learning. None: another game is in front."""
+        from .benchmark import page
+        kind = "" if MAC else page(scene)
+        if not kind:
+            return None
+        self.seen = scene
+        return self.do_benchmark(Action("benchmark", text=kind, raw=f"play benchmark {kind}"))
+
+    def do_benchmark(self, action: Action) -> Result:
+        from .benchmark import TestRun
+        return TestRun(self, action.text).play()
+
     def do_watch(self, a: Action) -> Result:
         """Write down what lights up, appears or changes, with the time, for a model that would only see single moments of it."""
         self._ready()
@@ -766,23 +1086,14 @@ class Reflex:
         window = desktop.foreground()
         if window and desktop.pid_of(window) in desktop.OWN_PIDS:
             window = next((x.hwnd for x in desktop.windows()), 0)
-        rows: list[tuple[int, int, list[str]]] = []
-        for c in self.eyes.whole(window) if window else []:
-            if not c.name or c.role in ("document", "group", "table", "grid", "tabs", "list") and len(c.name) > 60:
-                continue
-            words, top = re.sub(r"\s+", " ", c.name + (f" = {c.value}" if c.value and c.value != c.name and c.role != "link" else "")), (c.rect[1] + c.rect[3]) // 2
-            if rows and abs(rows[-1][0] - top) < 6 and c.rect[3] > c.rect[1]:
-                if words not in rows[-1][2] or c.rect[0] > rows[-1][1] + 3:
-                    rows[-1][2].append(words)
-                rows[-1] = (rows[-1][0], max(rows[-1][1], c.rect[0]), rows[-1][2])
-            else:
-                rows.append((top, c.rect[0], [words]))
-        lines = [" | ".join(r[2]) for r in rows]
-        text = "\n".join(x for n, x in enumerate(lines) if not n or x != lines[n - 1])
+        text = words_of(self.eyes.whole(window, 60_000, 12.0)) if window else ""
         if not text:
             return Result("fail", "this window does not tell its words; use look", look=True)
-        more = len(text) > 16_000
-        return Result("ok", f"read {len(lines)} lines", after="list", tell="All the words in the window, also what is scrolled out of sight:\n" + text[:16_000] + ("\n(there is more)" if more else ""))
+        more = len(text) > 1_000_000 or getattr(self.eyes, "cut", False)
+        lines = text.count("\n") + 1
+        return Result("ok", f"read {lines} lines" + (", but not all of it" if more else ""), after="list",
+                      tell="All the words in the window, also what is scrolled out of sight:\n" + text[:1_000_000]
+                      + ("\n(there is more: scroll down, then read again)" if more else ""))
 
     # --- putting in order -----------------------------------------------------------------------
     def do_arrange(self, a: Action) -> Result:
@@ -1019,31 +1330,39 @@ class Reflex:
         if not board:
             return Result("fail", f"no board with a {a.words[1]} thing on it was found", look=True)
         left, top, cell, wide, high = board
+        if wide > 256 or high > 256 or a.words[0] == a.words[1]:
+            return Result("fail", "ambiguous board size or colours", look=True)
+        xs = ((np.arange(wide) + 0.5) * cell).astype(int)
+        ys = ((np.arange(high) + 0.5) * cell).astype(int)
+        period = .06
         way = None                           # where the snake is going
         body: set = set()
         head = target = None
         eaten = 0
         start = moved = checked = time.perf_counter()
-        while time.perf_counter() - start < 150:
-            self.hands.sleep(0.008)
+        limit = self.budget(150)
+        while time.perf_counter() - start < limit:
+            self.hands.sleep(min(.012, max(.005, period / 8)))
             now = time.perf_counter()
+            if self.hands.meddled or desktop.foreground() != hwnd:
+                return Result("fail", "control or window changed during steering", taken=True)
             if now - checked > 0.5:
                 checked = now
                 if not self._same_page(marks, hwnd):
-                    return Result("ok", f"got {eaten + 1 if eaten < a.amount else eaten}; then the page changed", after="list")
+                    return Result("weak", f"observed {eaten} before the page changed. Check the score", after="list")
             img, _ = self.eyes.screen.crop((left, top, left + int(cell * wide), top + int(cell * high)))
-            codes = colours(img[int(cell / 2)::1][:, int(cell / 2)::1])
-            grid = {}
-            for cy in range(high):
-                for cx in range(wide):
-                    i, j = int(cy * cell), int(cx * cell)
-                    if i < codes.shape[0] and j < codes.shape[1]:
-                        grid[cx, cy] = int(codes[i, j])
-            goal = next((p for p, c in grid.items() if c == CODES[a.words[1]]), None)
-            snake = {p for p, c in grid.items() if c == CODES[a.words[0]]}
-            if not goal or not snake:
+            if xs[-1] >= img.shape[1] or ys[-1] >= img.shape[0]:
+                return Result("fail", "the board moved or was clipped", look=True)
+            # Classify only the centres. The ground found by _board has code zero.
+            codes = colours(img[np.ix_(ys, xs)])
+            goals = np.argwhere(codes == CODES[a.words[1]])
+            snake = {(x, y) for y, x in np.argwhere(codes == CODES[a.words[0]]).tolist()}
+            if len(goals) != 1 or not snake:
                 continue                     # between two pictures
-            if target and goal != target and head and max(abs(head[0] - target[0]), abs(head[1] - target[1])) <= 1:
+            gy, gx = goals[0].tolist()
+            goal = gx, gy
+            walls = {(x, y) for y, x in np.argwhere(codes != 0).tolist()} - snake - {goal}
+            if target and goal != target and target in snake and target not in body:
                 eaten += 1
                 if eaten >= a.amount:
                     return Result("ok", f"got {eaten}", after="list")
@@ -1054,6 +1373,7 @@ class Reflex:
                 spot = next(iter(new))
                 if head and abs(spot[0] - head[0]) + abs(spot[1] - head[1]) == 1:
                     way = spot[0] - head[0], spot[1] - head[1]
+                    period = .7 * period + .3 * min(.5, now - moved)
                 elif way is None or head is None:
                     back = [d for d in ARROWS.values() if (spot[0] - d[0], spot[1] - d[1]) in body]
                     way = back[0] if len(back) == 1 else way
@@ -1061,56 +1381,36 @@ class Reflex:
             elif new or not body:
                 if now - moved > 0.05 or not body:
                     head, way, moved, changed = None, None, now, False      # it began again
-                    self._set_off(snake, goal, wide, high)
+                    self._set_off(snake, goal, wide, high, walls)
             elif now - moved > 1.6:          # it stands still
                 moved = now
-                self._set_off(snake, goal, wide, high)
+                self._set_off(snake, goal, wide, high, walls)
             body = snake
             if head and changed:
-                d = self._next_step(head, goal, snake, way, wide, high)
+                d = self._next_step(head, goal, snake, way, wide, high, walls)
                 if d and d != way:
+                    self._check_time()
                     self.hands.press(next(k for k, v in ARROWS.items() if v == d))
-        return Result("weak" if eaten else "fail", f"got {eaten} in 150 seconds", after="list")
+        return Result("weak" if eaten else "fail", f"got {eaten} in {limit:g} seconds", after="list")
 
-    def _set_off(self, snake: set, goal: tuple, wide: int, high: int) -> None:
-        """Any first step across the body is allowed, whichever end is the head; and that step shows which one it is."""
+    def _set_off(self, snake: set, goal: tuple, wide: int, high: int, walls=()) -> None:
+        """Start across the body only if either possible head can make that move."""
         lying = len({y for _, y in snake}) == 1
-        x = sum(p[0] for p in snake) / len(snake)
-        y = sum(p[1] for p in snake) / len(snake)
-        if lying:
-            up = goal[1] < y or goal[1] == y and y > high / 2
-            self.hands.press("up" if up else "down")
-        else:
-            self.hands.press("left" if goal[0] < x or goal[0] == x and x > wide / 2 else "right")
+        axis = 0 if lying else 1
+        ends = [f(snake, key=lambda p: p[axis]) for f in (min, max)]
+        choices = ("up", "down") if lying else ("left", "right")
+        point, middle = ends[0][1-axis], (high if lying else wide) / 2
+        if goal[1-axis] > point or goal[1-axis] == point and point <= middle:
+            choices = choices[::-1]
+        for key in choices:
+            dx, dy = ARROWS[key]
+            if all(0 <= x+dx < wide and 0 <= y+dy < high and (x+dx, y+dy) not in walls
+                   and (x+dx, y+dy) not in snake for x, y in ends):
+                self._check_time()
+                self.hands.press(key)
+                return
 
-    @staticmethod
-    def _next_step(head: tuple, goal: tuple, body: set, way: tuple | None, wide: int, high: int) -> tuple | None:
-        """The first step of the shortest way that does not run into anything; when there is none, the one with the most room."""
-        free = lambda p: 0 <= p[0] < wide and 0 <= p[1] < high and p not in body
-        steps = [d for d in ARROWS.values() if way is None or d != (-way[0], -way[1])]
-        best, most = None, -1
-        shortest: dict = {}
-        for d in steps:
-            first = head[0] + d[0], head[1] + d[1]
-            if not free(first):
-                continue
-            seen, todo, reach = {first: 1}, deque([first]), None
-            while todo:
-                p = todo.popleft()
-                if p == goal and reach is None:
-                    reach = seen[p]
-                for k in ARROWS.values():
-                    q = p[0] + k[0], p[1] + k[1]
-                    if q not in seen and free(q):
-                        seen[q] = seen[p] + 1
-                        todo.append(q)
-            if reach is not None:
-                shortest[d] = reach
-            if len(seen) > most:
-                best, most = d, len(seen)
-        if shortest:
-            return min(shortest, key=lambda d: (shortest[d], d != way))
-        return best
+    _next_step = staticmethod(steer)
 
     def _board(self, area, colour: str) -> tuple[int, int, float, int, int] | None:
         """The squares of a board: left, top, size of a square, how many across and down. Told by the plain ground around the thing on it."""

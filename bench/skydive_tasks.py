@@ -152,10 +152,10 @@ def main() -> int:
     browser, home, rows = None, [0], []
     real_describe = agent_module.describe
 
-    def describe_test_window(scene, limit=300, image=False):
+    def describe_test_window(scene, limit=300, image=False, **more):
         if scene.window and scene.window.hwnd != home[0]:
             raise RuntimeError("the benchmark lost its test window")
-        return re.sub(r"(?m)^(?:Other|Minimized) windows: .*\n?", "", real_describe(scene, limit, image=image))
+        return re.sub(r"(?m)^(?:Other|Minimized) windows: .*\n?", "", real_describe(scene, limit, image=image, **more))
 
     agent_module.describe = describe_test_window
 

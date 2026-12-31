@@ -6,7 +6,7 @@ import time
 import tkinter as tk
 from tkinter import font as tkfont
 
-from . import benchmark, codex_bridge, generalist, models, natural, shortcuts
+from . import codex_bridge, first_action as benchmark, generalist, models, natural, shortcuts
 from .look import BACK, KEY, NEXT, REFRESH, TICK, font, on_canvas
 from .models import CONFIG, EARS, KEYLESS, PC_EARS, PROVIDERS, SPEECH, TITLES, ModelError, Offer, provider_of
 from .system import MAC, PC, desktop
@@ -173,7 +173,7 @@ class Panel:
             self.main()
         elif self.page == "main":
             self.close()
-        elif self.page == "codex":
+        elif self.page == "codexbridge":
             self.providers()
         elif self.page in ("providers", "voices", "mic", "bridge", "bench"):
             self.main()
@@ -393,7 +393,7 @@ class Panel:
         """The second plate: who writes down speech."""
         c, px, spec = self.body, self.px, self.app.hearing()
         provider = spec.partition(":")[0]
-        note = self.ears_note or ("Words appear while you speak." if models.listens_live(spec) else f"Free, and your voice stays on this {PC}." if spec == PC_EARS else "Live local drafts, then the service checks the final words.")
+        note = self.ears_note or ("Words appear while you speak." if models.listens_live(spec) else f"Free, and your voice stays on this {PC}." if spec == PC_EARS else "Only this service hears you.")
         words = c.create_text(px(14), 0, anchor="nw", width=self.wide - px(28), text=note, font=self.fonts["small"], fill=BAD if self.ears_bad else FAINT)
         tall = c.bbox(words)[3] - c.bbox(words)[1]
         high = px(4) + 2 * px(34) + tall + px(10)
@@ -833,8 +833,8 @@ class Panel:
         current, ready = self._spec().partition(":")[0], self._has_key
         for name in sorted(SPEECH if ears else PROVIDERS, key=lambda n: (n != current, not ready(n), n in LOCAL, n == "custom")):
             state = ("No key needed" if name == "pc" else f"On this {PC}" if name in LOCAL else
-                     "Local bridge" if name in ("opencodego", "codex") else "Key saved" if ready(name) else
-                     "Add an address" if name == "custom" else "Add a key")
+                     "Subscription" if name == "codex" else "Local bridge" if name in ("opencodego", "codexbridge") else
+                     "Key saved" if ready(name) else "Add an address" if name == "custom" else "Add a key")
             if name == "custom" and CONFIG.get("ZERODIVE_BASE_URL"):
                 state = "Address saved"
             has = name in LOCAL or name in KEYLESS or state.endswith("saved")
@@ -843,8 +843,8 @@ class Panel:
         self._end(head, y)
 
     def _pick_provider(self, name: str, has: bool) -> None:
-        """A provider row: the Codex subscription opens its bridge check; the others the models, or the key page."""
-        if not self.ears and name == "codex":
+        """A provider row: the Codex bridge opens its bridge check; the others the models, or the key page."""
+        if not self.ears and name == "codexbridge":
             return self.codex_bridge_page()
         if name == "pc":
             return self._try_ears(PC_EARS, models.speech_title(PC_EARS))
@@ -854,10 +854,10 @@ class Panel:
     def codex_bridge_page(self) -> None:
         """Codex subscription as ZeroDive's brain through a local bridge (127.0.0.1:8792). One Quick bridge
         button checks the Codex CLI login, starts the bridge and lists the models, so a first install is one click."""
-        self._begin("codex")
+        self._begin("codexbridge")
         self.ears = False
         app, c, px = self.app, self.body, self.px
-        head = self._title(models.TITLES["codex"])
+        head = self._title(models.TITLES["codexbridge"])
         busy = self.bridge_busy
         report = dict(self.bridge_report) if isinstance(self.bridge_report, dict) else None
         if not busy and report is None:
@@ -903,7 +903,7 @@ class Panel:
         plate = c.create_image(px(4), y, anchor="nw", image=usual, tags=tag)
         c.create_text(self.wide / 2, y + high / 2, text=label, fill=text_colour, font=self.fonts["bold"], tags=tag)
         if not disabled:
-            self._press(c, tag, (lambda: self.models("codex")) if ready else self._bridge_check, (plate, usual, bright),
+            self._press(c, tag, (lambda: self.models("codexbridge")) if ready else self._bridge_check, (plate, usual, bright),
                         "Choose a Codex model" if ready else "Quick bridge: check Codex and start the local bridge")
         y += high + px(10)
         if note:
@@ -923,7 +923,7 @@ class Panel:
             return
         self.bridge_busy, self.bridge_report = True, None
         self.bridge_note, self.bridge_bad = "Checking Codex and starting the bridge\u2026", False
-        if self.page == "codex":
+        if self.page == "codexbridge":
             self.codex_bridge_page()
         self.app._announce("Checking the Codex bridge.")
 
@@ -940,7 +940,7 @@ class Panel:
                 if report.get("ok"):
                     count = len(report.get("models") or [])
                     self.bridge_note = f"{self.bridge_note} {count} model{'' if count == 1 else 's'} ready."
-                if self.page == "codex":
+                if self.page == "codexbridge":
                     self.codex_bridge_page()
                     self.app._announce(self.bridge_note)
             self.app.ui.put(show)
@@ -1004,6 +1004,8 @@ class Panel:
                     return
                 if not problem:
                     then(found)
+                elif self.page == "models" and provider in ("codex", "codexbridge"):
+                    self._say(str(problem), True)
                 elif self.page == "models":
                     self.key(provider, f"{problem}.") if problem.status == 401 and provider not in KEYLESS else self._say(f"{problem}. You can still type a model\u2019s exact name above and press Enter.", True)
                 elif self.page == "main":

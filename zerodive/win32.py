@@ -39,6 +39,12 @@ for _name, _args, _res in [
     ("GetAsyncKeyState", [ctypes.c_int], ctypes.c_short),
     ("MessageBoxW", [w.HWND, w.LPCWSTR, w.LPCWSTR, w.UINT], ctypes.c_int),
     ("IsHungAppWindow", [w.HWND], w.BOOL),
+    ("GetClipboardSequenceNumber", [], w.DWORD),
+    ("OpenClipboard", [w.HWND], w.BOOL),
+    ("CloseClipboard", [], w.BOOL),
+    ("GetClipboardData", [w.UINT], w.HANDLE),
+    ("IsClipboardFormatAvailable", [w.UINT], w.BOOL),
+    ("RegisterClipboardFormatW", [w.LPCWSTR], w.UINT),
 ]:
     _f = getattr(user32, _name)
     _f.argtypes, _f.restype = _args, _res
@@ -49,6 +55,8 @@ user32.UnregisterHotKey.restype = w.BOOL
 user32.PeekMessageW.argtypes = [ctypes.POINTER(w.MSG), w.HWND, w.UINT, w.UINT, w.UINT]
 user32.PeekMessageW.restype = w.BOOL
 dwmapi.DwmGetWindowAttribute.argtypes = [w.HWND, w.DWORD, ctypes.c_void_p, w.DWORD]
+kernel32.GlobalLock.argtypes, kernel32.GlobalLock.restype = [w.HANDLE], ctypes.c_void_p
+kernel32.GlobalUnlock.argtypes = [w.HANDLE]
 kernel32.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
 kernel32.OpenProcess.restype = w.HANDLE
 kernel32.CloseHandle.argtypes = [w.HANDLE]
@@ -265,6 +273,18 @@ def taskbar() -> int:
     return user32.FindWindowW("Shell_TrayWnd", None) or 0
 
 
+SEARCHES = {"searchhost.exe", "searchapp.exe", "searchui.exe"}      # the search of Windows 11, and of Windows 10
+START = "startmenuexperiencehost.exe"                               # typing there goes on in the search
+
+
+def taskbar_parts() -> list[int]:
+    """The windows inside the taskbar that tell about its Search and Start buttons, the best first."""
+    find = user32.FindWindowExW
+    find.argtypes, find.restype = [w.HWND, w.HWND, w.LPCWSTR, w.LPCWSTR], w.HWND
+    bar = taskbar()
+    return [x for x in (find(bar, None, kind, None) for kind in ("Windows.UI.Composition.DesktopWindowContentBridge", "Start")) if x] if bar else []
+
+
 def root_at(x: int, y: int) -> int:
     hwnd = user32.WindowFromPoint(w.POINT(x, y))
     return (user32.GetAncestor(hwnd, 2) or hwnd) if hwnd else 0
@@ -360,6 +380,16 @@ def cursor() -> tuple[int, int]:
     return p.x, p.y
 
 
+class _CURSOR(ctypes.Structure):
+    _fields_ = [("cbSize", w.DWORD), ("flags", w.DWORD), ("handle", w.HANDLE), ("at", w.POINT)]
+
+
+def pointer_hidden() -> bool:
+    """A game that turns the view with the mouse hides the pointer. In its menus it is there again."""
+    info = _CURSOR(cbSize=ctypes.sizeof(_CURSOR))
+    return bool(user32.GetCursorInfo(ctypes.byref(info))) and not info.flags & 1
+
+
 def ask_user(text: str, heading: str = "ZeroDive") -> bool:
     """Yes/No box above every window. ZeroDive sends no input while it is open."""
     return user32.MessageBoxW(None, text, heading, 0x4 | 0x30 | 0x40000 | 0x10000 | 0x100) == 6
@@ -434,9 +464,18 @@ def already_open() -> bool:
     global _only
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.restype = ctypes.c_void_p
-    _only = kernel.CreateMutexW(None, False, "ZeroDive is open")
-    if ctypes.get_last_error() != 183:
-        return False
+    # A quick reopen can race the previous process cleaning up its helpers.
+    # Drop each duplicate handle before retrying or we'd keep the mutex alive.
+    deadline = time.monotonic() + 1.0
+    while True:
+        _only = kernel.CreateMutexW(None, False, "ZeroDive is open")
+        if ctypes.get_last_error() != 183:
+            return False
+        kernel.CloseHandle(ctypes.c_void_p(_only))
+        _only = None
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.04)
     find = ctypes.WinDLL("user32").FindWindowW
     find.restype = ctypes.c_void_p
     window = find("TkTopLevel", "ZeroDive")
@@ -600,3 +639,31 @@ def desktop_folder() -> str:
             return os.path.expandvars(winreg.QueryValueEx(key, "Desktop")[0])
     except OSError:
         return os.path.expanduser(r"~\Desktop")
+
+
+def copies() -> int:
+    """A number that grows each time something is copied."""
+    return user32.GetClipboardSequenceNumber()
+
+
+def copied() -> str:
+    """The text that was copied last. Empty for a picture or a file, and for what a password manager has marked as secret."""
+    if user32.IsClipboardFormatAvailable(user32.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")):
+        return ""
+    for _ in range(10):                      # the program that copies may still hold it
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.02)
+    else:
+        return ""
+    try:
+        held = user32.GetClipboardData(13)
+        at = kernel32.GlobalLock(held) if held else None
+        if not at:
+            return ""
+        try:
+            return ctypes.wstring_at(at)
+        finally:
+            kernel32.GlobalUnlock(held)
+    finally:
+        user32.CloseClipboard()

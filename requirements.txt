@@ -14,3 +14,4 @@ pyobjc-framework-Quartz==13.1; sys_platform == "darwin"
 pyobjc-framework-ApplicationServices==13.1; sys_platform == "darwin"
 pytest==9.2.0
 websockets==17.4
+wasmtime==51.0.0

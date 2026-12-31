@@ -25,6 +25,17 @@ def test_it_shows_and_then_goes_away_completely():
     assert not p.moving                  # and nothing is painted while the mouse rests
 
 
+def test_it_shows_on_dark_and_on_light_windows():
+    """Nearly black alone was invisible on a dark window."""
+    for ground in (0x101010, 0x1E1E1E, 0x808080, 0xFFFFFF):
+        seen = [(ground >> n) & 255 for n in (16, 8, 0)]
+        strongest = 0
+        for _, _, colour, alpha in _Painter.VENOM:       # the light edge first, then the dark middle on top
+            seen = [s + ((colour >> n & 255) - s) * alpha / 255 for s, n in zip(seen, (16, 8, 0))]
+            strongest = max(strongest, *(abs(s - (ground >> n & 255)) for s, n in zip(seen, (16, 8, 0))))
+        assert strongest > 60, hex(ground)
+
+
 def test_two_moves_are_not_joined():
     p, now = painter(), time.perf_counter()
     p.trail = [(0, 0, now - 0.155), (10, 0, now - 0.153), (20, 0, now - 0.15), (900, 0, now - 0.02), (910, 0, now - 0.01), (920, 0, now)]

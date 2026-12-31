@@ -162,3 +162,60 @@ def test_the_runner_refuses_to_scroll():
     assert r.do_scroll(parse("scroll up 10")).status == "fail"
     assert r.do_press(parse("press pageup")).status == "fail"
     assert r._no_scroll("down") is None and r._no_scroll("") is None
+
+
+# --- "don't ask again" lasts for the chat ------------------------------------------------------
+def test_dont_ask_again_lasts_until_a_new_chat():
+    for words in ("Yes, don't ask again.", ALWAYS, "Yes, and don't ask me for permission again for this task."):
+        allowed = Allowed()
+        assert allowed.answer(words, {"close"}, BRAVE) is True
+        for _ in range(3):
+            allowed.next_task()
+            assert allowed.covers({"close"}, BRAVE) and not allowed.covers({"close"}, "chrome.exe") and not allowed.covers({"delete"}, BRAVE)
+        allowed.clear()
+        assert not allowed.covers({"close"}, BRAVE)
+
+
+@pytest.mark.parametrize("words", ["Don't ask me. Close them.", "Don't ask me for permission, just close it. I'm so frustrated now.",
+                                   "Yeah, I want you to don't ask me for permission. I want you to close all the tabs."])
+def test_what_was_said_when_it_kept_asking(words):
+    allowed = Allowed()
+    allowed.hear(words)
+    allowed.next_task()
+    assert allowed.covers({"close"}, BRAVE) and not allowed.covers({"send"}, BRAVE) and not allowed.covers({"delete"}, BRAVE)
+
+
+def test_it_can_be_said_after_the_yes_and_taken_back():
+    allowed = Allowed()
+    allowed.latest, allowed.latest_place = {"send"}, "whatsapp.exe"
+    allowed.hear("Don't ask me for permission again for this task.")
+    allowed.next_task()
+    assert allowed.covers({"send"}, "whatsapp.exe") and not allowed.covers({"send"}, "outlook.exe") and not allowed.covers({"delete"}, "whatsapp.exe")
+    allowed.hear("Ask me before you send anything.")
+    assert not allowed.covers({"send"}, "whatsapp.exe")
+    allowed.answer(ALWAYS, {"send"}, BRAVE)
+    allowed.refuse({"send"})
+    assert not allowed.covers({"send"}, BRAVE)
+
+
+def test_not_asking_never_covers_money():
+    allowed = Allowed()
+    allowed.latest, allowed.latest_place = {"pay"}, BRAVE
+    allowed.hear("Don't ask me again. Pay it.")
+    assert not allowed.covers({"pay"}, BRAVE) and not allowed.session
+
+
+@pytest.mark.parametrize("task, tabs, asked", [("Close the others", 8, 0), ("Close all except the one with 64 tabs", 8, 0), ("Close all except the one with 64 tabs", 64, 1)])
+def test_a_big_window_that_may_be_the_spared_one_is_still_asked_for(monkeypatch, task, tabs, asked):
+    from types import SimpleNamespace as N
+    from zerodive import runner as module
+    r, questions = Runner.__new__(Runner), []
+    r.allowed, r.refused, r.task = Allowed(), set(), task
+    r.allowed.answer(ALWAYS, {"close"}, BRAVE)
+    r.window = lambda name: None
+    r.eyes = N(scene=lambda *_: N(controls=[N(role="tab", rect=(0, 5, 9, 30))] * tabs))
+    r.hands = N(arm=lambda: None, resume=lambda: None, disarm=lambda: None)
+    r.confirm = lambda q: questions.append(q) or True
+    monkeypatch.setattr(module.desktop, "foreground", lambda: 0)
+    r._many_tabs(N(title="x - Brave", exe="brave.exe", hwnd=5, rect=(0, 0, 900, 900)))
+    assert len(questions) == asked

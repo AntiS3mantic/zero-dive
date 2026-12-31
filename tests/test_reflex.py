@@ -73,6 +73,35 @@ def play(monkeypatch):
 
 
 # --- things that are only painted ---------------------------------------------------------------
+
+def test_moving_pointer_allows_observation_but_input_waits(play, monkeypatch):
+    runner = play(lambda: np.zeros((600, 800, 3), np.uint8))
+    waits = []
+    runner.hands.give_way = lambda: waits.append(True)
+    runner.hands.check = lambda: None
+    runner.eyes.whole = lambda hwnd, *limits: [control(1, "button", "Hello")]
+    monkeypatch.setattr(reflex.desktop, "pid_of", lambda hwnd: 7)
+    runner.watch.start()
+    assert runner.look().window.hwnd == 1
+    assert runner.run(parse("read")).status == "ok"
+    assert not waits
+    runner.do_press = lambda action: Result("ok", "pressed")
+    runner.run(parse("press enter"))
+    assert waits == [True]
+
+
+def test_question_observes_current_window_during_drag(play):
+    runner = play(lambda: np.zeros((600, 800, 3), np.uint8))
+    runner.watch.start()
+    runner.answering = runner.hands.meddled = True
+    runner.hands.regain = lambda: pytest.fail("observation waited for the user")
+    runner.hands.give_way = lambda: pytest.fail("observation waited for the user")
+    focus = []
+    runner.hands.go_back_to = focus.append
+    assert runner.look().window.hwnd == 1
+    assert focus == [0]
+
+
 def test_shapes_have_a_colour_and_a_form():
     img = blank()
     disc(img, 200, 100, 32, BLUE)
@@ -459,3 +488,33 @@ def test_it_does_not_close_the_window_it_works_in(play, line):
     r_.task = "Close this window"
     r_.do_click(parse("click #1"))
     assert r_.world.clicks
+
+
+# --- any other game ----------------------------------------------------------------------------------
+
+@pytest.mark.skipif(MAC, reason="playing any game works on Windows only")
+@pytest.mark.parametrize("source,amount,asks,rounds", [("saved", 0, False, 3), ("", 0, True, 3), ("saved", 5, True, 5), ("", 99, True, 8)])
+def test_a_game_it_knows_is_played_without_asking_the_model(play, monkeypatch, source, amount, asks, rounds):
+    from contextlib import nullcontext
+
+    from zerodive import gamer, stage
+    seen = {}
+
+    class Learner:
+        def __init__(self, book, stage, ask, tell):
+            seen["ask"] = ask
+
+        def learn(self, rounds, enough):
+            seen["rounds"] = rounds
+            return [SimpleNamespace(won=True, progress=100, problem="", seconds=9.0, why="")]
+
+    monkeypatch.setattr(stage, "Stage", lambda *a: SimpleNamespace(game="Test Game", why=""))
+    monkeypatch.setattr(gamer, "Book", lambda game: SimpleNamespace(source=source, size=None, sharp=False))
+    monkeypatch.setattr(gamer, "Gamer", Learner)
+    monkeypatch.setattr(reflex.desktop, "running_games", lambda: [])
+    r = play(lambda: blank())
+    r.hands.playing = lambda x, y: nullcontext()
+    r.thinker = lambda: "the model"
+    got = r.do_play(SimpleNamespace(amount=amount))
+    assert got.status == ("ok" if asks else "weak") and "Test Game" in got.note
+    assert seen == {"ask": "the model" if asks else None, "rounds": rounds}

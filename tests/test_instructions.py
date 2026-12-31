@@ -272,7 +272,7 @@ def test_partial_correction_stops_before_final_words_and_keeps_context(app):
 def test_typed_correction_wins_over_a_late_voice_result(app):
     import queue
     app.ui = queue.Queue()
-    app._heard("Press Enter", False, SimpleNamespace(take=lambda quiet: "Press Enter"))
+    app._heard("Press Enter", False, SimpleNamespace(take=lambda quiet, complete: "Press Enter"))
     deliver = app.ui.get(timeout=2)
     app.submit("Don't press Enter. Leave it there.")
     deliver()

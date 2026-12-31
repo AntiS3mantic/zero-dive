@@ -119,6 +119,8 @@ def reader(conn) -> None:
             empty = not rect or rect[2] - rect[0] < 2 or rect[3] - rect[1] < 2
             if not empty and area and (rect[2] <= area[0] or rect[0] >= area[2] or rect[3] <= area[1] or rect[1] >= area[3]):
                 continue                     # scrolled out of sight, and what is in it too
+            if kind == "AXScrollArea" and not empty:
+                out.append(dict(role="pane", rect=rect, hwnd=hwnd, ways="vh", down=None, across=None))
             item = control(got.get, parent, focus is not None and element == focus, titled)
             if item and not empty:
                 if item["role"] == "text" and item["name"] and unnamed and len(unnamed["name"]) < 100:

@@ -12,16 +12,19 @@ import threading
 import time
 import tkinter as tk
 from dataclasses import dataclass
+from pathlib import Path
 from tkinter import font as tkfont
 
 from PIL import Image, ImageDraw, ImageTk
+from .workflows import Workflows
 
-from . import benchmark, codex_bridge, generalist, ink, models, shortcuts, taskbubble
-from .agent import (NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, Outcome, Turn, beside, early_motion, opens_first,
-                    steering, system_prompt, wants_answer)
+from . import codex_bridge, dictation, first_action as benchmark, generalist, ink, models, shortcuts, taskbubble
+from .agent import (NEW_CHAT_ASKED, NEW_WORDS, NO_REQUEST, NOT_MEANT, STOPPED, Agent, Outcome, Turn, beside, complete, early_motion,
+                    first_steps, opens_first, steering, system_prompt, wants_answer)
 from .allow import ALWAYS
 from .eyes import Eyes
-from .hands import Hands
+from .hands import Hands, Stopped
+from .live import ForegroundStream
 from .instructions import Instructions
 from .look import CLOSE, MIC, SHIELD, SOUND, SOUND_OFF, STOP, font, on_canvas, on_label
 from . import natural
@@ -30,7 +33,8 @@ from .overlay import Overlay
 from .panel import Panel
 from .system import MAC, PC, SYSTEM, desktop
 from .timer import spell
-from .voice import means_stop, permission, plain, voice_wish
+from .pointing import Pointing
+from .voice import chat_wish, means_halt, means_stop, permission, plain, quit_wish, voice_wish
 
 BG, CARD, INK, DIM, HOT, BLUE = "#585858", "#6a6a6a", "#ffffff", "#d2d2d2", "#ffb27a", "#92c7f9"
 CLOSE_HOVER, CLOSE_PLATE = "#ffb4b4", "#6b6b6b"   # the X is a quiet grey icon; soft red on a grey plate when pointed at
@@ -42,6 +46,7 @@ MOST_LINES = 6           # so high the typing bar grows
 TYPE_KEY = "Control+Option+Shift+G" if MAC else "Ctrl+Alt+Shift+G"      # the typing bar, from anywhere
 MENU_KEY = "Command+comma" if MAC else "Shift+F10"                       # the settings, from the typing bar
 QUIT, FORGET = ("", "quit"), ("", "new chat")
+MIC_QUESTION = re.compile(r"(?:(?:hey|hello|yo|i asked|zero ?dive) )*(?:are you (?:still |even |fucking )?listening|can you hear me)")
 
 
 @dataclass
@@ -51,6 +56,15 @@ class Early:
     at: float
     motion: str = ""
     generation: int = 0
+
+
+@dataclass
+class Sofar(Early):
+    """The steps that were said so far, while the user goes on speaking. `words` grows until the sentence is over."""
+    words: str = ""
+    sentence: object = None
+    over: object = lambda: True          # the rest was said and changes them, or the user stopped it
+    ended: bool = False
 
 
 class Field(tk.Text):
@@ -68,10 +82,15 @@ class Field(tk.Text):
 
 
 class App:
+    foreground_stream = None
+    subtitles = False                              # until the display settings have been loaded
+    words = ""                                     # what is being said right now
+    notice, notice_until = "", 0.0               # what a press of the stop button did, shown for a moment
     stops = 0                                      # invalidates pending speech on stop, new chat or typed input
     interrupted = ""                               # task stopped by a partial correction, awaiting its final words
     opening = False                                # an app is being opened while the user still speaks
-    quick = None                                   # the small speech model that listens in meanwhile
+    running = False                                # the agent works on a request. `busy` is what the window shows, and can be ahead or behind
+    halted = ""                                    # why the user stopped what the agent is at
     asides = 0                                     # counts up when what is being answered on the side is no longer wanted
 
     MIC_MINUTES = (3, 5, 10, 30, 0)     # quiet minutes before the microphone turns itself off; 0 is never
@@ -90,6 +109,8 @@ class App:
         self.waiting = ""                          # "ask" or "confirm" while the agent waits for the user
         self.busy = False
         self.closing = False
+        self.leaving = False         # the task closes ZeroDive too, once the rest of it is done
+        self.shutdown = threading.Event()
         self.behind = 0                            # the user's window, the one ZeroDive works in
         self.ear = self.mouth = None
         self.agent: Agent | None = None
@@ -189,7 +210,9 @@ class App:
         self.button_mic.pack(side="right", padx=(px(2), px(2)))
         self._hints(self.button_mic, self.toggle_mic)
         self.button_stop = self._icon(r, STOP, self.stop)          # left of the others, so that none of them moves when it appears
-        self.button_stop.hint = "Stop what I am doing"
+        self.button_stop.hint = "Stop, and stop listening"
+        self.button_stop.bind("<Button-1>", lambda _e: self.stop())           # as soon as it is pressed, not when it is let go
+        self.button_stop.unbind("<ButtonRelease-1>")
         self.button_stop.pack_forget()
         box = self.entry_box = tk.Frame(r, bg=BG)
         box.pack(side="left", fill="both", expand=True, padx=(px(11), 0))
@@ -875,7 +898,7 @@ class App:
                         part.retire()
                     raise ModelError(self._why(problem, spec))
                 ear = self._new_ear(found)
-                words = "Ready. Live drafts appear when speech recognition is ready."
+                words = "Ready."
                 if problem:
                     words, bad = f"Chosen, but it cannot hear you yet: {self._why(problem, spec)}.", True
             except Exception as e:  # noqa: BLE001 - never leave the card saying "Trying"
@@ -892,8 +915,6 @@ class App:
                     self._use_ear(ear, on)
                 done(words, bad)
             self.ui.put(show)
-            if ear:
-                self._load_quick(ear)
         threading.Thread(target=work, daemon=True).start()
 
     # --- asking for permission --------------------------------------------------------------
@@ -957,7 +978,7 @@ class App:
         button(1, "Allow", True, left + w + px(8), w, BLUE, "#b4d9fb", "#13202c")
         y += h + px(8)
         if self.permit_lasts:
-            button(2, "Allow for this task, don\u2019t ask again", ALWAYS, left, right - left, "#6e6e6e", "#7e7e7e", INK)
+            button(2, "Allow, and don\u2019t ask again in this chat", ALWAYS, left, right - left, "#6e6e6e", "#7e7e7e", INK)
             y += h + px(8)
         c.create_text(wide / 2, y, anchor="n", text="", fill="#c4c4c4", font=font(px(12)), tags="hint")
         self.permit_high = y + px(21)
@@ -1042,6 +1063,17 @@ class App:
         self._fill()
         self._show_status()
 
+    def show_chat(self, on: bool) -> None:
+        """Said by the user. Hidden, no words appear below the bar any more; what they ask to have in writing still does."""
+        self.opened = on
+        if self.subtitles != on:
+            self.toggle_subtitles()
+        if not on:
+            self.show_until = 0
+        self._fill()
+        self._fit()
+        self._show_status()
+
     def toggle_speaker(self) -> None:
         self.set_speaker(not self.speaker)
         self._announce(f"My voice is {'on' if self.speaker else 'off'}.")
@@ -1100,7 +1132,11 @@ class App:
         on_label(self.button_sound, SOUND if self.speaker else SOUND_OFF, round(16 * self.unit), DIM if self.speaker else HOT)
         self.button_sound.hint = "Turn my voice off" if self.speaker else "Turn my voice on"
         words, colour = self.words, INK
-        if self.hint:
+        if self.busy and self.halted:              # before the hint: the mouse is still on the button that was pressed
+            words, colour = "Stopping\u2026", HOT
+        elif self.notice:
+            words, colour = self.notice, HOT
+        elif self.hint:
             words, colour = self.hint, DIM
         elif words:
             room = max(20, round(self.entry_box.winfo_width() / self.unit / 7.4))
@@ -1111,8 +1147,8 @@ class App:
             words, colour = "Paused for the settings", HOT
         elif self.busy and self.typing:
             words, colour = "Paused while you type\u2026", HOT
-        elif self.paused:
-            words, colour = "Paused, the mouse is yours", HOT
+        elif self.busy and self.paused:
+            words, colour = "Waiting for your input to finish", HOT
         elif self.busy and self.timer:
             words, colour = self.timer, BLUE
         elif self.busy and getattr(self, "general", ""):
@@ -1148,6 +1184,9 @@ class App:
         self._shrink_tick()
         if getattr(self, "tasks", None):
             self.tasks.tick()                    # the completed-task card folds, holds, then fades away
+        if self.notice and time.perf_counter() > self.notice_until and not (self.busy and self.halted):
+            self.notice = ""
+            self._show_status()
         pondering = bool(self.busy and self.model and self.model.thinking)
         if pondering != self.pondering:
             self.pondering = pondering
@@ -1178,6 +1217,12 @@ class App:
         if text:
             self.last_used = time.perf_counter()       # words being heard are use; stale words do not block the fold
         self._show_status()
+
+    def _transcript(self, text: str) -> None:
+        if not self.subtitles or self.waiting:
+            return
+        self._partial(text)
+        self.root.after(2400, lambda: self.words == text and self._partial(""))
 
     def _poll(self) -> None:
         for _ in range(50):
@@ -1240,7 +1285,7 @@ class App:
 
     def _mic_is_idle(self) -> bool:
         ear = self.ear
-        return bool(ear and ear.on and not self.busy and self.mic_minutes) and time.perf_counter() - ear.last_voice > 60 * self.mic_minutes
+        return bool(ear and ear.on and (not self.busy or self.typing_along) and self.mic_minutes) and time.perf_counter() - ear.last_voice > 60 * self.mic_minutes
 
     def _update_tasks(self) -> None:
         """Refresh the glass bubble at the bottom: the ongoing task, its status and subtasks (hidden when idle)."""
@@ -1278,13 +1323,18 @@ class App:
 
     def _heard(self, text: str, over: bool, sentence) -> None:
         """`text` is a first draft. The exact words follow within about a second, and may still grow when the user talks on."""
+        now = self.typing_along
+        if now and (not now.ended or any(s.sentence is sentence for s in now.said)):
+            now.expect(sentence)                   # in the order in which they were said
+            threading.Thread(target=lambda: now.hear(sentence.take(), sentence, done=True), daemon=True).start()
+            return
         if getattr(sentence, "planning", False):
             return  # the existing turn is waiting on this same sentence
         words = plain(text)
-        if means_stop(words):                      # stopping cannot wait, and a needless stop does no harm
+        if means_stop(words) or self._halts(words):      # stopping cannot wait, and a needless stop does no harm
             sentence.taken = True
             return self.submit(text, spoken=True, over=over)
-        if len(words.split()) > 1 and not (over or self.busy or self.waiting or self.interrupted) and all(isinstance(x, Early) for x in list(self.jobs.queue)) and words not in NEW_CHAT:
+        if len(words.split()) > 1 and not (over or self.busy or self.waiting or self.interrupted or MIC_QUESTION.fullmatch(words)) and all(isinstance(x, Early) for x in list(self.jobs.queue)) and words not in NEW_CHAT and not quit_wish(text):
             self.busy, self.timer = True, ""
             self.jobs.put((text, "", sentence))    # get ready with the draft; nothing is done before the exact words are there
             return
@@ -1292,7 +1342,7 @@ class App:
         stops = self.stops
 
         def wait():
-            exact = sentence.take(quiet=1.5 if self.busy and not self.interrupted else 0)
+            exact = sentence.take(quiet=1.5 if self.busy and not self.interrupted else 0, complete=complete)
             def finish():
                 if stops == self.stops:
                     self.submit(exact, spoken=True, over=over)
@@ -1305,17 +1355,17 @@ class App:
         """For the agent: the exact words of the request it is getting ready for, or "" when they are no request."""
         stops = self.stops
         if sentence.planning:
-            text = sentence.take(seconds=55, cancelled=lambda: stops != self.stops or self.agent.hands.stopped)
+            text = sentence.take(seconds=55, cancelled=lambda: stops != self.stops or self.agent.hands.stopped or self.typing_along)
         else:
-            text = sentence.take()
+            text = sentence.take(cancelled=lambda: stops != self.stops or self.typing_along, complete=complete)
         if stops != self.stops:
             return ""
         words = plain(text)
-        if not words or means_stop(words) or words in NEW_CHAT or voice_wish(text)[0] is not None:
+        if not words or dictation.begins(text, True) is not None or means_stop(words) or words in NEW_CHAT or MIC_QUESTION.fullmatch(words) or voice_wish(text)[0] is not None or chat_wish(text) is not None or quit_wish(text):
             self.ui.put(lambda: stops == self.stops and self.submit(text, spoken=True))
             return ""
         self.doing = text
-        self.ui.put(lambda: (self._partial(""), self._add("you", text, self._subtitled(text, ""))))
+        self.ui.put(lambda: (self._transcript(text), self._add("you", text, self._subtitled(text, ""))))
         return text
 
     def submit(self, text: str, spoken: bool = False, over: bool = False) -> None:
@@ -1327,6 +1377,8 @@ class App:
             return
         if words in NEW_CHAT:                      # also in the middle of a task or a question
             return self.new_chat()
+        if quit_wish(text):                        # "close ZeroDive": also in the middle of a task or a question
+            return self.quit()
         wish, rest = voice_wish(text)
         if wish is not None:                       # done right here and without a word: a task that runs goes on
             self._add("you", text, None)
@@ -1335,7 +1387,10 @@ class App:
             if not rest:
                 return
             text, words = rest, plain(rest)
-        if means_stop(words):
+        chat = chat_wish(text)
+        if chat is not None:
+            return self.show_chat(chat)
+        if means_stop(words) or self._halts(words):
             self.stops += 1
             asked, self.waiting = self.waiting, ""
             self._halt("you said stop")
@@ -1363,30 +1418,59 @@ class App:
             return self._halt("you said no")
         if self.mouth:
             self.mouth.hush()
+        if dictation.begins(text, True) is not None and self.agent and self.ear and self.ear.on:
+            self._add("you", text, None)
+            whole = object()                       # this request, which is over
+            return self._type_along(whole).hear(text, whole, done=True)
+        if MIC_QUESTION.fullmatch(words):
+            self._add("you", text, self._subtitled(text))
+            self._tell("Yes, I'm listening." if self.ear and self.ear.on else "The microphone is off.")
+            return
         if spoken and (self.busy or over) and len(words.split()) < 2 and (over or not steering(text)):
             self._add("step", f'Heard "{text}".', None)  # a stray word must not interrupt the work
             return
         if not self.agent:                         # still starting
             self._add("you", text, self._subtitled(text))
             return self.jobs.put((text, "", None, spoken))
+        delay = self.agent.rhythm_delay
+        if self.busy and delay is not None and re.fullmatch(
+                r"(?:(?:i mean|please|keep playing|don'?t stop playing|do not stop playing|and) )*"
+                r"(?:(?:why did you|why do you|when did you) (?:start|stop) playing(?: so)?(?: late)?"
+                r"(?: i mean)? ?)+", words):
+            self._add("you", text, self._subtitled(text))
+            self._tell(f"I started the rhythm player {delay:.1f} seconds into your request. "
+                       "It waits for a closing ring before pressing. I'm still watching the game.")
+            return
         if self.busy and not self.interrupted and self.doing and self.agent.model and self.jobs.empty() and beside(text):
             self._add("you", text, self._subtitled(text))
             return self._aside_of(text, spoken)
         self._add("you", text, self._subtitled(text, self._interrupt(text, spoken)))
+        if spoken:
+            self._transcript(text)
 
     def stop(self) -> None:
-        """The stop button: end the task, a question, the talking and what is being said right now. ZeroDive stays open and goes on listening."""
+        """The stop button: end the task, a question, the talking and what is being said right now, and turn the microphone off.
+        ZeroDive hears nothing until the microphone button is clicked. The bar stays."""
         self.stops += 1
+        listening, self.want_listen = bool(self.ear and self.ear.on), False    # also when the voice is still being loaded
+        active = bool(listening or self.busy or self.running or self.opening or self.waiting or self.words or not self.jobs.empty()
+                      or getattr(self.mouth, "saying", False) or self.agent and (self.agent.runner.marks or self.agent._pursuing))
+        self.notice, self.notice_until = "Stopped. Mic is off" if active else "Nothing to stop", time.perf_counter() + 1.5
         if self.ear:
-            self.ear.forget()
+            self.ear.close() if listening else self.ear.forget()
         self._partial("")
         asked, self.waiting = self.waiting, ""
         self._halt("you pressed stop")
         if asked:
             self.answers.put(None)                 # after the stop, so that this is no answer
+        self._show_status()
+
+    def _halts(self, words: str) -> bool:
+        """"Wait" and "don't do it" end what runs. As the answer to a question they mean something else."""
+        return bool((self.busy or self.interrupted) and not self.waiting and means_halt(words))
 
     def _halt(self, reason: str) -> None:
-        self.interrupted = ""
+        self.interrupted, self.typing_along = "", None
         if self.mouth:
             self.mouth.hush()
         self.asides += 1                           # what is being answered on the side is over too
@@ -1396,12 +1480,13 @@ class App:
         for job in waiting:
             if isinstance(job, Model) or job == FORGET:      # but a newly chosen model stays chosen
                 self.jobs.put(job)
-            elif self._is_request(job) and job[2]:
+            elif self._is_request(job) and job[2] and not self.running:
                 self.busy = False                  # it was only getting ready for this one
                 self._show_status()
-        if (self.busy or self.opening) and self.agent:
+        if (self.busy or self.opening or self.running) and self.agent:
+            self.halted = reason
             self.agent.hands.stop(reason)
-        if not self.busy and self.agent:
+        if not (self.busy or self.running) and self.agent:
             self.jobs.put(None)                    # take the drawings off the screen, and let go of the goal
 
     def _peeked(self, text: str, paused: bool) -> bool:            # from the ear's threads
@@ -1410,7 +1495,7 @@ class App:
             return False
         if self.busy:
             words = plain(text)
-            if not (paused and means_stop(words) or re.match(
+            if not (paused and means_halt(words) or re.match(
                     r"^(?:(?:please|okay|ok|now|hey|zero dive|zerodive) )*(?:stop (?:now|it|that|playing)|"
                     r"(?:no )?not (?:this|that|there)|wrong (?:one|button|window|level)|go back|quit (?:this|the)|"
                     r"(?:don't|do not) (?:click|press|type|send|search|scroll|open|close|play|restart|reset))\b", words)):
@@ -1421,12 +1506,135 @@ class App:
         if re.search(r"\b(?:no|not|don't|never|instead|wait|stop|cancel|actually|unless|until|if)\b", plain(text)):
             return False
         name = opens_first(text, paused) or opens_first(plain(text), paused)
-        title = self.agent.runner.apps.exact(name) if name else ""
+        apps = self.agent.runner.apps
+        title = apps.exact(name) if name else ""
+        if not title and not paused and (name := opens_first(plain(text), True)):     # "open Brave", and more is still to come
+            title = apps.sure(name)
         motion = "" if title else early_motion(text, paused)
         generation = self.stops
         if title or motion:
             self.ui.put(lambda: generation == self.stops and self._open_early(title, motion))
         return bool(title or motion)
+
+    typing_along = None                            # the dictation that is going on
+
+    def _dictate(self, text: str, paused: bool, sentence) -> bool:         # from the ear's threads
+        """"Keep typing as I speak": from there on, what is said is text for the program in front. True when this sentence is that."""
+        now = self.typing_along
+        if now and (not now.ended or any(s.sentence is sentence for s in now.said)):
+            sentence.taken = True                  # what is said after a pause is a sentence of its own
+            now.hear(text, sentence, sure=paused)
+            return True
+        if (not self.agent or self.waiting or self.closing or self.typing or self.draft or self.panel.shown
+                or getattr(self, "_speech_turn", self.stops) != self.stops):
+            return False
+        if dictation.begins(text) is None:
+            return not self.busy and dictation.might_begin(text)
+        sentence.taken = True
+        self._type_along(sentence).hear(text, sentence, sure=paused)
+        return True
+
+    def _type_along(self, sentence):
+        now = self.typing_along = dictation.Dictation(sentence, lambda: now is self.typing_along and bool(self.ear and self.ear.on))
+        generation = self.stops
+
+        def begin():
+            if generation != self.stops or self.closing or self.typing_along is not now:
+                return
+            self.asides += 1
+            if self.busy:                          # it only got ready for the first words of this, or it is something older
+                self.agent.hands.stop(NEW_WORDS)
+            self._unfinished()                     # nor does anything wait in a line
+            self.jobs.put(now)
+            self._add("step", "I type what you say. To end it, say \u201cstop typing\u201d or press Esc.")
+        self.ui.put(begin)
+        return now
+
+    def _run_dictation(self, now) -> None:         # on the agent's thread
+        def begin():
+            self.busy, self.timer = True, "Typing what you say\u2026"
+            self._reachable()
+            self._show_status()
+        self.ui.put(begin)
+        self._go_behind()
+        start = time.perf_counter()
+        try:
+            problem = now.run(self.agent) if now is self.typing_along else ""
+        except Stopped as e:
+            problem = "" if str(e) in (NEW_WORDS, "you pressed stop", "you pressed Esc", "you said stop") else str(e)
+        except Exception as e:  # noqa: BLE001 - keep the window alive, and say what went wrong
+            problem = f"{type(e).__name__}: {e}"
+        if now is self.typing_along:
+            self.typing_along = None
+        self._log_speech(by="dictation", pieces=now.count, seconds=round(time.perf_counter() - start, 1), **({"problem": problem} if problem else {}))
+
+        def end():
+            self.busy, self.timer = False, ""
+            self._reachable()
+            self._add("bad" if problem else "step", f"I could not type along: {problem}." if problem else "I stopped typing along.", True if problem else False)
+            self._show_status()
+        self.ui.put(end)
+
+    sofar = None                                   # the steps of the present sentence that are being done already
+
+    def _progress(self, text: str, paused: bool, sentence) -> bool:       # from the ear's threads
+        """Do every step as soon as it has been said. True when this sentence is done that way."""
+        mine = self.sofar and self.sofar.sentence is sentence
+        if (not self.agent or not self.agent.model or self.waiting or self.interrupted or not mine and (self.busy or self.agent._pursuing)
+                or getattr(self, "_speech_turn", self.stops) != self.stops):
+            return False
+        words, begins = first_steps(text, paused)
+        generation = self.stops
+
+        def go():
+            now = self.sofar
+            if generation != self.stops or self.closing or self.waiting or sentence.taken:
+                return
+            if now and now.sentence is sentence:
+                if len(words) <= len(now.words):
+                    return
+                if now.ended and self.busy:
+                    return                         # the request itself is being done by now
+                now.words = words
+                if not now.ended:
+                    return                         # the one that runs goes on with it
+            elif self.busy or self.typing or self.draft or self.panel.shown or not all(isinstance(x, Early) for x in list(self.jobs.queue)):
+                return
+            now = self.sofar = Sofar("", time.perf_counter(), generation=generation, words=words, sentence=sentence)
+            now.over = lambda: self._is_over(now)
+            self.jobs.put(now)
+        if words:
+            self.ui.put(go)
+        return bool(begins or mine)
+
+    def _is_over(self, so_far) -> bool:
+        """Must the early steps make way? Not when the whole sentence turns out to be just these steps."""
+        if so_far.generation != self.stops or self.closing or self.interrupted:
+            return True
+        for job in list(self.jobs.queue):
+            if self._is_request(job):
+                whole = job[2].known() if job[2] and job[2] is so_far.sentence else None
+                if whole is None or whole and plain(first_steps(whole, True)[0]) != plain(so_far.words):
+                    return True
+        return False
+
+    def _do_early(self, task) -> None:
+        self.opening = True
+        try:
+            while not task.over():
+                words = task.words
+                self.agent.begin(task)
+                self._log_speech(by="early steps", action=words, confirmed=bool(self.agent._finished), seconds=round(time.perf_counter() - task.at, 2))
+                if task.words == words or not self.agent._finished:
+                    break
+        except Exception as e:  # noqa: BLE001 - the whole request still comes
+            print("could not begin early:", type(e).__name__, e)
+        finally:
+            task.ended, self.opening = True, False
+
+    def _may_ask(self) -> bool:
+        """Is it worth asking the online service in the middle of a sentence? During a task it may be a correction."""
+        return not (self.waiting or self.interrupted or self.typing or self.draft or self.panel.shown or self.closing or not self.agent)
 
     def _preview(self, text, sentence):
         """Use the regular model for any stable request. No model output runs on a draft."""
@@ -1436,7 +1644,8 @@ class App:
                     or sentence.taken or sentence.text is not None or self.closing or self.busy
                     or self.waiting or self.interrupted or self.typing or self.draft or self.panel.shown
                     or not self.agent or not self.agent.model or not all(isinstance(x, Early) for x in list(self.jobs.queue))
-                    or means_stop(text) or plain(text) in NEW_CHAT or voice_wish(text)[0] is not None):
+                    or means_stop(text) or plain(text) in NEW_CHAT or MIC_QUESTION.fullmatch(plain(text))
+                    or voice_wish(text)[0] is not None or chat_wish(text) is not None or quit_wish(text)):
                 return
             sentence.planning = True
             self.busy, self.timer = True, ""
@@ -1527,7 +1736,8 @@ class App:
             if isinstance(job, Model):
                 self.jobs.put(job)
         self.asides += 1
-        if self.agent and (self.busy or self.waiting):
+        if self.agent and (self.busy or self.waiting or self.opening or self.running):
+            self.halted = NEW_CHAT_ASKED
             self.agent.hands.stop(NEW_CHAT_ASKED)
             if self.waiting:
                 self.waiting = ""
@@ -1540,12 +1750,13 @@ class App:
 
     def toggle_mic(self) -> None:
         if not self.ear:
+            self.want_listen = self.want_voice       # it begins once the voice is loaded
             return
         try:
             self.ear.close() if self.ear.on else self.ear.open()
         except Exception as e:  # noqa: BLE001 - no microphone, or the privacy settings block it
             self._add("bad", f"The microphone did not open: {e}")
-        if self.ear.on and self.ear.unmuted:
+        if self.ear.on and getattr(self.ear, "unmuted", False):
             self.ear.unmuted = False
             self._add("step", f"{self.ear.device} was muted in Windows; ZeroDive turned it back on.")
         self.words = ""
@@ -1697,19 +1908,28 @@ class App:
         eyes.screen.covered = self._covered
         self.agent = Agent(self.model, eyes, Hands(), confirm=self._confirm, ask=self._ask, overlay=overlay,
                            show=lambda s: self.ui.put(lambda: self._add("step", s, None)), say=self._tell,
-                           live=models.CONFIG.get("ZERODIVE_LIVE", "1") != "0")     # background screen observer (live.py)
+                           live=models.CONFIG.get("ZERODIVE_LIVE", "1") != "0")     # background screen observer (scene_stream.py)
+        self.agent.workflows = Workflows(Path.home() / ".zerodive-workflows.sqlite3")
         self.agent.hands.aside, self.agent.hands.on_bar = self._aside, self._on_bar
+        self.pointing = Pointing(lambda: self.agent.hands.sent, lambda: getattr(self.ear, "last_voice", 0.0))
+        self.agent.pointing = self.pointing.spot
         self.agent.hands.on_pause, self.agent.hands.hold = self._pause, lambda: self.panel.shown or bool(self.typing)
         self.agent.runner.on_timer = self._timer
+        self.agent.runner.on_quit = lambda: setattr(self, "leaving", True)
         self.agent.write_out = self._write_out
         self.agent.on_ignore, self.agent.screen_reader = self._ignored, self.screen_reader
-        self.agent.newer = lambda: bool(self.interrupted) or any(self._is_request(job) for job in list(self.jobs.queue))
+        self.agent.newer = lambda: self.closing or bool(self.interrupted) or any(self._is_request(job) for job in list(self.jobs.queue))
+        self.agent.halted = lambda: self.halted
         self.overlay, self.eyes = overlay, eyes
-        if self.model and self.model.provider == "codex":
+        if self.model and self.model.provider == "codexbridge":
             try:
-                codex_bridge.start()        # a saved Codex model must keep working after a restart
+                codex_bridge.start()        # a saved Codex bridge model must keep working after a restart
             except Exception:  # noqa: BLE001 - the bridge page can still start it by hand
                 pass
+        if models.CONFIG.get("ZERODIVE_IDLE_FPS") == "1" and not self.closing:
+            eyes.screen.foreground_stream = self.foreground_stream = ForegroundStream(
+                eyes.screen, lambda: not self.closing and self.model and self.model.vision
+                and models.CONFIG.get("ZERODIVE_VISION") != "never")
         if self.model:
             self.model.warm()
             threading.Thread(target=self._prime_prompt, args=(self.model,), daemon=True).start()
@@ -1721,15 +1941,35 @@ class App:
             except queue.Empty:
                 self.agent.runner.follow_marks()
                 continue
+            self.halted = ""                       # that was about the one before
+            if self.closing or task == QUIT:
+                try:
+                    overlay.close()
+                finally:
+                    eyes.close()
+                self.ui.put(self.root.destroy)
+                return
             if task is None:
                 self.agent.runner.clear_marks()
                 self.agent.end_goal(STOPPED)
+                self.agent._begun, self.agent._finished = (), None
                 continue
             if isinstance(task, Model):
                 old = self.agent.model
                 self.agent.use(task)
                 if old and old is not task:
                     old.close()
+                continue
+            if isinstance(task, dictation.Dictation):
+                self.running = True
+                try:
+                    self._run_dictation(task)
+                finally:
+                    self.running = False
+                continue
+            if isinstance(task, Sofar):
+                if task.generation == self.stops:
+                    self._do_early(task)
                 continue
             if isinstance(task, Early):
                 if task.generation == self.stops and time.perf_counter() - task.at < 3:
@@ -1746,12 +1986,19 @@ class App:
                 self.agent.new_chat()
                 self.agent.runner.clear_marks()
                 continue
-            if task == QUIT:
-                overlay.close()
-                eyes.close()
-                self.ui.put(self.root.destroy)
-                return
-            self._run(*task)
+            self.running = True
+            try:
+                self._run(*task)
+            finally:
+                self.running = False
+
+    def _go_behind(self) -> None:
+        """The user clicked on the bar: bring back the window they were in."""
+        front = desktop.foreground()
+        if not self.panel.shown and not self.draft and (not front or desktop.pid_of(front) in desktop.OWN_PIDS):
+            behind = self.behind if desktop.exists(self.behind) else next((x.hwnd for x in desktop.windows()), 0)
+            if behind:
+                desktop.activate(behind)
 
     def _run(self, task: str, during: str = "", sentence=None, spoken: bool = False) -> None:
         self.doing = f"{during} ... {task}"[-6000:] if during and not Instructions.read(task).replace else task
@@ -1763,11 +2010,7 @@ class App:
             self._reachable()
             self._show_status()
         self.ui.put(begin)
-        front = desktop.foreground()
-        if not self.panel.shown and not self.draft and (not front or desktop.pid_of(front) in desktop.OWN_PIDS):
-            behind = self.behind if desktop.exists(self.behind) else next((x.hwnd for x in desktop.windows()), 0)
-            if behind:
-                desktop.activate(behind)
+        self._go_behind()
         enabled = getattr(self, "generalist_on", False)
         agent = getattr(self, "generalist_agent", generalist.DEFAULT_AGENT)
         route = generalist.plan(task, enabled, agent)
@@ -1779,8 +2022,11 @@ class App:
             elif route and route.kind == "delegate":
                 out = self._delegate(route, task, during, sentence, spoken)
             else:
+                exact = (lambda: self._exact(sentence)) if sentence else None
+                if exact:
+                    exact.known = sentence.known       # the same words, without waiting for them or taking them
                 try:
-                    out = self.agent.run(task, during, (lambda: self._exact(sentence)) if sentence else None, spoken)
+                    out = self.agent.run(task, during, exact, spoken)
                 except Exception as e:  # noqa: BLE001 - keep the window alive, and say what went wrong
                     self.agent.hands.disarm()
                     out = Outcome("failed", f"Something broke inside ZeroDive: {type(e).__name__}: {e}")
@@ -1824,6 +2070,9 @@ class App:
                     self._announce("Stopped.")
             self._make_room(marks or [])
             self._show_status()
+            leaving, self.leaving = self.leaving, False
+            if leaving and good and not replaced:      # after a failure the user has something to read first
+                self.quit()
         self.ui.put(end)
 
     def _stopped_reason(self) -> str:
@@ -1920,10 +2169,14 @@ class App:
         except Exception:  # noqa: BLE001 - never at the cost of the window
             pass
 
+    pointing = None                                # where the user's mouse is while they speak
+
     def _warm(self) -> None:
         """The user starts to speak: open the connection to the model and keep its system-prompt cache warm,
         so that the request starts with a cached prefix when the sentence is finished."""
         self._speech_turn = self.stops
+        if self.pointing:
+            self.pointing.start()
         model = self.model if not self.agent else self.agent.model
         if model and not self.busy:
             self._prime_prompt(model)
@@ -1945,10 +2198,12 @@ class App:
         try:
             from .voice import OnPC, services
             found = services()
+            if not any(found.values()):
+                raise RuntimeError(f"{models.speech_title(models.ears())} is chosen, but its key is missing. Right-click the bar to add it or to choose another")
             own = found["careful"]
             if isinstance(own, OnPC):              # have it ready before the first word
                 if not own.here():
-                    self.ui.put(lambda: self._add("step", f"Downloading the speech model for this {PC}, only this once (32 MB)\u2026"))
+                    self.ui.put(lambda: self._add("step", f"Downloading the speech model for this {PC}, only this once (36 MB)\u2026"))
                 if problem := own.check():
                     raise RuntimeError(f"the speech model could not be made ready ({problem})")
             ear = self._new_ear(found)
@@ -1960,27 +2215,19 @@ class App:
 
         # With a screen reader, the microphone waits for its key: it would hear the screen reader and take that for requests.
         self.ui.put(lambda: (self._use_ear(ear, self.want_listen and not self.screen_reader), self._greet()))
-        self._load_quick(ear)
-
-    def _load_quick(self, ear) -> None:
-        """The small model that listens in while the user speaks. Nobody waits for it: without it, a request begins when it is over."""
-        from .voice import OnPC
-        if ear.live or ear.quick:
-            return
-        quick = OnPC()
-        if not quick.here():
-            self.ui.put(lambda: self._add("step", f"Downloading a small speech model for this {PC}, only this once (32 MB). It lets me start while you still speak\u2026"))
-        if not (problem := quick.check()):
-            self.quick = ear.quick = quick
-        else:
-            self.ui.put(lambda: self._add("bad", f"Live local drafts unavailable. Waiting for the transcription service. {problem[:120]}"))
 
     def _new_ear(self, found: dict):
-        from .voice import Ear, OnPC
-        ear = Ear(self.heard, lambda text: self.ui.put(lambda: self._partial(text)), public=self._app_names, **found)
+        from .voice import Careful, Ear
+        def partial(text):
+            # The first words of an online model may still change. They are for planning only.
+            if text and not ear.live:
+                text = "Listening…"
+            self.ui.put(lambda: self._partial(text))
+        ear = Ear(self.heard, partial, public=self._app_names, **found)
         ear.started, ear.wrote, ear.trouble, ear.peeked = self._warm, self._log_speech, self._not_heard, self._peeked
-        ear.preview = self._preview
-        ear.quick = ear.careful if isinstance(ear.careful, OnPC) else self.quick
+        ear.preview, ear.progress, ear.dictate = self._preview, self._progress, self._dictate
+        if type(ear.careful) is Careful:
+            ear.scout, ear.scouting = Careful(ear.careful.model, ear.careful.provider), self._may_ask
         return ear
 
     def _use_ear(self, ear, on: bool) -> None:            # on the window's thread
@@ -2153,6 +2400,9 @@ class App:
         if self.closing:
             return
         self.closing = True
+        self.shutdown.set()
+        self.stops += 1
+        self.asides += 1
         desktop.let_go()
         try:
             stopper = threading.Thread(target=codex_bridge.stop, daemon=True)   # only a bridge this process started
@@ -2163,11 +2413,14 @@ class App:
         if self.agent:
             self.agent.hands.stop("ZeroDive was closed")
         self.answers.put(None)
-        if self.ear:
-            self.ear.close()
+        self.jobs.put(QUIT)
+        if self.foreground_stream:
+            self.foreground_stream.close()
         if self.mouth:
             self.mouth.hush()
-        self.jobs.put(QUIT)
+        if self.ear:
+            with contextlib.suppress(Exception):
+                self.ear.close()
         self.back.visible(False)
         if getattr(self, "tasks", None):
             self.tasks.close()
@@ -2184,14 +2437,28 @@ class App:
         self.root.after(20, self._last_poll)
 
 
+def _exit_app() -> None:
+    """Reap only our own helpers. The OS releases the instance lock at exit."""
+    try:
+        children = multiprocessing.active_children()
+        for child in children:
+            with contextlib.suppress(OSError, ValueError):
+                child.terminate()
+        deadline = time.monotonic() + 0.2
+        for child in children:
+            with contextlib.suppress(OSError, ValueError):
+                child.join(max(0, deadline - time.monotonic()))
+                if child.is_alive():
+                    child.kill()
+    finally:
+        os._exit(0)
+
+
 def _leave(app: App) -> None:
-    """Closed in the middle of a task, the agent may still be waiting for the model's reply. Do not wait with it."""
-    while not app.closing:
-        time.sleep(0.2)
-    time.sleep(3)
-    for child in multiprocessing.active_children():
-        child.terminate()
-    os._exit(0)
+    """Allow input cleanup, but never wait on a network reply or audio driver."""
+    app.shutdown.wait()
+    time.sleep(0.6)
+    _exit_app()
 
 
 def start(spec: str = "", voice: bool = True) -> int:
@@ -2205,4 +2472,4 @@ def start(spec: str = "", voice: bool = True) -> int:
     app = App(model, problem, voice)
     threading.Thread(target=_leave, args=(app,), daemon=True).start()
     app.root.mainloop()
-    os._exit(0)              # everything is closed by now; waiting for the network threads would take seconds
+    _exit_app()

@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/Windows-0078D4" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-new-000000?logo=apple&logoColor=white" alt="macOS, new">
   <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white" alt="Python 3.13">
-  <img src="https://img.shields.io/badge/unit_tests-958%2F958-2ea44f" alt="958 of 958 unit tests pass">
+  <img src="https://img.shields.io/badge/unit_tests-2280%2F2280-2ea44f" alt="2280 of 2280 unit tests pass">
   <img src="https://img.shields.io/badge/OpenDive_tasks-56%2F56-2ea44f" alt="56 of 56 OpenDive tasks in the latest run">
 </p>
 
@@ -145,9 +145,9 @@ How requests are routed (`zerodive/generalist.py`):
 - **Desktop profile, measured on the same PC (Fast, 3 rounds, this desktop's front window in Firefox):** scene read
   median **0.25 s**, TTFT **0.66 s**, model part **0.67 s**, total first action median **0.91 s** (p90 0.98 s, 9/12
   actions — the three misses are the "Type in a field" task: the real window has no Name field), prompt cached 76%.
-- **Code:** `zerodive/benchmark.py` (new: protocol, profiles, scenes, timing, summary, save/load),
+- **Code:** `zerodive/first_action.py` (new: protocol, profiles, scenes, timing, summary, save/load; imported as `benchmark` in `app.py` and `panel.py` so it does not collide with upstream's `zerodive/benchmark.py` for Human Benchmark games),
   `App.start_benchmark(rounds, profile)` in `zerodive/app.py`, the Benchmark row, profile pill and page in
-  `zerodive/panel.py`, `tests/test_benchmark.py` (17 tests).
+  `zerodive/panel.py`, `tests/test_first_action.py` (17 tests).
 
 ### 5. Provider handling and system-prompt caching
 
@@ -179,15 +179,13 @@ How requests are routed (`zerodive/generalist.py`):
   `Model` from the same captured spec/capabilities, so it runs with the current provider and model without sharing
   the agent's request state.
 
-### 6. Codex subscription through a local bridge (Quick bridge)
+### 6. Codex bridge through a local OpenAI-compatible server (Quick bridge)
 
-- **What it is:** a second brain for ZeroDive that uses the **Codex CLI's ChatGPT login** (your Codex subscription)
-  instead of an API key. A local OpenAI-compatible bridge bundled with this fork (`zerodive/codex_bridge.py`, stdlib
+- **What it is:** the fork's own **Codex bridge** provider (`codexbridge`), a second way to use the **Codex CLI's ChatGPT login** as ZeroDive's model. A local OpenAI-compatible bridge bundled with this fork (`zerodive/codex_bridge.py`, stdlib
   only) listens on `http://127.0.0.1:8792/v1`; it keeps one `codex app-server` child alive and runs each chat
   completion as a fresh ephemeral, read-only, tool-free Codex thread (`isolatedDynamicTools`, no shell, no files, no
-  inherited tools), streaming its text back as ordinary OpenAI SSE chunks. It is separate from the Generalist bridge:
-  that one still hands non-desktop requests to the Codex CLI; this one lets Codex be ZeroDive's own model.
-- **First install is one button:** right-click the bar → **Provider** → **Codex subscription** → the Codex bridge page
+  inherited tools), streaming its text back as ordinary OpenAI SSE chunks. Upstream now also ships its own native **ChatGPT (via Codex)** provider (`codex`, in `zerodive/codex.py`) that talks to the Codex CLI directly. Both appear in the provider list: **ChatGPT (via Codex)** is upstream's direct integration, while **Codex bridge** is this fork's local bridge (also usable by any other OpenAI-compatible client). Both are separate from the Generalist bridge: that one hands non-desktop requests to Hermes or the Codex CLI; these let Codex be ZeroDive's own model.
+- **First install is one button:** right-click the bar → **Provider** → **Codex bridge** → the bridge page
   shows *Not connected yet* and a blue **Quick bridge** button. Clicking it checks that the Codex CLI is installed
   (`npm install -g @openai/codex`) and signed in (`codex login`), starts the bridge if it is not running, loads the
   models your subscription offers (9 on this PC: GPT-6.1 Terra, GPT-6.2 Sol, GPT-6.3 Astra, …) and turns into
@@ -207,9 +205,9 @@ How requests are routed (`zerodive/generalist.py`):
 - **Run it as a general local bridge** (for any OpenAI-compatible client): `.venv\Scripts\python -m zerodive.codex_bridge`
   prints the URL and serves `/health`, `/v1/models`, `/v1/chat/completions` until Ctrl+C. Port/address overrides:
   `ZERODIVE_CODEX_BRIDGE_PORT`, `ZERODIVE_CODEX_URL`, `ZERODIVE_CODEX` (CLI path). Code: `zerodive/codex_bridge.py`,
-  the `"codex"` provider row and model list in `zerodive/models.py`, the bridge page and Quick bridge check in
+  the `"codexbridge"` provider row and model list in `zerodive/models.py`, the bridge page and Quick bridge check in
   `zerodive/panel.py`, startup auto-start and shutdown in `zerodive/app.py`, `tests/test_codex_bridge.py` (16 tests),
-  `tests/test_codex_provider.py` (10 tests).
+  `tests/test_codex_provider.py` (10 tests). Upstream's separate native provider `"codex"` (`zerodive/codex.py`, `tests/test_codex.py`) stays unchanged beside it.
 
 ### 7. Faster first actions without a live model (observer, proof reuse, prompt)
 
@@ -217,7 +215,7 @@ This is the "Skydive-style harness" step that works with ordinary stateless chat
 would be the next step. Everything here is safe by construction: the observer never sends input, and the runner's
 own checks stay in charge.
 
-- **Live screen observer (`zerodive/live.py`, `SceneStream`).** While a task runs, a background reader reads the
+- **Live screen observer (`zerodive/scene_stream.py`, `SceneStream`).** (Upstream's `zerodive/live.py` is a separate feature, `LiveVision`; both run alongside each other.) While a task runs, a background reader reads the
   front window's controls at a few hertz on its own control-only reader (no screen capture), independent of the
   agent's reader. Every snapshot records when its read began and ended. The loop calls `invalidate()` whenever an
   action starts or ends (and after settling), and `latest()` hands out a snapshot only if its read *began after* that
@@ -244,15 +242,17 @@ own checks stay in charge.
   **0.91 s median** first action (synthetic profile: 0.67 s). The remaining lower bound with stateless chat models
   is one inference per new screen state: a state Skydive-class 0.2–0.4 s reaction needs a live/realtime model session
   that is fed the screen continuously; `SceneStream` is the piece a later `LiveBrain` would plug into.
-- **Tests:** `tests/test_live.py` (17 tests: observer staleness/pause/error isolation/own-reader cleanup, proof and
-  stream reuse rules, refusal handling, prompt rules, agent wiring). Code: `zerodive/live.py`, `zerodive/runner.py`
-  (`_noted`, `look(prefetched)`, `is_news`), `zerodive/agent.py` (`_start_live`, `_do`, `_loop`, `SYSTEM`),
+- **Tests:** `tests/test_scene_stream.py` (18 tests: observer staleness/pause/error isolation/own-reader cleanup, proof and
+  stream reuse rules, refusal handling, prompt rules, agent wiring). Code: `zerodive/scene_stream.py`, `zerodive/runner.py`
+  (`_noted`, `look(prefetched)`, `is_news`), `zerodive/agent.py` (`_start_live`, `_do`, `_loop`, `system_prompt`),
   `zerodive/eyes.py` (`Eyes(screen=False)`), `zerodive/app.py` (passes `live=` to the agent).
 
-- **Upstream integration (merged from `upstream/main` `7332016`):** upstream's instruction handling, task verification,
-  subtasks and timers, written answers, stop button, open-while-speaking, visual click checks, shape list and on-PC reflex
-  skills now sit alongside these fork features. The live observer, proof-scene reuse, prompt-cache warming, Codex
-  subscription bridge and the benchmark GUI/profile are kept on top of them.
+- **Upstream integration (merged `upstream/main` `1dd514e`, 31 Dec 2026):** upstream's full 27-31 Dec work now sits
+  under these fork features: streaming voice steps, dictation, TinyASR local speech, live/adaptive vision, whole-chat
+  memory, form checks, quick programs, local plans, named workflows, the native ChatGPT (via Codex) provider, and the
+  larger test suite (1697 upstream tests). The fork's scene observer, proof-scene reuse, prompt-cache warming, OpenCode Go
+  provider, Codex bridge, generalist bridge, microphone fixes, shortcuts, UI polish and first-action benchmark are kept
+  on top of them.
 
 ### 8. Headset microphone priority and the floating close button
 
@@ -352,10 +352,10 @@ own checks stay in charge.
 
 - `git remote -v`: `upstream` is `https://github.com/ZeroTheGOAT/zero-dive.git`. This working copy is a local fork;
   add your own GitHub repository as `origin` when you want to push it.
-- Added/changed files: `zerodive/generalist.py`, `zerodive/shortcuts.py`, `zerodive/benchmark.py`, `zerodive/live.py`,
-  `zerodive/codex_bridge.py`, `zerodive/microphone.py`, `zerodive/taskbubble.py` (new), `zerodive/models.py` (OpenCode Go + Codex subscription providers,
-  `_system_message`, `prime`, cached-token parsing, `_drop_unsupported` fallback), `zerodive/agent.py`
-  (`system_prompt`, `describe(..., others=)`, live observer session, prompt speed rules), `zerodive/runner.py`
+- Added/changed files: `zerodive/generalist.py`, `zerodive/shortcuts.py`, `zerodive/first_action.py`, `zerodive/scene_stream.py`,
+  `zerodive/codex_bridge.py`, `zerodive/microphone.py`, `zerodive/taskbubble.py` (new), `zerodive/models.py` (OpenCode Go + `codexbridge` providers,
+  `_system_message`, `prime`, cached-token parsing, `_drop_unsupported` fallback; upstream's native `codex` provider beside them), `zerodive/agent.py`
+  (`system_prompt`, `describe(..., others=)`, scene observer session, prompt speed rules), `zerodive/runner.py`
   (proof-scene reuse, `is_news` scene), `zerodive/eyes.py` (`Eyes(screen=False)`), `zerodive/panel.py` (single-row
   bridge entry + bridge page, shortcut page with the second-press toggle, Benchmark row + page + profile pill, Codex
   bridge page + Quick bridge, keyless provider rows, green "On" status values, no "Close ZeroDive" row),
@@ -363,15 +363,13 @@ own checks stay in charge.
   re-registration, `start_benchmark`, `_prime_prompt`, Codex bridge auto-start/stop, `live=` agent flag, close button
   inside the bar's right end, quiet-minute fold, compact pill with Listening state, task card), `zerodive/ink.py` +
   `zerodive/mac_ink.py` (`Canvas.move`), `zerodive/win32.py` + `zerodive/mac.py` (configurable, stoppable hotkey
-  listener), `tests/test_generalist.py` (64 tests), `tests/test_shortcuts.py` (81 tests), `tests/test_benchmark.py`
-  (17 tests), `tests/test_prompt_cache.py` (14 tests), `tests/test_live.py` (18 tests), `tests/test_codex_bridge.py`
+  listener), `tests/test_generalist.py` (64 tests), `tests/test_shortcuts.py` (81 tests), `tests/test_first_action.py`
+  (17 tests), `tests/test_prompt_cache.py` (14 tests), `tests/test_scene_stream.py` (18 tests), `tests/test_codex_bridge.py`
   (16 tests), `tests/test_codex_provider.py` (10 tests), `tests/test_microphone.py` (25 tests), `tests/test_ui_polish.py`
   (40 tests), `.env.example`, `README.md`, `docs/guide.md`. From upstream's main line (merged):
   `zerodive/instructions.py`, `reflex.py`, `result.py`, `shapes.py`, `rhythm.py`, `timer.py`, `files.py`, the updated
   launcher (`ZeroDive.exe`) and all upstream tests and docs (benchmarks, games, safety).
-- Tests: `.venv\Scripts\python -m pytest -q tests` (958 tests: 673 shared with upstream, including 239 that upstream added,
-  plus 285 fork-only: generalist 64, shortcuts 81, benchmark 17, prompt cache 14, live observer 18, Codex bridge 16,
-  Codex provider 10, microphone/close button 25, UI polish 40).
+- Tests: `.venv\Scripts\python -m pytest -q tests` (2280 tests: upstream's 1697 plus the fork's tests for the first-action benchmark, prompt cache, scene observer, Codex bridge/provider, generalist bridge, shortcuts, microphone/close button and UI polish).
 
 
 ## See it
@@ -394,7 +392,7 @@ The screenshots show the real app working in real programs, with DeepSeek V4.1 F
 - **Reacts on your PC.** Catching moving things, matching cards, sliding puzzles, snake and dragging through a maze run on your PC without asking the AI at every step.
 - **Checks itself.** Each step is checked, and "done" needs a passed check or a fresh look at the screen.
 - **Ignores what is not for it.** Talk to someone else or play a video, and the AI leaves it alone and goes on with its task.
-- **Gives way to you.** Touch the mouse and it lets go, then carries on when you stop.
+- **Gives way to you.** While you move the mouse, ZeroDive can still look and answer questions. Clicks and typing wait until you stop.
 - **Remembers the goal.** "Faster" or "not there, further north" continues the same task.
 - **Optional screen reader support.** Press `Ctrl+Alt+Shift+G` on Windows or `Control+Option+Shift+G` on Mac to open the typing bar and hear settings and answers. [See testing limits](docs/safety.md#limits).
 - **Works with your model.** DeepSeek, OpenRouter, OpenAI, Anthropic, Google Gemini, Moonshot, Fireworks, Groq, Ollama, LM Studio, or any other OpenAI-compatible address.
@@ -421,7 +419,7 @@ python -m venv .venv
 copy .env.example .env
 ```
 
-1. Put one key in `.env`. DeepSeek or OpenRouter is the cheapest start. Voice works without a key: a small free model then writes down your speech on your PC (32 MB, downloaded once). A transcription service, chosen by right-clicking the bar, hears names and accents better.
+1. Put one key in `.env`. DeepSeek or OpenRouter is the cheapest start. Voice works without a key: a small free model then writes down your speech on your PC (36 MB, downloaded once). A transcription service, chosen by right-clicking the bar, hears names and accents better.
 2. Check everything: `.venv\Scripts\python -m zerodive doctor`
 3. Only for a model set in `.env`: `.venv\Scripts\python -m zerodive calibrate`. Models chosen in the window are checked by themselves.
 4. Double-click `ZeroDive.exe`. Keep it in this folder; for the desktop or taskbar, make a shortcut to it or pin it. It shows up as ZeroDive in Task Manager. `launcher\build.cmd` builds it again from [its source](launcher/ZeroDive.cs).
@@ -436,9 +434,10 @@ copy .env.example .env
 | "What is 47 times 12?" | Works it out and tells you |
 | "Which button gives me the square root?" | Circles it, and does not press it |
 | "Okay, press it for me" | Presses it |
+| "Play this game for me" on a wosu! or WebOsu tab | Starts watching for rings locally. Ask during the lead-in, before the first circle appears. Use the default Z and X keys in signed-out, offline practice. |
 | "Draw a circle around the dog", "make it blue and thicker" | Draws on the screen, then changes the drawing |
 | "Close this tab", "minimize Notepad" | Clicks the window's own button |
-| "You can reset as many times as you want" | Stops asking about that step for this task |
+| "You can reset as many times as you want" | Stops asking about that step |
 | "Don't reset, continue" | Skips that step and goes on |
 | "Stop", or press Esc | Stops |
 
@@ -547,11 +546,11 @@ A run cost about $0.02. We used pages of this kind to find and fix mistakes, as 
 
 ### Other test results
 
-We measured the desktop tasks below on one Windows PC on 24 December 2026 and reran the unit tests on 26 December. The [Mac test runs](https://github.com/ZeroTheGOAT/zero-dive/actions/workflows/mac.yml) cover installation, real apps, keyboard shortcuts and the ZeroDive bar on Apple silicon and Intel.
+We measured the desktop tasks below on one Windows PC on 24 December 2026 and reran the unit tests on 31 December. The [Mac test runs](https://github.com/ZeroTheGOAT/zero-dive/actions/workflows/mac.yml) cover installation, real apps, keyboard shortcuts and the ZeroDive bar on Apple silicon and Intel.
 
 | Test | Result |
 |---|---|
-| Unit tests on Windows | 958/958 on this fork (673 shared with upstream, including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py), plus 285 fork tests for the benchmark, cache, live observer, Codex bridge, microphone choice, shortcuts and UI polish) |
+| Unit tests on Windows | 2280/2280: upstream's 1697 tests merged with the fork's tests for the first-action benchmark, prompt cache, scene observer, Codex bridge, OpenCode Go / generalist bridge, microphone, shortcuts and UI polish (including [instruction handling](tests/test_instructions.py) and [live speech](tests/test_early.py)) |
 | Earlier runs on [OpenDive](https://github.com/elreco/opendive)'s desktop tasks | 55/56, then 56/56 with a median of 4.8 s |
 | [Opensky](https://github.com/saadkamal/opensky/blob/main/docs/desktop-benchmarks.md)'s 23 everyday tasks, real model | 17/22, then after fixes 20/23 and 19/23 |
 | Clicking 100 web buttons by name | 100/100 |
@@ -566,6 +565,16 @@ The OpenDive and Opensky tasks were also used to find and fix mistakes in ZeroDi
 ## How it works
 
 ZeroDive checks for changes on your computer. By default, it asks the operating system what's on screen first.
+
+For time-sensitive tasks on one screen, ZeroDive can [watch several conditions locally](docs/local-plans.md). It checks the target again before a click or field entry and waits for a separate confirmation for each result. You can ask it to watch two rows and record each one as soon as it becomes ready. For several steps in a short moment, the model can write a [small restricted program](docs/local-plans.md#quick-programs) that runs on your PC.
+
+You can also give a time limit such as “finish within 30 seconds”. For longer tasks, [optional models](docs/local-plans.md#optional-models) can handle background planning or flag new messages by meaning. Message matching is off by default.
+
+To keep notes and progress across restarts, start a [named workflow](docs/workflows.md). Type `/remember trip destination = Kyoto`, then `/work trip Check the itinerary for my saved destination`. After an interruption, `/resume trip` checks for uncertain inputs before continuing. Named workflows are stored locally in an unencrypted database. Use `/forget trip` to remove one.
+
+When ZeroDive needs a screenshot, it prepares a smaller copy for chat history in the background while the model works. For tasks with frequent visual changes, set `ZERODIVE_ADAPTIVE_FPS=1` in `.env` and restart ZeroDive. In this experimental mode the model chooses one desktop command per observation, except for known steps such as the keys of a calculator or the fields of a form, which run in one go while their controls stay where they are. It sees a fresh frame after input, even when the app looks unchanged. Extra model calls can increase latency and cost. [How adaptive vision works](docs/vision-latency.md).
+
+Set `ZERODIVE_IDLE_FPS=1` in `.env` to sample the foreground window locally while ZeroDive is open, including between requests. It targets 3 FPS and keeps the latest thumbnail in memory and checks for changes. It sends no idle frames to the model. Visual questions use a fresh screenshot. Closing ZeroDive stops sampling. This option requires a vision model and respects `ZERODIVE_VISION=never`.
 
 1. ZeroDive reads the names and positions of buttons and fields through Windows UI Automation or macOS Accessibility. It sends these details to the model as text. It can also send a screenshot when the app reports nothing, steps keep failing, the model asks to look, or you repeat a request or report a mistake. The next request starts with text again. Set `ZERODIVE_VISION=always` in `.env` to send a screenshot at every step.
 2. The model sees your current request separately from earlier tasks, screen text and recent action results. It can stream several commands in one reply.
@@ -585,9 +594,9 @@ ZeroDive checks for changes on your computer. By default, it asks the operating 
 ## Limits
 
 - ZeroDive supports Windows and macOS. The Windows benchmarks used a single display. Multi-monitor setups are unverified.
-- It reacts quickly only to what it has a built-in skill for, such as catching coloured shapes. For everything else that moves, each look and decision takes 1 to 2 seconds. Rhythm games where rings close in on circles (osu!) or notes fall in columns (osu!mania, piano tiles) have a skill of their own: the AI starts it, and code on your PC watches the screen and presses. It was measured in [a practice game](bench/rhythm_game.py) only. osu!catch and osu!taiko are not supported. Play offline and signed out, because osu! bans bots.
+- It reacts quickly only to what it has a built-in skill for, such as catching coloured shapes. For everything else that moves, each look and decision takes 1 to 2 seconds. Aim trainers (Aim Lab, KovaaK's) have a local player for shooting and tracking coloured targets, on Windows only. It played eight trainings in Aim Lab itself, failed Lightningtrack (no hits) and is untested in KovaaK's; it shoots every target it sees, so trainings about sounds, memory or sparing some targets are not covered. It refuses every other first-person game. Rhythm games with closing rings (osu!) or falling notes (osu!mania, piano tiles) use a local player. Direct play requests on recognized web osu! standard tabs can start it before the first model reply. Ring detection was tested in [a practice game](bench/rhythm_game.py) and on recorded gameplay. Slow capture and short lead-ins can still cause misses. osu!catch and osu!taiko are unsupported. Play offline and signed out, because osu! bans bots.
 - Voice is English only, and has not been tested with real people, accents or a noisy room.
-- On Windows, it cannot control programs running as administrator. On macOS, it needs [Accessibility and Screen Recording permissions](docs/mac.md#2-allow-it-to-help-you).
+- On Windows, it can open, close and minimize programs that run as administrator, but not click or type inside them. On macOS, it needs [Accessibility and Screen Recording permissions](docs/mac.md#2-allow-it-to-help-you).
 
 [More limits](docs/safety.md#limits)
 

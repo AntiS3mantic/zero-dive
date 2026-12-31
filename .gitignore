@@ -14,7 +14,23 @@ window.json
 speech_model/
 voice_model/
 
+# Games it learned on this PC
+skills/
+
+# Local test files
+realtime-bench/
+tmpzero/
+skydive-questions.txt
+
 # Made by mac/install.sh and the Mac tests
 .uv/
 .python/
 shots/
+
+# Videos make every clone slow. Only the two that the README shows belong here
+*.mp4
+*.mov
+*.mkv
+*.webm
+!docs/demo.mp4
+!docs/chimp.mp4

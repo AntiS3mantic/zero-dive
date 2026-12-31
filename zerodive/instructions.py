@@ -56,8 +56,15 @@ _REQUEST = {
     "search": r"search|google", "type": r"type|paste", "enter": r"(?:press|hit) (?:enter|return)",
     "click": r"click", "send": r"send|submit", "restart": r"retry|restart|reset|reload|refresh", "start": r"start|play|resume",
 }
-CLICK = {"click", "rightclick", "doubleclick", "hold", "drag", "set", "catch", "pairs", "arrange", "slide", "follow"}
-PLAY = {"rhythm", "steer", "catch", "pairs", "slide", "follow"}
+# "Wait, wait. Don't click anything.": only a pause, which ends when the user asks for something to be done
+_WAITS = re.compile(r"(?:(?:wait|hold on|hang on|stop|no+|hey|not yet|pause|(?:one|a|just a) (?:second|moment|sec|minute)|easy)\b[\s,.!]*)*"
+                    r"(?:don'?t|do not|never|stop|no more)\s+(?:ever |keep |please )?(?:click|start|play|resum)(?:ing|e)?"
+                    r"(?:\s+(?:on |with )?(?:anything|it|that|this|them|yet|now|for now|please)\b)*[\s,.!]*"
+                    r"(?:(?:wait|hold on|not yet|please|okay|ok|stop)\b[\s,.!]*)*")
+_GOES = re.compile(r"(?:^|[.!?,;]\s*|\b(?:and|then|now|please|just|you can|yes|okay|ok)\s+)"
+                   r"(?:go ahead|go on|go for it|proceed|continue|do (?:it|that|this|them)|complete|finish|solve|click|press|select|choose|open|play|start|resume)\b")
+CLICK = {"play", "click", "rightclick", "doubleclick", "hold", "drag", "set", "catch", "aim", "pairs", "arrange", "slide", "follow"}
+PLAY = {"play", "rhythm", "steer", "catch", "aim", "pairs", "slide", "follow"}
 
 
 def _limits(text: str) -> set[str]:
@@ -112,11 +119,15 @@ class Instructions:
             mode = "hover"
         if mode in ("hover", "guide") and (re.search(r"\b(?:just|only|instead)\b", _QUOTED.sub("", words), re.I) or "click" in _limits(text)):
             replace = True
-        limits = set()
+        limits, paused = set(), False
         if during and not replace:
             parts = during.split(" ... ")
             for part in parts:
-                _update_limits(limits, _normalized(part))
+                said = _normalized(part)
+                _update_limits(limits, said)
+                paused = paused or bool(_WAITS.fullmatch(said))
+            if paused and not mode and _GOES.search(_QUOTED.sub("", text)):
+                limits -= {"click", "start"}
             # A different target alone never authorizes a different action.
             if not mode and not multiple and _RETARGET.fullmatch(text):
                 for part in reversed(parts):

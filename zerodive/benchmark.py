@@ -1,292 +1,318 @@
-"""A fixed, safe benchmark of "work to first action", runnable from the bar's settings.
-
-Protocol (first-action-v1): four standard tasks on synthetic Windows screens, three rounds, plus one
-uncounted warm-up request. Each task sends exactly the prompt the real agent sends on its first turn
-(the same system message, the same control list text, the same user message) to the current model, with
-thinking off, and stops the clock when the first acting line of the reply is complete and parses.
-No mouse or keyboard input is sent and nothing on the desktop is opened, so it runs the same way on
-every PC and can be repeated after a change to compare numbers.
-
-What it reports: first action time (median and p90 of each round and of the whole run), time to the
-model's first token, cached prompt tokens, and how many of the runs produced an action.
-"""
-from __future__ import annotations
-
-import json
-import math
-import statistics
+"""Bounded local reactions for Human Benchmark. No score submission."""
+import re
 import time
-from pathlib import Path
 
-from . import agent
-from .eyes import Control, Eyes, Scene
-from .models import ModelError, lines
-from .script import BadLine, parse
-from .window import Window
+from . import visual_memory
+from .result import Miss, Result
+from .system import desktop
 
-PROTOCOL = "first-action-v1"
-PROFILES = ("model", "desktop")      # built-in test screens, or this desktop's front window read live (no input sent)
-ROUNDS = 3
-# Lines that are not an action yet: instructions to the loop or notes to the user rather than acting.
-META = {"ignore", "goal", "done", "look", "say", "ask"}
-
-CASES = [
-    {"id": "open", "label": "Open an app", "task": "Open Notepad."},
-    {"id": "click", "label": "Click a button", "task": "Click the Save button."},
-    {"id": "type", "label": "Type in a field", "task": 'Type "hello world" into the Name field.'},
-    {"id": "scroll", "label": "Scroll a list", "task": "Scroll down in the message list to see older messages."},
-]
+PAGES = {
+    "Sequence Memory Test": "sequence", "Visual Memory Test": "memory",
+    "Aim Trainer": "aim", "Reaction Time Test": "reactiontime",
+    "Number Memory Test": "number", "Verbal Memory Test": "verbal",
+    "Chimp Test": "chimp", "Typing Test - WPM": "typing",
+}
+LIMITS = {"sequence": 12, "memory": 30, "chimp": 12, "number": 15, "verbal": 100}
 
 
-def _ctl(n: int, role: str, name: str, rect: tuple[int, int, int, int], hwnd: int, **kw) -> Control:
-    fields = {"value": "", "state": "", "enabled": True, "focused": False, "auto_id": "", "key": (n,), "hwnd": hwnd}
-    fields.update(kw)
-    return Control(id=n, role=role, name=name, rect=rect, **fields)
+def page(scene):
+    if not scene.window:
+        return ""
+    for name, kind in PAGES.items():
+        title = "Human Benchmark - " + name
+        if scene.window.title.startswith(title) and any(c.role == "document" and c.name == title for c in scene.controls):
+            return kind
+    return ""
 
 
-def _scene(case_id: str) -> Scene:
-    """A believable little Windows screen for each task. Fixed text and geometry, no real desktop needed."""
-    if case_id == "open":
-        hwnd, win = 101, Window(101, "Documents - File Explorer", "CabinetWClass", 101, "explorer.exe", (0, 0, 1600, 900))
-        controls = [
-            _ctl(1, "button", "Back", (40, 70, 90, 105), hwnd),
-            _ctl(2, "button", "Forward", (100, 70, 150, 105), hwnd),
-            _ctl(3, "button", "Up", (160, 70, 210, 105), hwnd),
-            _ctl(4, "edit", "Address", (240, 70, 1200, 105), hwnd, value="Documents"),
-            _ctl(5, "edit", "Search", (1240, 70, 1560, 105), hwnd, value="Search Documents"),
-            _ctl(6, "text", "This folder is empty.", (40, 180, 700, 210), hwnd),
-        ]
-    elif case_id == "click":
-        hwnd, win = 102, Window(102, "Edit note - Notes", "HwndWrapper[Notes]", 102, "notes.exe", (160, 100, 1240, 900))
-        controls = [
-            _ctl(1, "document", "Note text", (200, 160, 1200, 680), hwnd, value="Groceries\nMilk\nBread"),
-            _ctl(2, "checkbox", "Word wrap", (200, 720, 320, 750), hwnd, state="on"),
-            _ctl(3, "button", "Cancel", (700, 800, 840, 845), hwnd),
-            _ctl(4, "button", "Save", (860, 800, 1000, 845), hwnd),
-            _ctl(5, "button", "Delete", (1020, 800, 1190, 845), hwnd),
-        ]
-    elif case_id == "type":
-        hwnd, win = 103, Window(103, "New contact", "ContactsDialog", 103, "contacts.exe", (300, 180, 1100, 820))
-        controls = [
-            _ctl(1, "edit", "Name", (340, 250, 1060, 290), hwnd, focused=True),
-            _ctl(2, "edit", "Email", (340, 320, 1060, 360), hwnd),
-            _ctl(3, "edit", "Phone", (340, 390, 1060, 430), hwnd),
-            _ctl(4, "button", "Create", (860, 740, 1040, 785), hwnd),
-            _ctl(5, "button", "Cancel", (660, 740, 810, 785), hwnd),
-        ]
-    else:
-        hwnd, win = 104, Window(104, "Inbox - Mail", "MailWindow", 104, "mail.exe", (100, 80, 1500, 900))
-        controls = [
-            _ctl(1, "button", "Compose", (140, 100, 280, 140), hwnd),
-            _ctl(2, "edit", "Search mail", (320, 100, 900, 140), hwnd),
-            _ctl(3, "button", "Refresh", (1340, 100, 1460, 140), hwnd),
-            _ctl(4, "list", "Messages", (140, 180, 1460, 860), hwnd),
-            _ctl(5, "listitem", "Today - Invoice from Acme", (160, 200, 1440, 240), hwnd),
-            _ctl(6, "listitem", "Today - Welcome to the team", (160, 250, 1440, 290), hwnd),
-            _ctl(7, "listitem", "Yesterday - Weekly report", (160, 300, 1440, 340), hwnd),
-            _ctl(8, "listitem", "Monday - Lunch on Friday?", (160, 350, 1440, 390), hwnd),
-        ]
-    return Scene(win, controls, truncated=False, readable=True, taken=0.0)
+def requested(task, kind):
+    words = " ".join(re.sub(r"[^a-z0-9']+", " ", task.lower()).split())
+    title = next(k for k, v in PAGES.items() if v == kind).lower().split(" - ")[0].removesuffix(" test")
+    named = rf"(?:human benchmark )?{title}(?: test| game| thing)?"
+    return bool(re.fullmatch(
+        rf"(?:(?:yo|hey|ok|okay|yeah|yes|uh|um|oh|so|well|now|please) )*(?:i (?:wanna|want to) test it out (?:so )?)?(?:{named} )?"
+        r"(?:(?:uh|um|please|(?:can|could|would) you|i want you to) )*"
+        rf"(?:(?:restart|try again) and )?(?:(?:play|do|take|restart) (?:this |the )?(?:game|test|{named}|this|it)|play)"
+        r"(?: (?:please|now|again|properly|well|fast|quickly|for me|restarted|restart it|as fast as possible))*", words))
 
 
-def scene_for(case_id: str) -> Scene:
-    return _scene(case_id)
+def hint(scene):
+    """For the model, which judges words that `requested` does not know: what is on the screen, and that this PC can play it."""
+    kind = page(scene)
+    if not kind:
+        return ""
+    name = next(k for k, v in PAGES.items() if v == kind).split(" - ")[0]
+    return (f"The game on the screen is the {name} of Human Benchmark, and this PC can play all of it by itself. When the user wants a game played and names no other one, "
+            "they mean this one: write play, alone, without a click on its start button and without a question. Their words may be misheard: "
+            '"places", "laser game" or "plays his game" was most likely "play this game". When they want something else, do that instead.')
 
 
-def build_text(model, case: dict, scene: Scene | None = None) -> str:
-    """The user message the agent would send on its first turn. Without `scene` it is the case's built-in
-    test screen (no real desktop is read); with it, that scene exactly as the real agent describes it."""
-    if scene is None:
-        screen = agent.describe(scene_for(case["id"]), image=False, others=False)
-    else:
-        screen = agent.describe(scene, image=False)
-    return agent.prompt_for("", case["task"], "", "", screen, False)
+class TestRun:
+    def __init__(self, runner, kind):
+        self.runner, self.kind = runner, kind
+        self.window = runner.seen.window
+        self.region = runner._page(runner.seen)
+        self.hands = runner.hands
+        self.sleep = self.hands.sleep
+        self.deadline = time.monotonic() + 180
+        self.check()
 
+    def check(self):
+        self.hands.check()
+        w = self.window
+        if self.hands.meddled:
+            raise Miss("Stopped because the mouse or keyboard was used.")
+        if desktop.foreground() != w.hwnd:
+            raise Miss("The test lost focus. Check for a browser prompt before restarting.")
+        if desktop.title(w.hwnd) != w.title or desktop.frame_rect(w.hwnd) != w.rect:
+            raise Miss("The test moved or the active page changed.")
+        if time.monotonic() > self.deadline:
+            raise Miss("Stopped after three minutes.")
 
-def _round1(v: float | None) -> float | None:
-    return None if v is None else round(float(v), 1)
+    def read(self):
+        self.check()
+        s = self.runner.eyes.scene()
+        if page(s) != self.kind:
+            return []
+        l, t, r, b = self.region
+        return [c for c in s.controls if l <= c.center[0] < r and t <= c.center[1] < b
+                and c.role in ("button", "text", "edit")]
 
+    def wait(self, find, reason, seconds=4):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            found = find(self.read())
+            if found:
+                return found
+            self.sleep(.075)
+        raise Miss("Couldn't verify " + reason + ". I stopped without guessing.")
 
-def p90(values: list[float]) -> float | None:
-    """Nearest-rank 90th percentile."""
-    v = sorted(values)
-    if not v:
-        return None
-    return v[max(1, math.ceil(0.9 * len(v))) - 1]
+    def click(self, point):
+        self.check()
+        self.hands.click(*point)
 
+    def button(self, name):
+        c = self.wait(lambda cs: next((c for c in cs if c.role == "button" and c.name.lower() == name.lower()), None), name)
+        self.click(c.center)
 
-def run_case(model, system: str, case: dict, reader=None) -> dict:
-    """One task: measure when the first acting line is complete and parses. `reader`: optional function that
-    returns the real scene for this case; the clock starts before it, so `scene_ms` is part of `first_ms`."""
-    started = time.perf_counter()
-    out = {"id": case["id"], "label": case["label"], "task": case["task"], "first_ms": None, "ttft_ms": None,
-           "scene_ms": 0.0, "prompt_ms": 0.0, "action": "", "valid": False, "error": "", "tokens_in": 0, "cached": 0, "tokens_out": 0}
-    scene = None
-    if reader is not None:
-        try:
-            scene = reader()
-        except Exception as e:  # noqa: BLE001 - a failed screen read is an error of this case, not of the run
-            out["error"] = f"screen read failed: {type(e).__name__}: {str(e)[:120]}"
-            scene = Scene(None, readable=False, taken=time.perf_counter())
-        out["scene_ms"] = _round1((time.perf_counter() - started) * 1000)
-    mark = time.perf_counter()
-    text = build_text(model, case, scene)
-    out["prompt_ms"] = _round1((time.perf_counter() - mark) * 1000)
-    stream = None
-    try:
-        stream = model.stream(system, text, "", max_tokens=1200, tries=4, earlier=(), think=False)
-        for line in lines(stream):
-            if out["first_ms"] is not None:
-                continue                      # already timed; keep reading to the end for the usage numbers
-            try:
-                action = parse(line)
-            except BadLine as e:
-                out["error"] = f"not understood: {line.strip()[:80]} ({e})"
-                continue
-            if action is None or action.verb in META:
-                continue
-            out["first_ms"] = _round1((time.perf_counter() - started) * 1000)
-            out["action"] = action.raw[:120]
-            out["valid"] = True
-            out["error"] = ""
-    except ModelError as e:
-        out["error"] = str(e)[:220]
-    except Exception as e:  # noqa: BLE001 - one bad case must not end the benchmark
-        out["error"] = f"{type(e).__name__}: {str(e)[:160]}"
-    finally:
-        if stream is not None:
-            try:
-                stream.close()
-            except Exception:  # noqa: BLE001
-                pass
-    if stream is not None:
-        t = getattr(model, "timing", None)
-        if t is not None:
-            out["ttft_ms"] = _round1(t.first) if t.first else None
-            out["tokens_in"], out["cached"], out["tokens_out"] = int(t.tokens_in or 0), int(t.tokens_cached or 0), int(t.tokens_out or 0)
-    if not out["valid"] and not out["error"]:
-        out["error"] = "no action in the reply"
-    return out
+    def frame(self):
+        self.check()
+        rgb, rect = self.runner.eyes.screen.crop(self.region, fresh=True)
+        if rect[:2] != self.region[:2]:
+            raise Miss("The test is partly off screen.")
+        return rgb
 
+    def absolute(self, pt):
+        return (pt[0]+self.region[0], pt[1]+self.region[1])
 
-def summarize(state: dict) -> dict:
-    """Adds state['summary'] from the measured rounds (warm-up is never counted)."""
-    cases = [c for r in state.get("rounds", []) for c in r.get("cases", [])]
-    good = [c["first_ms"] for c in cases if c.get("valid") and c.get("first_ms") is not None]
-    reads = [c.get("scene_ms") or 0.0 for c in cases if c.get("valid") and c.get("first_ms") is not None]
-    ttft = [c["ttft_ms"] for c in cases if c.get("valid") and c["ttft_ms"]]
-    tin = sum(int(c.get("tokens_in") or 0) for c in cases if c.get("valid"))
-    cached = sum(int(c.get("cached") or 0) for c in cases if c.get("valid"))
-    errors = []                      # the same failure often repeats in every round: name each once
-    for c in cases:
-        if c.get("error") and not c.get("valid") and c["error"] not in errors:
-            errors.append(c["error"])
-    state["summary"] = {
-        "median_ms": _round1(statistics.median(good)) if good else None,
-        "p90_ms": _round1(p90(good)),
-        "ttft_median_ms": _round1(statistics.median(ttft)) if ttft else None,
-        "scene_median_ms": _round1(statistics.median(reads)) if reads else 0.0,
-        "model_median_ms": _round1(statistics.median([c["first_ms"] - (c.get("scene_ms") or 0.0) for c in cases
-                                                      if c.get("valid") and c.get("first_ms") is not None])) if good else None,
-        "valid": len(good), "total": len(cases),
-        "tokens_in": tin, "cached": cached,
-        "cached_pct": round(100.0 * cached / tin, 1) if tin else None,
-        "round_medians_ms": [r.get("median_ms") for r in state.get("rounds", [])],
-        "errors": errors[:3],
-    }
-    return state["summary"]
-
-
-def run(model, rounds: int = ROUNDS, progress=None, blind: bool = False, cases=None, should_stop=None,
-        profile: str = "model", reader=None) -> dict:
-    """Run the whole protocol: one warm-up request, then `rounds` rounds of every case.
-    `progress(event: dict)` is called from this thread with:
-      start, warmup, case, round, done.
-    `profile`: "model" uses the built-in test screens (synthetic, no real desktop read). "desktop" reads
-    this desktop's front window for every case, as the real agent does, and counts that read in `first_ms`;
-    nothing is clicked or typed either way. `reader`: optional scene reader for tests."""
-    profile = profile or "model"
-    if profile not in PROFILES:
-        raise ValueError(f"unknown benchmark profile: {profile!r} (use {' or '.join(PROFILES)})")
-    cases = list(cases or CASES)
-    rounds = max(1, int(rounds))
-    system = agent.system_prompt(model, blind)
-    started = time.perf_counter()
-    total = 1 + rounds * len(cases)
-    state = {"protocol": PROTOCOL, "profile": profile, "model": model.spec, "title": model.title, "effort": getattr(model, "effort", "") or "",
-             "rounds_requested": rounds, "warmup": None, "rounds": [], "summary": None, "error": "",
-             "when": time.strftime("%Y-%m-%d %H:%M:%S"), "seconds": 0.0}
-    eyes = None
-    if profile == "desktop" and reader is None:
-        eyes = Eyes(screen=False)            # controls only: the benchmark never takes a screenshot
-        reader = lambda: eyes.scene()        # noqa: E731
-
-    def emit(event: str, **kw):
-        if progress:
-            try:
-                progress({"event": event, **kw})
-            except Exception:  # noqa: BLE001 - a listener must never break a run
-                pass
-
-    emit("start", rounds=rounds, cases=len(cases), total=total)
-    done = 0
-    try:
-        if should_stop and should_stop():
-            state["error"] = "Stopped."
-            summarize(state)
-            emit("done", state=state)
-            return state
-        # The warm-up is one uncounted request: it opens the connection and puts the system prompt into the
-        # provider's cache, so round 1 measures a warm system prompt as it is in real use.
-        res = run_case(model, system, cases[0], reader)
-        state["warmup"] = res
-        done = 1
-        emit("warmup", result=res, done=done, total=total)
-        for r in range(1, rounds + 1):
-            round_cases, stopped = [], False
-            for i, case in enumerate(cases):
-                if should_stop and should_stop():
-                    stopped = True
+    def play(self):
+        self.runner._ready()
+        self.runner.watch.typing_in = self.window.hwnd
+        buttons = {c.name.lower() for c in self.runner.seen.controls if c.role == "button"}
+        fresh, over = bool(buttons & {"start", "start test"}), bool(buttons & {"save score", "try again"})
+        if not fresh and (over or re.search(r"\b(?:restart(?:ed)?|try again)\b", self.runner.task, re.I)):
+            self.check()
+            self.hands.press("ctrl+r")
+            self.sleep(.65)
+            end = time.monotonic() + 20
+            while time.monotonic() < end:
+                self.hands.check()
+                scene = self.runner.eyes.scene()
+                if not scene.window or scene.window.hwnd != self.window.hwnd or self.hands.meddled:
+                    raise Miss("The test lost focus during restart.")
+                if page(scene) == self.kind:
                     break
-                res = run_case(model, system, case, reader)
-                round_cases.append(res)
-                done += 1
-                emit("case", round=r, index=i, result=res, done=done, total=total)
-            if round_cases:                      # a round stopped half way keeps what it measured
-                good = [c["first_ms"] for c in round_cases if c["valid"] and c["first_ms"] is not None]
-                round_summary = {"round": r, "cases": round_cases, "median_ms": _round1(statistics.median(good)) if good else None}
-                state["rounds"].append(round_summary)
-                emit("round", round=r, summary=round_summary, done=done, total=total)
-            if stopped:
-                state["error"] = "Stopped."
+                self.sleep(.1)
+            else:
+                raise Miss("The test didn't reload. I stopped.")
+            self.runner.seen = scene
+            self.region = self.runner._page(scene)
+            self.check()
+            fresh = True
+        if self.kind in ("sequence", "memory", "number", "verbal") and not fresh:
+            raise Miss("This test is already running, and I can only play it from its start. Say \"restart and play it\" to begin again.")
+        if self.kind in ("sequence", "memory", "number", "verbal") or self.kind == "chimp" and fresh:
+            self.button("Start Test" if self.kind == "chimp" else "Start")
+        if self.kind == "memory":
+            self.wait(lambda cs: any(c.name == "Lives" for c in cs), "the board")
+            return visual_memory.play(self.runner, LIMITS["memory"])
+        if self.kind == "chimp" and not fresh:
+            return Result("ok", self.chimp(self.board()), proves=True)
+        return Result("ok", getattr(self, self.kind)(), proves=True)
+
+    def sequence(self):
+        prefix = []
+        for count in range(1, LIMITS["sequence"] + 1):
+            order = []
+            lit = None
+            end = time.monotonic() + 5 + count
+            while time.monotonic() < end:
+                tiles = visual_memory.flash(self.frame(), 1)
+                point = tiles[0] if tiles else None
+                if point and (not lit or max(abs(a-b) for a, b in zip(point, lit)) > 10):
+                    order.append(point)
+                    if len(order) <= len(prefix) and point != prefix[len(order)-1]:
+                        raise Miss(f"Sequence level {count} changed unexpectedly. I stopped.")
+                lit = point
+                if not lit and len(order) == count:
+                    break
+                self.sleep(.025)
+            else:
+                raise Miss(f"Couldn't read the complete sequence on level {count}.")
+            self.sleep(.25)
+            for point in order:
+                self.click(self.absolute(point))
+                self.sleep(.095)
+            self.wait(lambda cs: any(c.name == "Level:" and v.name == str(count+1)
+                                     for c,v in zip(cs, cs[1:])), f"sequence level {count+1}")
+            prefix = order
+        return f"Reached Sequence Memory level {len(prefix)+1}."
+
+    def number(self):
+        for length in range(1, LIMITS["number"] + 1):
+            value = self.wait(lambda cs: next((c.name for c in cs if c.role == "text" and c.name.isdecimal()
+                              and len(c.name) == length and c.rect[3]-c.rect[1] > 45), None), "the number")
+            field = self.wait(lambda cs: next((c for c in cs if c.role == "edit"), None), "number entry", 25)
+            self.click(field.center)
+            self.check()
+            self.hands.type_keys(value)
+            self.button("Submit")
+            self.wait(lambda cs: any(c.name == "NEXT" or c.name == "Next" for c in cs), f"number {length} accepted")
+            if length != LIMITS["number"]:
+                self.button("Next")
+        return f"Recalled {length} digits."
+
+    def verbal(self):
+        seen = set()
+        def word(cs):
+            names = [c.name.strip() for c in cs]
+            if "SEEN" in names and "NEW" in names and "Score |" in names:
+                i = names.index("Score |")
+                if len(names) > i+2 and names[i+1] == str(score):
+                    return names[i+2]
+        for score in range(LIMITS["verbal"]):
+            value = self.wait(word, f"word at score {score}")
+            self.button("SEEN" if value in seen else "NEW")
+            seen.add(value)
+        score += 1
+        self.wait(word, f"score {score}")
+        return f"Verbal Memory score {score}."
+
+    @staticmethod
+    def squares(cs):
+        """The numbered squares, when all from 1 on are there."""
+        points = {int(c.name): c.center for c in cs if c.name.isdecimal() and c.rect[3]-c.rect[1] > 25}
+        return points if len(points) >= 4 and sorted(points) == list(range(1, len(points)+1)) else None
+
+    def board(self):
+        """How many squares there are in a test that has already begun."""
+        self.wait(lambda cs: self.squares(cs) or any(c.name == "Continue" for c in cs), "numbered squares")
+        if any(c.role == "button" and c.name == "Continue" for c in self.read()):
+            self.button("Continue")
+        self.wait(self.squares, "numbered squares")
+        self.sleep(.1)                   # all of them have come by then
+        return len(self.wait(self.squares, "numbered squares"))
+
+    def chimp(self, first=4):
+        last = max(first, 3 + LIMITS["chimp"])
+        for count in range(first, last + 1):
+            def positions(cs):
+                points = self.squares(cs)
+                return points if points and len(points) == count else None
+            points = self.wait(positions, "numbered squares")
+            for i in range(1, count+1):
+                self.click(points[i])
+                self.sleep(.065)
+            self.wait(lambda cs: any(c.name == str(count+1) for c in cs) and any(c.name == "Continue" for c in cs),
+                      f"progress after {count} squares")
+            if count < last:
+                self.button("Continue")
+        return f"Cleared {count} squares."
+
+    def typing(self):
+        def passage(cs):
+            chars = []
+            for c in cs:
+                if c.role == "text" and len(c.name) <= 1:
+                    # Chromium omits the space at a soft line break.
+                    if chars and c.center[1] > row + 5 and chars[-1] != " " and c.name.strip():
+                        chars.append(" ")
+                    row = c.center[1]
+                    chars.append(c.name or " ")
+                elif len(chars) > 50:
+                    return "".join(chars)
+                else:
+                    chars.clear()
+        text = self.wait(passage, "the typing passage").replace("\xa0", " ")
+        if not text.isprintable() or len(text) > 2000:
+            raise Miss("I couldn't verify the typing passage.")
+        for i in range(0, len(text), 10):
+            self.check()
+            self.hands.type_keys(text[i:i+10])
+        return self.score()
+
+    def score(self):
+        def result(cs):
+            if not any(c.role == "button" and c.name.lower() == "save score" for c in cs):
+                return ""
+            return " ".join([c.name for c in cs if c.role == "text"][:2])
+        return self.wait(result, "the results screen")
+
+    def aim(self):
+        import cv2
+
+        def remaining(cs):
+            return next((int(v.name) for c, v in zip(cs, cs[1:]) if c.name == "Remaining" and v.name.isdecimal()), None)
+        left = remaining(self.read())            # None: the first target only starts it. A number: it has already begun
+        missed = 0
+        while left != 0:
+            n = 0 if left is None else 31 - left
+            end = time.monotonic() + 2
+            while time.monotonic() < end:
+                img = self.frame()
+                for least in ((220,220,220), (95,165,215)):      # its white ring; that is thin and can have gaps, so also its light filling
+                    circles = []
+                    for contour in cv2.findContours(cv2.inRange(img, least, (255,255,255)), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+                        x,y,w,h = cv2.boundingRect(contour)
+                        if w >= 40 and abs(w-h) <= 3 and .73 < cv2.contourArea(contour)/(w*h) < .81:
+                            circles.append((x+w//2,y+h//2))
+                    if circles:
+                        break
+                if len(circles) == 1:
+                    self.click(self.absolute(circles[0]))
+                    self.sleep(.12)
+                    break
+                self.sleep(.012)
+            else:
+                raise Miss(f"Couldn't verify target {n+1}.")
+            if left == 1:
                 break
-        state["seconds"] = round(time.perf_counter() - started, 1)
-        summarize(state)
-        emit("done", state=state)
-        return state
-    finally:
-        if eyes is not None:
+            want = 30 if left is None else left - 1
             try:
-                eyes.close()
-            except Exception:  # noqa: BLE001
-                pass
+                self.wait(lambda cs: remaining(cs) == want, f"target {n+1} registered", 1)
+            except Miss:
+                now = remaining(self.read())
+                if missed >= 2 or now != left:
+                    raise
+                missed += 1                      # the click did not count and the target is still there
+                continue
+            left, missed = want, 0
+        return self.score()
 
-
-# ------------------------------------------------------------------ saved results
-def save(path, state: dict) -> None:
-    try:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(path)
-    except OSError:
-        pass
-
-
-def load(path) -> dict | None:
-    try:
-        data = json.loads(Path(path).read_text("utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) and data.get("protocol") == PROTOCOL and data.get("summary") else None
+    def reactiontime(self):
+        import cv2
+        def field(color, seconds):
+            end = time.monotonic()+seconds
+            while time.monotonic() < end:
+                sub = self.frame()[::6,::6]
+                mask = cv2.inRange(sub, *color)
+                if cv2.countNonZero(mask) > mask.size*.22:
+                    return (sub.shape[1]*3, sub.shape[0]*3)
+                self.sleep(.005)
+            raise Miss("The reaction test did not change colour as expected.")
+        for _ in range(5):
+            self.click(self.absolute(field(((15,95,165),(65,160,240)), 4)))
+            field(((170,20,20),(255,110,115)), 3)
+            self.click(self.absolute(field(((30,145,45),(115,245,155)), 9)))
+            self.sleep(.4)
+        return self.score()

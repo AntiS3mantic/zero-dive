@@ -9,7 +9,7 @@ from zerodive import agent as agent_module
 from zerodive.agent import NEW_WORDS, STOPPED, simple_command
 from zerodive.app import App
 from zerodive.runner import Result
-from zerodive.voice import means_stop
+from zerodive.voice import means_halt, means_stop
 
 
 @pytest.mark.parametrize("said", ["Okay, stop it. You can stop.", "Okay, you can stop the test now.", "Stop!", "Please stop playing.", "I said stop.",
@@ -111,3 +111,27 @@ def test_an_old_goal_is_not_the_task(make):  # noqa: F811
     a.run("scroll down to the sessions and")
     prompt = a.model.asked[0][0]
     assert "\nGoal:" not in prompt and "Over, not part of the task: win the test" in prompt
+
+
+HALTS = ["Wait.", "Wait, wait!", "Don't do it.", "Dont do that", "No, don't do it!", "Hold on.", "Hold on a second.", "Wait, stop!", "Okay, wait. Don't do it.", "Stop!", "No, stop it now"]
+
+
+@pytest.mark.parametrize("said", HALTS)
+def test_wait_and_do_not_do_it_end_what_runs_at_once(app, said):
+    assert means_halt(said)
+    app.stops, app.asides, app.opening = 0, 0, ""
+    taken = SimpleNamespace(taken=False)
+    app._heard(said, False, taken)                          # with the first draft of the words, not the exact ones a second later
+    assert taken.taken and app.agent.hands.reason in ("you said stop", "you said no") and app.jobs.empty()
+
+
+@pytest.mark.parametrize("said", ["Wait for the download.", "Wait until it is done", "Don't click that.", "Don't stop.", "Don't wait", "Do not stop now", "Don't cancel it", "Don't do the first one", "Hold on to the left key", "Wait, use the other one.", "What", ""])
+def test_more_than_wait_is_an_instruction(said):
+    assert not means_halt(said)
+
+
+def test_wait_is_a_stop_only_while_something_runs(app):
+    app.busy = False
+    assert not app._halts("wait")
+    app.busy, app.waiting = True, "ask"                     # it answers a question then
+    assert not app._halts("wait")

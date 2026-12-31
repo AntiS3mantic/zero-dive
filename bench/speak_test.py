@@ -1,4 +1,4 @@
-"""The natural voice for real, but silent: is every word said (Moonshine writes it down again), how soon does it start, and does it stop at once?
+"""The natural voice for real, but silent: is every word said (TinyASR writes it down again), how soon does it start, and does it stop at once?
 
 python bench/speak_test.py
 """

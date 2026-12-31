@@ -16,14 +16,14 @@ def clean(monkeypatch):
 
 # --- provider table --------------------------------------------------------------------------
 def test_codex_is_a_keyless_provider_with_its_own_bridge_address():
-    assert isinstance(models.PROVIDERS["codex"], Provider)
-    assert "codex" in models.KEYLESS and "codex" in models.TITLES and models.TITLES["codex"] == "Codex subscription"
-    assert models.address("codex") == ("http://127.0.0.1:8792/v1", {})
+    assert isinstance(models.PROVIDERS["codexbridge"], Provider)
+    assert "codexbridge" in models.KEYLESS and "codexbridge" in models.TITLES and models.TITLES["codexbridge"] == "Codex bridge"
+    assert models.address("codexbridge") == ("http://127.0.0.1:8792/v1", {})
 
 
 def test_the_bridge_address_can_be_changed(clean, monkeypatch):
     monkeypatch.setitem(models.CONFIG, "ZERODIVE_CODEX_URL", "http://127.0.0.1:9999/v1/")
-    assert models.address("codex") == ("http://127.0.0.1:9999/v1", {})
+    assert models.address("codexbridge") == ("http://127.0.0.1:9999/v1", {})
 
 
 def test_a_saved_codex_model_is_chosen_when_it_is_the_only_bridge_up(clean, monkeypatch):
@@ -32,8 +32,8 @@ def test_a_saved_codex_model_is_chosen_when_it_is_the_only_bridge_up(clean, monk
     with pytest.raises(models.ModelError):
         models.pick("")
     monkeypatch.setattr(models.codex_bridge, "health", lambda port=None, timeout=0.6: {"ok": True, "service": "codex-bridge"})
-    assert models.pick("") == ("codex", "gpt-6.1-terra")
-    assert models.pick("codex:gpt-6.2-sol") == ("codex", "gpt-6.2-sol")
+    assert models.pick("") == ("codexbridge", "gpt-6.1-terra")
+    assert models.pick("codexbridge:gpt-6.2-sol") == ("codexbridge", "gpt-6.2-sol")
 
 
 # --- model list ---------------------------------------------------------------------------------
@@ -43,8 +43,8 @@ def test_the_model_list_comes_from_the_bridge_with_its_levels_and_vision(clean, 
         {"id": "gpt-6.1-terra", "levels": ["low", "medium", "high", "xhigh", "max"], "vision": True},
         {"id": "gpt-7-preview", "title": "GPT-7 Preview", "levels": ["minimal", "low", "bogus"], "vision": False},
     ]
-    monkeypatch.setattr(models, "_rows", lambda provider, params=None: rows if provider == "codex" else [])
-    offers = models.list_models("codex")
+    monkeypatch.setattr(models, "_rows", lambda provider, params=None: rows if provider == "codexbridge" else [])
+    offers = models.list_models("codexbridge")
     assert [o.id for o in offers] == ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-7-preview"]
     assert [o.title for o in offers] == ["GPT-6.1 Terra", "GPT-6.2 Sol", "GPT-7 Preview"]
     terra, sol, preview = offers
@@ -66,26 +66,26 @@ def test_a_bridge_that_answers_with_an_error_gets_a_clear_message(clean, monkeyp
             return json.loads(self.body)
     monkeypatch.setattr(models.httpx, "get", lambda *a, **k: Reply(503, '{"error": {"message": "Codex app-server exited."}}'))
     with pytest.raises(models.ModelError) as e:
-        models.list_models("codex")
+        models.list_models("codexbridge")
     assert "Codex bridge: Codex app-server exited." in str(e.value)
 
     def down(*a, **k):
         raise httpx.ConnectError("refused")
     monkeypatch.setattr(models.httpx, "get", down)
     with pytest.raises(models.ModelError) as e:
-        models.list_models("codex")
+        models.list_models("codexbridge")
     assert "Codex bridge is not running" in str(e.value) and "Quick bridge" in str(e.value)
 
 
 # --- how a Codex model thinks ---------------------------------------------------------------------
 def test_codex_efforts_have_no_none_and_the_effort_is_passed_through(clean):
-    assert models.levels_of("codex", "gpt-6.1-terra") == ["low", "medium", "high", "xhigh", "max"]
-    assert models.nearest("none", models.levels_of("codex", "gpt-6.1-terra")) == "low"
-    low = Model("codex:gpt-6.1-terra", "low")
+    assert models.levels_of("codexbridge", "gpt-6.1-terra") == ["low", "medium", "high", "xhigh", "max"]
+    assert models.nearest("none", models.levels_of("codexbridge", "gpt-6.1-terra")) == "low"
+    low = Model("codexbridge:gpt-6.1-terra", "low")
     assert low.extra == {"reasoning_effort": "low"} and low.quick is None and low.room == models.ROOM["low"]
-    assert Model("codex:gpt-6.1-terra", "high").extra == {"reasoning_effort": "high"}
-    assert Model("codex:gpt-6.1-terra", "").extra == {"reasoning_effort": "low"}
-    assert low.title == "GPT-6.1 Terra" and low.provider == "codex"
+    assert Model("codexbridge:gpt-6.1-terra", "high").extra == {"reasoning_effort": "high"}
+    assert Model("codexbridge:gpt-6.1-terra", "").extra == {"reasoning_effort": "low"}
+    assert low.title == "GPT-6.1 Terra" and low.provider == "codexbridge"
 
 
 # --- Quick bridge on the settings page -------------------------------------------------------------
@@ -110,10 +110,10 @@ class _App:
 def _panel():
     from zerodive import panel as panel_mod
     p = panel_mod.Panel.__new__(panel_mod.Panel)
-    p.app, p.page, p.ears, p.shown, p.bridge_busy, p.bridge_report = _App(), "codex", False, True, False, None
+    p.app, p.page, p.ears, p.shown, p.bridge_busy, p.bridge_report = _App(), "codexbridge", False, True, False, None
     p.bridge_note, p.bridge_bad = "", False
     p.rendered = []
-    p.codex_bridge_page = lambda: p.rendered.append("codex")
+    p.codex_bridge_page = lambda: p.rendered.append("codexbridge")
     p.providers = lambda: p.rendered.append("providers")
     p.models = lambda name: p.rendered.append(("models", name))
     p.key = lambda name: p.rendered.append(("key", name))
@@ -161,7 +161,7 @@ def test_the_bridge_button_cannot_be_pressed_twice_at_once():
 
 def test_provider_rows_send_codex_to_its_bridge_page_and_others_to_models_or_key():
     p, _ = _panel()
-    p._pick_provider("codex", True)
+    p._pick_provider("codexbridge", True)
     p._pick_provider("openrouter", True)
     p._pick_provider("groq", False)
-    assert p.rendered == ["codex", ("models", "openrouter"), ("key", "groq")]
+    assert p.rendered == ["codexbridge", ("models", "openrouter"), ("key", "groq")]
